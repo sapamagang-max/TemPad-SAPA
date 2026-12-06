@@ -1,0 +1,26 @@
+import { clsx, type ClassValue } from "clsx";
+import { twMerge } from "tailwind-merge";
+
+export function cn(...inputs: ClassValue[]) {
+  return twMerge(clsx(inputs));
+}
+
+/**
+ * Menghapus semua karakter selain angka dari nomor HP / telepon.
+ */
+export function normalizePhoneDigits(value: string | null | undefined): string {
+  if (!value) return "";
+  return value.replace(/\D/g, "");
+}
+
+/**
+ * Mengambil N digit terakhir nomor HP untuk verifikasi ringan.
+ */
+export function getLastPhoneDigits(
+  value: string | null | undefined,
+  count = 4
+): string {
+  const digits = normalizePhoneDigits(value);
+  if (!digits) return "";
+  return digits.slice(-count);
+}
