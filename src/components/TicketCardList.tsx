@@ -42,70 +42,71 @@ export function TicketCardList({
               isSelected ? "bg-blue-50" : "bg-white"
             }`}
           >
-            <div className="flex items-start justify-between gap-3">
-              <div className="flex items-start gap-3">
+            {/* Bar Atas: Checkbox + Status & SLA Jelas */}
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200 pb-2.5">
+              <label className="inline-flex cursor-pointer items-center gap-2">
                 <input
                   type="checkbox"
                   checked={isSelected}
                   onChange={() => onToggleSelect(ticket.id)}
                   aria-label={`Pilih ${ticket.shipment}`}
-                  className="mt-1 h-5 w-5 cursor-pointer accent-[#00529B]"
+                  className="h-5 w-5 cursor-pointer accent-[#00529B]"
                 />
-                <div>
-                  {showStoreInfo && (
-                    <p className="mb-1 text-xs font-extrabold text-[#00529B]">
-                      [{ticket.kode_toko}] {ticket.nama_toko}
-                    </p>
-                  )}
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-mono text-base font-black text-zinc-900">
-                      {ticket.shipment}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => copyShipment(ticket)}
-                      className="inline-flex items-center gap-1 rounded-md border border-zinc-400 bg-[#FFFDF5] px-2 py-0.5 text-xs font-bold text-zinc-700"
-                    >
-                      {copiedId === ticket.id ? (
-                        <>
-                          <Check className="h-3.5 w-3.5 text-[#10B981]" />
-                          Disalin
-                        </>
-                      ) : (
-                        <>
-                          <Copy className="h-3.5 w-3.5" />
-                          Salin
-                        </>
-                      )}
-                    </button>
-                    <span className="rounded border border-zinc-900 bg-[#FFD100] px-2 py-0.5 text-xs font-extrabold text-zinc-900">
-                      {ticket.tipe}
-                    </span>
-                  </div>
-
-                  <p className="mt-1 text-base font-bold text-zinc-900">
-                    {ticket.nama_konsumen || "-"}
-                  </p>
-                  <p className="text-sm text-zinc-600">
-                    {ticket.payment || "-"} • Update Pusat:{" "}
-                    <strong>{ticket.last_jam || ticket.jam}</strong>
-                    {(ticket.jam_count ?? 1) > 1 && (
-                      <span className="ml-1.5 inline-flex items-center gap-1 font-bold text-[#00529B]">
-                        <History className="h-3.5 w-3.5" />
-                        Muncul {ticket.jam_count}x
-                      </span>
-                    )}
-                  </p>
-                </div>
-              </div>
-
-              <div className="flex flex-col items-end gap-1.5">
-                <SlaBadge sla={ticket.sla} />
                 <SyncSourceBadge
                   status={ticket.status}
                   updatedBy={ticket.updated_by}
                 />
+              </label>
+
+              <SlaBadge sla={ticket.sla} />
+            </div>
+
+            {/* Isi Utama Full-Width */}
+            <div className="mt-3 min-w-0">
+              {showStoreInfo && (
+                <p className="mb-1 text-xs font-extrabold text-[#00529B]">
+                  [{ticket.kode_toko}] {ticket.nama_toko}
+                </p>
+              )}
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="break-all font-mono text-lg font-black text-zinc-900">
+                  {ticket.shipment}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => copyShipment(ticket)}
+                  className="inline-flex items-center gap-1 rounded-md border border-zinc-400 bg-[#FFFDF5] px-2.5 py-1 text-xs font-bold text-zinc-700"
+                >
+                  {copiedId === ticket.id ? (
+                    <>
+                      <Check className="h-3.5 w-3.5 text-[#10B981]" />
+                      Disalin
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-3.5 w-3.5" />
+                      Salin
+                    </>
+                  )}
+                </button>
+                <span className="rounded border border-zinc-900 bg-[#FFD100] px-2 py-0.5 text-xs font-extrabold text-zinc-900">
+                  {ticket.tipe}
+                </span>
               </div>
+
+              <p className="mt-1.5 text-base font-extrabold text-zinc-900">
+                {ticket.nama_konsumen || "-"}
+              </p>
+              <p className="text-sm text-zinc-600">
+                {ticket.payment || "-"} • Update Pusat:{" "}
+                <strong>{ticket.last_jam || ticket.jam}</strong>
+                {(ticket.jam_count ?? 1) > 1 && (
+                  <span className="ml-1.5 inline-flex items-center gap-1 font-bold text-[#00529B]">
+                    <History className="h-3.5 w-3.5" />
+                    Muncul {ticket.jam_count}x
+                  </span>
+                )}
+              </p>
             </div>
 
             {(ticket.grouping || ticket.kondisi_motor || ticket.kendala) && (

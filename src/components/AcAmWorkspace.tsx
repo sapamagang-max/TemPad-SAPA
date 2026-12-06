@@ -405,6 +405,11 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
     setActiveTab("SHIPMENTS");
   }
 
+  const resolvedCabang =
+    session.cabang !== "-"
+      ? session.cabang
+      : tickets.find((t) => t.cabang?.trim())?.cabang?.trim() || "-";
+
   return (
     <div className="space-y-5">
       {/* Toast Sukses */}
@@ -423,7 +428,7 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
               Supervisi {session.role}: {session.supervisor_name}
             </h1>
             <p className="text-sm text-zinc-600">
-              Cabang <strong>{session.cabang}</strong> • Memegang{" "}
+              Cabang <strong>{resolvedCabang}</strong> • Memegang{" "}
               <strong>{totalSupervisedStores} toko</strong> (
               <strong>{pendingStoreCount} toko</strong> ada pendingan pada{" "}
               {tanggal})
@@ -551,6 +556,29 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
                 className="w-full rounded-xl border-2 border-zinc-900 bg-[#FFFDF5] py-2 pl-9 pr-3 text-sm font-bold text-zinc-900 placeholder:font-normal placeholder:text-zinc-400"
               />
             </div>
+
+            {activeTab === "SHIPMENTS" && stores.length > 0 && (
+              <select
+                value={selectedStoreCode}
+                onChange={(e) => {
+                  setSelectedStoreCode(e.target.value);
+                  setSelectedIds([]);
+                }}
+                aria-label="Filter Toko"
+                className="rounded-xl border-2 border-zinc-900 bg-[#FFFDF5] px-3 py-2 text-sm font-bold text-zinc-900 focus:outline-none focus:ring-2 focus:ring-[#00529B]"
+              >
+                <option value="">
+                  Semua Toko ({pendingStoreCount} toko ada pending)
+                </option>
+                {stores
+                  .filter((s) => s.total_active > 0)
+                  .map((s) => (
+                    <option key={s.kode_toko} value={s.kode_toko}>
+                      [{s.kode_toko}] {s.nama_toko} ({s.total_active} order)
+                    </option>
+                  ))}
+              </select>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-3">

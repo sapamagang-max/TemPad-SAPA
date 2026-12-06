@@ -177,9 +177,15 @@ export function SpreadsheetTable({
         </div>
       )}
 
-      <div className="overflow-x-auto rounded-xl border-2 border-zinc-900 bg-white nb-shadow">
-        <table className="w-full min-w-[1060px] border-collapse text-left text-sm">
-          <thead>
+      <p className="text-xs font-semibold text-zinc-600">
+        Tips Mode Excel: Ubah Status, Alasan Telat, Motor, atau Catatan langsung
+        di dalam sel tabel, lalu tekan <kbd className="rounded border border-zinc-400 bg-white px-1.5 py-0.5 font-mono text-[11px] font-bold">Enter</kbd> atau klik{" "}
+        <strong>Simpan</strong>.
+      </p>
+
+      <div className="max-h-[72vh] overflow-auto rounded-xl border-2 border-zinc-900 bg-white nb-shadow">
+        <table className="w-full min-w-[1000px] border-collapse text-left text-sm">
+          <thead className="sticky top-0 z-10">
             <tr className="border-b-2 border-zinc-900 bg-[#00529B] text-white">
               <th className="w-10 border-r border-blue-800 p-2.5 text-center">
                 <input

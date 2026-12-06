@@ -361,8 +361,8 @@ export function RoleEntrySelector() {
                   mode === "TOKO" ? "text-blue-100" : "text-zinc-600"
                 }`}
               >
-                Lihat daftar pengiriman toko Anda &amp; isi alasan keterlambatan
-                dengan cepat.
+                Tampilan HP praktis untuk cek order toko &amp; isi alasan
+                keterlambatan dengan 1 klik.
               </p>
             </div>
           </button>
@@ -396,8 +396,8 @@ export function RoleEntrySelector() {
                 )}
               </div>
               <p className="mt-1 text-sm text-zinc-700">
-                Lihat semua toko yang Anda pegang &amp; bantu cek atau isi laporan
-                pendingannya.
+                Tampilan Laptop ala Excel untuk pantau semua toko binaan &amp;
+                isi laporan pendingan secara cepat.
               </p>
             </div>
           </button>

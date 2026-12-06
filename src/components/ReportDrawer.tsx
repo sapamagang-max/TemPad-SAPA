@@ -420,7 +420,7 @@ export function ReportDrawer({
             />
           </div>
 
-          <div className="flex flex-col-reverse gap-2.5 border-t-2 border-zinc-900 pt-4 sm:flex-row sm:justify-end">
+          <div className="sticky -bottom-5 -mx-5 mt-2 flex flex-col-reverse gap-2 border-t-2 border-zinc-900 bg-[#FFFDF5] px-5 py-3.5 sm:static sm:mx-0 sm:flex-row sm:justify-end sm:px-0 sm:pb-0">
             <button
               type="button"
               onClick={onClose}
@@ -432,7 +432,7 @@ export function ReportDrawer({
             <button
               type="submit"
               disabled={saving}
-              className="inline-flex items-center justify-center gap-2 rounded-xl border-2 border-zinc-900 bg-[#10B981] px-6 py-3 text-base font-extrabold text-white transition-all hover:bg-emerald-600 active:translate-x-[2px] active:translate-y-[2px] disabled:opacity-60 nb-shadow-sm"
+              className="inline-flex items-center justify-center gap-2 rounded-xl border-2 border-zinc-900 bg-[#10B981] px-6 py-3.5 text-base font-extrabold text-white transition-all hover:bg-emerald-600 active:translate-x-[2px] active:translate-y-[2px] disabled:opacity-60 sm:py-3 nb-shadow-sm"
             >
               {saving ? (
                 <Loader2 className="h-5 w-5 animate-spin" />

@@ -34,9 +34,9 @@ export function AcStoreSummaryList({
 }: AcStoreSummaryListProps) {
   if (viewMode === "TABLE") {
     return (
-      <div className="overflow-x-auto rounded-xl border-2 border-zinc-900 bg-white nb-shadow">
-        <table className="w-full min-w-[780px] border-collapse text-left text-sm">
-          <thead>
+      <div className="max-h-[70vh] overflow-auto rounded-xl border-2 border-zinc-900 bg-white nb-shadow">
+        <table className="w-full min-w-[860px] border-collapse text-left text-sm">
+          <thead className="sticky top-0 z-10">
             <tr className="border-b-2 border-zinc-900 bg-[#00529B] text-white">
               <th className="w-12 border-r border-blue-800 p-3 text-center font-extrabold">
                 No
@@ -56,7 +56,10 @@ export function AcStoreSummaryList({
               <th className="w-40 border-r border-blue-800 p-3 font-extrabold">
                 Tertunda Terlama
               </th>
-              <th className="w-64 p-3 text-center font-extrabold">Aksi</th>
+              <th className="min-w-[160px] border-r border-blue-800 p-3 font-extrabold">
+                Update Terakhir
+              </th>
+              <th className="w-60 p-3 text-center font-extrabold">Aksi</th>
             </tr>
           </thead>
           <tbody>
@@ -65,13 +68,14 @@ export function AcStoreSummaryList({
               return (
                 <tr
                   key={store.kode_toko}
-                  className={`border-b border-zinc-300 ${
+                  onClick={() => onOpenStoreOrders(store.kode_toko)}
+                  className={`cursor-pointer border-b border-zinc-300 ${
                     store.belum_diisi > 0
                       ? "bg-amber-50/60"
                       : idx % 2 === 0
                         ? "bg-white"
                         : "bg-[#FFFDF5]"
-                  } hover:bg-blue-50/50`}
+                  } hover:bg-blue-50/70`}
                 >
                   <td className="border-r border-zinc-300 p-3 text-center font-bold text-zinc-600">
                     {idx + 1}
@@ -111,7 +115,21 @@ export function AcStoreSummaryList({
                   <td className="border-r border-zinc-300 p-3">
                     {store.max_sla ? <SlaBadge sla={store.max_sla} /> : "-"}
                   </td>
-                  <td className="p-2.5">
+                  <td className="border-r border-zinc-300 p-3 text-xs text-zinc-700">
+                    {store.last_updated_by ? (
+                      <span className="font-bold text-zinc-900">
+                        {store.last_updated_by}
+                      </span>
+                    ) : store.latest_jam ? (
+                      <span>Tarikan {store.latest_jam}</span>
+                    ) : (
+                      "-"
+                    )}
+                  </td>
+                  <td
+                    className="p-2.5"
+                    onClick={(e) => e.stopPropagation()}
+                  >
                     <div className="flex items-center justify-center gap-2">
                       <button
                         type="button"

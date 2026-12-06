@@ -42,7 +42,7 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
   const [showSampaiTujuan, setShowSampaiTujuan] = useState(false);
   const [quickFilter, setQuickFilter] = useState<KpiQuickFilter>("ALL");
   const [searchQuery, setSearchQuery] = useState("");
-  const [viewMode, setViewMode] = useState<"TABLE" | "CARD">("TABLE");
+  const [viewMode, setViewMode] = useState<"TABLE" | "CARD">("CARD");
 
   const [tickets, setTickets] = useState<MonitoringTicket[]>([]);
   const [latestAvailableDate, setLatestAvailableDate] = useState<string | null>(
@@ -64,12 +64,9 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
 
   const lastFocusRefreshRef = useRef<number>(0);
 
-  // Set default mode kartu di HP kecil & baca nama pelapor tersimpan
+  // Baca nama pelapor tersimpan
   useEffect(() => {
     const id = setTimeout(() => {
-      if (window.innerWidth < 768) {
-        setViewMode("CARD");
-      }
       try {
         const saved = window.localStorage.getItem(REPORTER_STORAGE_KEY);
         if (saved) setReporterName(saved);
@@ -360,25 +357,24 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
   }
 
   return (
-    <div className="space-y-5">
+    <div className={`space-y-4 ${selectedIds.length > 0 ? "pb-24 sm:pb-0" : ""}`}>
       {/* Toast Sukses */}
       {toastMsg && (
-        <div className="fixed bottom-5 right-5 z-50 flex items-center gap-2 rounded-xl border-2 border-zinc-900 bg-[#10B981] px-4 py-3 text-sm font-extrabold text-white nb-shadow">
+        <div className="fixed bottom-4 left-4 right-4 z-50 flex items-center justify-center gap-2 rounded-xl border-2 border-zinc-900 bg-[#10B981] px-4 py-3 text-sm font-extrabold text-white sm:left-auto sm:right-5 nb-shadow">
           <CheckCircle2 className="h-5 w-5 shrink-0" />
           <span>{toastMsg}</span>
         </div>
       )}
 
       {/* Bar Identitas Pelapor Toko (Opsional, diingat otomatis) */}
-      <section className="flex flex-col gap-3 rounded-xl border-2 border-zinc-900 bg-white p-4 sm:flex-row sm:items-center sm:justify-between nb-shadow-sm">
-        <div>
-          <h1 className="text-lg font-black text-zinc-900 sm:text-xl">
-            Daftar Pengiriman Pending — [{session.kode_toko}] {session.nama_toko}
+      <section className="flex flex-col gap-3 rounded-xl border-2 border-zinc-900 bg-white p-3.5 sm:flex-row sm:items-center sm:justify-between sm:p-4 nb-shadow-sm">
+        <div className="min-w-0">
+          <h1 className="text-base font-black text-zinc-900 sm:text-xl">
+            Pendingan Toko [{session.kode_toko}]
           </h1>
-          <p className="text-sm text-zinc-600">
-            AC: <strong>{session.nama_ac || "-"}</strong> • AM:{" "}
-            <strong>{session.nama_am || "-"}</strong>
-            {lastLoadedLabel && ` • Terakhir dimuat: ${lastLoadedLabel}`}
+          <p className="text-xs text-zinc-600 sm:text-sm">
+            AC: <strong>{session.nama_ac || "-"}</strong>
+            {lastLoadedLabel && ` • Dimuat ${lastLoadedLabel}`}
           </p>
         </div>
 
@@ -391,7 +387,7 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
             placeholder="Nama Anda (mis: Budi COS)"
             aria-label="Nama Pelapor"
             maxLength={60}
-            className="w-full rounded-xl border-2 border-zinc-900 bg-[#FFFDF5] px-3 py-2 text-sm font-bold text-zinc-900 placeholder:font-normal placeholder:text-zinc-400 sm:w-56"
+            className="w-full rounded-xl border-2 border-zinc-900 bg-[#FFFDF5] px-3 py-2.5 text-sm font-bold text-zinc-900 placeholder:font-normal placeholder:text-zinc-400 sm:w-56 sm:py-2"
           />
         </div>
       </section>
@@ -406,66 +402,25 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
         onSelectFilter={setQuickFilter}
       />
 
-      {/* Toolbar Filter + Switch Tabel Excel / Kartu */}
-      <section className="space-y-3 rounded-xl border-2 border-zinc-900 bg-white p-4 nb-shadow-sm">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-2.5">
-            <label className="inline-flex items-center gap-2 rounded-xl border-2 border-zinc-900 bg-[#FFFDF5] px-3 py-2 text-sm font-extrabold text-zinc-900">
-              <Calendar className="h-4 w-4 text-[#00529B]" />
+      {/* Toolbar Filter HP-First */}
+      <section className="space-y-3 rounded-xl border-2 border-zinc-900 bg-white p-3.5 sm:p-4 nb-shadow-sm">
+        <div className="grid grid-cols-1 gap-2.5 sm:flex sm:flex-wrap sm:items-center sm:justify-between">
+          <div className="grid grid-cols-2 gap-2 sm:flex sm:items-center sm:gap-2.5">
+            <label className="inline-flex items-center justify-between gap-1.5 rounded-xl border-2 border-zinc-900 bg-[#FFFDF5] px-3 py-2.5 text-sm font-extrabold text-zinc-900 sm:py-2">
+              <Calendar className="h-4 w-4 shrink-0 text-[#00529B]" />
               <input
                 type="date"
                 value={tanggal}
                 onChange={(e) => handleDateChange(e.target.value)}
-                className="bg-transparent font-extrabold text-zinc-900 focus:outline-none"
+                className="w-full min-w-0 bg-transparent text-xs font-extrabold text-zinc-900 focus:outline-none sm:text-sm"
               />
             </label>
-
-            <div className="relative min-w-[220px] flex-1 sm:w-64">
-              <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-500" />
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Cari No. Shipment / Konsumen..."
-                className="w-full rounded-xl border-2 border-zinc-900 bg-[#FFFDF5] py-2 pl-9 pr-3 text-sm font-bold text-zinc-900 placeholder:font-normal placeholder:text-zinc-400"
-              />
-            </div>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            {/* Switch Mode Tabel Excel vs Kartu */}
-            <div className="inline-flex rounded-xl border-2 border-zinc-900 bg-[#FFFDF5] p-0.5">
-              <button
-                type="button"
-                onClick={() => setViewMode("TABLE")}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-extrabold transition-all ${
-                  viewMode === "TABLE"
-                    ? "bg-[#00529B] text-white"
-                    : "text-zinc-800 hover:bg-zinc-200"
-                }`}
-              >
-                <Table2 className="h-4 w-4" />
-                <span>Tabel (Excel)</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setViewMode("CARD")}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-extrabold transition-all ${
-                  viewMode === "CARD"
-                    ? "bg-[#00529B] text-white"
-                    : "text-zinc-800 hover:bg-zinc-200"
-                }`}
-              >
-                <LayoutList className="h-4 w-4" />
-                <span>Kartu (HP)</span>
-              </button>
-            </div>
 
             <button
               type="button"
               onClick={() => loadTickets(tanggal, showSampaiTujuan)}
               disabled={loading}
-              className="inline-flex items-center gap-1.5 rounded-xl border-2 border-zinc-900 bg-[#FFD100] px-3.5 py-2 text-xs font-extrabold text-zinc-900 hover:bg-yellow-300 disabled:opacity-60"
+              className="inline-flex items-center justify-center gap-1.5 rounded-xl border-2 border-zinc-900 bg-[#FFD100] px-3.5 py-2.5 text-xs font-extrabold text-zinc-900 hover:bg-yellow-300 disabled:opacity-60 sm:py-2"
             >
               <RefreshCw
                 className={`h-4 w-4 ${loading ? "animate-spin" : ""}`}
@@ -473,11 +428,50 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
               <span>Muat Ulang</span>
             </button>
           </div>
+
+          <div className="relative w-full sm:w-64">
+            <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-500" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Cari No. Shipment / Nama..."
+              className="w-full rounded-xl border-2 border-zinc-900 bg-[#FFFDF5] py-2.5 pl-9 pr-3 text-sm font-bold text-zinc-900 placeholder:font-normal placeholder:text-zinc-400 sm:py-2"
+            />
+          </div>
+
+          {/* Switch Mode opsional (terutama bila dibuka di PC toko) */}
+          <div className="hidden items-center rounded-xl border-2 border-zinc-900 bg-[#FFFDF5] p-0.5 sm:inline-flex">
+            <button
+              type="button"
+              onClick={() => setViewMode("CARD")}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-extrabold transition-all ${
+                viewMode === "CARD"
+                  ? "bg-[#00529B] text-white"
+                  : "text-zinc-800 hover:bg-zinc-200"
+              }`}
+            >
+              <LayoutList className="h-4 w-4" />
+              <span>Kartu</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode("TABLE")}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-extrabold transition-all ${
+                viewMode === "TABLE"
+                  ? "bg-[#00529B] text-white"
+                  : "text-zinc-800 hover:bg-zinc-200"
+              }`}
+            >
+              <Table2 className="h-4 w-4" />
+              <span>Tabel</span>
+            </button>
+          </div>
         </div>
 
         {/* Filter Status + Toggle Sampai Tujuan */}
-        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-          <div className="flex flex-wrap gap-1.5">
+        <div className="flex flex-col gap-2.5 pt-1 sm:flex-row sm:items-center sm:justify-between">
+          <div className="grid grid-cols-2 gap-1.5 sm:flex sm:flex-wrap">
             {(
               [
                 { id: "ALL", label: "Semua Aktif" },
@@ -490,7 +484,7 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
                 key={chip.id}
                 type="button"
                 onClick={() => setQuickFilter(chip.id)}
-                className={`rounded-lg border-2 border-zinc-900 px-3 py-1 text-xs font-extrabold transition-all ${
+                className={`rounded-lg border-2 border-zinc-900 px-3 py-2 text-xs font-extrabold transition-all sm:py-1 ${
                   quickFilter === chip.id
                     ? "bg-zinc-900 text-white"
                     : "bg-[#FFFDF5] text-zinc-800 hover:bg-zinc-100"
@@ -509,7 +503,7 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
               className="h-4 w-4 accent-[#00529B]"
             />
             <span>
-              Tampilkan yang sudah &ldquo;Sampai Tujuan&rdquo;
+              Tampilkan &ldquo;Sampai Tujuan&rdquo;
               {hiddenSampaiTujuanCount > 0
                 ? ` (${hiddenSampaiTujuanCount} disembunyikan)`
                 : ""}
@@ -526,20 +520,20 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
         </div>
       )}
 
-      {/* Floating / Sticky Batch Action Bar */}
+      {/* Floating Sticky Bottom Batch Action Bar di HP */}
       {selectedIds.length > 0 && (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border-2 border-zinc-900 bg-[#00529B] px-4 py-3 text-white nb-shadow">
+        <div className="fixed inset-x-3 bottom-3 z-40 flex flex-wrap items-center justify-between gap-2 rounded-xl border-2 border-zinc-900 bg-[#00529B] px-3.5 py-3 text-white sm:static sm:px-4 nb-shadow-lg">
           <div className="flex items-center gap-2 text-sm font-extrabold">
-            <Layers className="h-5 w-5 text-[#FFD100]" />
-            <span>Terpilih {selectedIds.length} shipment</span>
+            <Layers className="h-5 w-5 shrink-0 text-[#FFD100]" />
+            <span>{selectedIds.length} dipilih</span>
           </div>
           <div className="flex items-center gap-2">
             <button
               type="button"
               onClick={() => setSelectedIds([])}
-              className="rounded-lg border-2 border-zinc-900 bg-white px-3 py-1.5 text-xs font-extrabold text-zinc-900"
+              className="rounded-lg border-2 border-zinc-900 bg-white px-3 py-2 text-xs font-extrabold text-zinc-900 sm:py-1.5"
             >
-              Batal Pilih
+              Batal
             </button>
             <button
               type="button"
@@ -548,9 +542,9 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
                   tickets.filter((t) => selectedIds.includes(t.id))
                 )
               }
-              className="rounded-lg border-2 border-zinc-900 bg-[#FFD100] px-4 py-1.5 text-xs font-extrabold text-zinc-900 hover:bg-yellow-300"
+              className="rounded-lg border-2 border-zinc-900 bg-[#FFD100] px-3.5 py-2 text-xs font-extrabold text-zinc-900 hover:bg-yellow-300 sm:py-1.5"
             >
-              Isi Alasan Sekaligus ({selectedIds.length})
+              Isi Sekaligus ({selectedIds.length})
             </button>
           </div>
         </div>
