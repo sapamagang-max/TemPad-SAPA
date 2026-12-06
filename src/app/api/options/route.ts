@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { DEFAULT_REQ_BATAL_CATEGORIES } from "@/lib/ac-am-status";
 import { getSupabaseAdmin } from "@/lib/supabase";
 
 const ALLOWED_CATEGORIES = [
@@ -6,6 +7,7 @@ const ALLOWED_CATEGORIES = [
   "kondisi_motor",
   "grouping",
   "status_konfirmasi",
+  "alasan_req_batal",
 ] as const;
 
 export async function GET() {
@@ -20,11 +22,15 @@ export async function GET() {
 
     if (error) throw new Error(error.message);
 
-    const grouped: Record<string, Array<{ id: number; label: string; urutan: number }>> = {
+    const grouped: Record<
+      string,
+      Array<{ id: number; label: string; urutan: number }>
+    > = {
       status: [],
       kondisi_motor: [],
       grouping: [],
       status_konfirmasi: [],
+      alasan_req_batal: [],
     };
 
     for (const row of data ?? []) {
@@ -37,11 +43,22 @@ export async function GET() {
       }
     }
 
+    // Jika tabel belum memiliki opsi alasan_req_batal, gunakan 8 pilihan default dari template
+    if (grouped.alasan_req_batal.length === 0) {
+      grouped.alasan_req_batal = DEFAULT_REQ_BATAL_CATEGORIES.map(
+        (label, index) => ({
+          id: -(index + 1),
+          label,
+          urutan: index + 1,
+        })
+      );
+    }
+
     return NextResponse.json(
       { ok: true, options: grouped },
       {
         headers: {
-          "Cache-Control": "public, s-maxage=60, stale-while-revalidate=120",
+          "Cache-Control": "no-store",
         },
       }
     );
