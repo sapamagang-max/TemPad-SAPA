@@ -67,7 +67,10 @@ export function ReportDrawer({
   const first = tickets[0];
 
   const [namaPejabat, setNamaPejabat] = useState(
-    () => (isBatch ? defaultReporterName : first.nama_pejabat || defaultReporterName)
+    () =>
+      isBatch
+        ? defaultReporterName
+        : first.nama_pejabat || defaultReporterName
   );
   const [status, setStatus] = useState(() =>
     isBatch
@@ -114,7 +117,8 @@ export function ReportDrawer({
     } else if (preset === "PUSAT") {
       setStatus("Eskalasi Pusat Bantuan");
       setGrouping("Kendala Aplikasi / Sistem");
-      if (!kendala.trim()) setKendala("Butuh bantuan pengecekan dari Pusat / HO");
+      if (!kendala.trim())
+        setKendala("Butuh bantuan pengecekan dari Pusat / HO");
     }
   }
 
@@ -129,7 +133,9 @@ export function ReportDrawer({
       jumlahPersonil.trim() === "" ? null : Number(jumlahPersonil.trim());
     if (
       parsedPersonil !== null &&
-      (!Number.isInteger(parsedPersonil) || parsedPersonil < 0 || parsedPersonil > 99)
+      (!Number.isInteger(parsedPersonil) ||
+        parsedPersonil < 0 ||
+        parsedPersonil > 99)
     ) {
       setErrorMsg("Jumlah personil harus berupa angka 0–99.");
       return;
@@ -159,30 +165,30 @@ export function ReportDrawer({
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/50 p-0 sm:items-center sm:p-4">
-      <div className="max-h-[92vh] w-full max-w-2xl overflow-y-auto rounded-t-2xl border-2 border-zinc-900 bg-[#FFFDF5] p-5 sm:rounded-2xl nb-shadow-lg">
+    <div className="fixed inset-0 z-50 flex items-end justify-center bg-slate-900/50 p-0 sm:items-center sm:p-4">
+      <div className="max-h-[92vh] w-full max-w-2xl overflow-y-auto rounded-t-2xl border border-slate-300 bg-white p-5 shadow-xl sm:rounded-xl">
         {/* Header Modal */}
-        <div className="flex items-start justify-between gap-3 border-b-2 border-zinc-900 pb-4">
+        <div className="flex items-start justify-between gap-3 border-b border-slate-200 pb-3.5">
           <div>
-            <p className="text-xs font-extrabold uppercase tracking-wide text-[#00529B]">
+            <p className="text-xs font-bold uppercase tracking-wide text-[#107C41]">
               {isBatch
                 ? `Isi Sekaligus (${tickets.length} Order Terpilih)`
                 : "Form Laporan Order Pending"}
             </p>
             {isBatch ? (
-              <h2 className="mt-0.5 text-xl font-black text-zinc-900">
+              <h2 className="mt-0.5 text-lg font-bold text-slate-900">
                 Terapkan Laporan ke {tickets.length} Shipment
               </h2>
             ) : (
               <div className="mt-1 flex flex-wrap items-center gap-2">
-                <h2 className="text-xl font-black text-zinc-900">
+                <h2 className="font-mono text-lg font-bold text-slate-900">
                   {first.shipment}
                 </h2>
                 <SlaBadge sla={first.sla} />
               </div>
             )}
             {!isBatch && (
-              <p className="mt-1 text-sm text-zinc-700">
+              <p className="mt-0.5 text-xs text-slate-600">
                 Konsumen: <strong>{first.nama_konsumen || "-"}</strong> •{" "}
                 {first.payment || "-"} • Jam {first.last_jam || first.jam}
               </p>
@@ -192,24 +198,22 @@ export function ReportDrawer({
             type="button"
             onClick={onClose}
             aria-label="Tutup form"
-            className="rounded-lg border-2 border-zinc-900 bg-white p-2 text-zinc-900 hover:bg-zinc-100"
+            className="rounded-lg border border-slate-300 bg-slate-50 p-2 text-slate-600 hover:bg-slate-100"
           >
-            <X className="h-5 w-5" />
+            <X className="h-4 w-4" />
           </button>
         </div>
 
-        {/* Catatan Terakhir dari HO / Jam Sebelumnya */}
+        {/* Catatan Terakhir */}
         {!isBatch && (first.kendala || first.previous_report_summary) && (
-          <div className="mt-4 rounded-xl border-2 border-zinc-900 bg-amber-50 p-3.5 text-sm text-zinc-900">
-            <div className="flex items-center gap-1.5 font-extrabold">
-              <MessageSquareWarning className="h-4 w-4 text-amber-700" />
+          <div className="mt-3.5 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-950">
+            <div className="flex items-center gap-1.5 font-bold">
+              <MessageSquareWarning className="h-4 w-4 text-amber-600" />
               <span>Catatan Sebelumnya</span>
             </div>
-            {first.kendala && (
-              <p className="mt-1 text-zinc-800">{first.kendala}</p>
-            )}
+            {first.kendala && <p className="mt-1">{first.kendala}</p>}
             {first.previous_report_summary && (
-              <p className="mt-1 text-xs font-semibold text-zinc-700">
+              <p className="mt-1 font-medium text-amber-800">
                 Riwayat jam {first.previous_report_summary.jam}:{" "}
                 {first.previous_report_summary.status}
                 {first.previous_report_summary.kendala
@@ -220,64 +224,63 @@ export function ReportDrawer({
           </div>
         )}
 
-        {/* Tombol Pilih Cepat 1-Klik */}
+        {/* Pilihan Cepat 1-Klik */}
         <div className="mt-4">
-          <p className="flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wide text-zinc-700">
-            <Zap className="h-4 w-4 text-[#E31E24]" />
+          <p className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wide text-slate-600">
+            <Zap className="h-3.5 w-3.5 text-[#107C41]" />
             <span>Pilih Cepat (1 Klik Langsung Terisi):</span>
           </p>
           <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
             <button
               type="button"
               onClick={() => applyQuickPreset("OTW")}
-              className="rounded-xl border-2 border-zinc-900 bg-white px-3.5 py-2.5 text-left text-sm font-bold text-zinc-900 hover:bg-blue-50"
+              className="rounded-lg border border-slate-300 bg-slate-50 px-3 py-2 text-left text-xs font-bold text-slate-800 hover:border-[#107C41] hover:bg-emerald-50"
             >
               🛵 Sedang Diantar Driver
             </button>
             <button
               type="button"
               onClick={() => applyQuickPreset("SELESAI")}
-              className="rounded-xl border-2 border-zinc-900 bg-white px-3.5 py-2.5 text-left text-sm font-bold text-zinc-900 hover:bg-emerald-50"
+              className="rounded-lg border border-slate-300 bg-slate-50 px-3 py-2 text-left text-xs font-bold text-slate-800 hover:border-[#107C41] hover:bg-emerald-50"
             >
               ✅ Sudah Diterima Konsumen
             </button>
             <button
               type="button"
               onClick={() => applyQuickPreset("MOTOR")}
-              className="rounded-xl border-2 border-zinc-900 bg-white px-3.5 py-2.5 text-left text-sm font-bold text-zinc-900 hover:bg-amber-50"
+              className="rounded-lg border border-slate-300 bg-slate-50 px-3 py-2 text-left text-xs font-bold text-slate-800 hover:border-[#107C41] hover:bg-emerald-50"
             >
               🔧 Kendala Motor / Armada
             </button>
             <button
               type="button"
               onClick={() => applyQuickPreset("PUSAT")}
-              className="rounded-xl border-2 border-zinc-900 bg-white px-3.5 py-2.5 text-left text-sm font-bold text-zinc-900 hover:bg-red-50"
+              className="rounded-lg border border-slate-300 bg-slate-50 px-3 py-2 text-left text-xs font-bold text-slate-800 hover:border-[#107C41] hover:bg-emerald-50"
             >
               🆘 Butuh Bantuan Pusat / HO
             </button>
           </div>
         </div>
 
-        <form onSubmit={handleFormSubmit} className="mt-5 space-y-4">
+        <form onSubmit={handleFormSubmit} className="mt-4 space-y-3.5">
           {errorMsg && (
-            <div className="rounded-xl border-2 border-zinc-900 bg-red-50 p-3 text-sm font-bold text-[#E31E24]">
+            <div className="rounded-lg border border-red-300 bg-red-50 p-3 text-xs font-bold text-red-700">
               {errorMsg}
             </div>
           )}
 
-          {/* Pesanan Telat Karena Apa (Alasan / Grouping) */}
           <div>
             <label
               htmlFor="report-grouping"
-              className="block text-sm font-extrabold text-zinc-900"
+              className="block text-xs font-bold text-slate-700"
             >
-              Pesanan Ini Telat Karena Apa? (Pilihan dari SistemSAPA)
+              Pesanan Ini Telat Karena Apa? (Dropdown SistemSAPA)
             </label>
             <select
               id="report-grouping"
               value={grouping}
               onChange={(e) => setGrouping(e.target.value)}
-              className="mt-1.5 w-full rounded-xl border-2 border-zinc-900 bg-white px-3.5 py-3 text-base font-bold text-zinc-900 focus:outline-none focus:ring-2 focus:ring-[#00529B]"
+              className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm font-semibold text-slate-900 focus:border-[#107C41] focus:outline-none focus:ring-2 focus:ring-[#107C41]/20"
             >
               <option value="">-- Pilih Alasan / Jenis Masalah --</option>
               {options.grouping.map((opt) => (
@@ -288,12 +291,11 @@ export function ReportDrawer({
             </select>
           </div>
 
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            {/* Status Penanganan */}
+          <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
             <div>
               <label
                 htmlFor="report-status"
-                className="block text-sm font-extrabold text-zinc-900"
+                className="block text-xs font-bold text-slate-700"
               >
                 Status Penanganan *
               </label>
@@ -302,7 +304,7 @@ export function ReportDrawer({
                 value={status}
                 onChange={(e) => setStatus(e.target.value)}
                 required
-                className="mt-1.5 w-full rounded-xl border-2 border-zinc-900 bg-white px-3.5 py-3 text-base font-bold text-zinc-900 focus:outline-none focus:ring-2 focus:ring-[#00529B]"
+                className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm font-semibold text-slate-900 focus:border-[#107C41] focus:outline-none focus:ring-2 focus:ring-[#107C41]/20"
               >
                 {options.status.map((opt) => (
                   <option key={opt.id} value={opt.label}>
@@ -312,11 +314,10 @@ export function ReportDrawer({
               </select>
             </div>
 
-            {/* Kondisi Motor */}
             <div>
               <label
                 htmlFor="report-motor"
-                className="block text-sm font-extrabold text-zinc-900"
+                className="block text-xs font-bold text-slate-700"
               >
                 Kondisi Motor &amp; Driver
               </label>
@@ -324,7 +325,7 @@ export function ReportDrawer({
                 id="report-motor"
                 value={kondisiMotor}
                 onChange={(e) => setKondisiMotor(e.target.value)}
-                className="mt-1.5 w-full rounded-xl border-2 border-zinc-900 bg-white px-3.5 py-3 text-base font-bold text-zinc-900 focus:outline-none focus:ring-2 focus:ring-[#00529B]"
+                className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm font-semibold text-slate-900 focus:border-[#107C41] focus:outline-none focus:ring-2 focus:ring-[#107C41]/20"
               >
                 <option value="">-- Pilih Kondisi Motor --</option>
                 {options.kondisi_motor.map((opt) => (
@@ -336,22 +337,21 @@ export function ReportDrawer({
             </div>
           </div>
 
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            {/* Jumlah Personil */}
+          <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
             <div>
-              <span className="block text-sm font-extrabold text-zinc-900">
+              <span className="block text-xs font-bold text-slate-700">
                 Jumlah Personil Toko Piket
               </span>
-              <div className="mt-1.5 flex items-center gap-1.5">
+              <div className="mt-1 flex items-center gap-1.5">
                 {["1", "2", "3", "4", "5"].map((num) => (
                   <button
                     key={num}
                     type="button"
                     onClick={() => setJumlahPersonil(num)}
-                    className={`h-11 w-11 rounded-xl border-2 border-zinc-900 text-base font-black transition-all ${
+                    className={`h-10 w-10 rounded-lg border text-sm font-bold transition-colors ${
                       jumlahPersonil === num
-                        ? "bg-[#00529B] text-white"
-                        : "bg-white text-zinc-900 hover:bg-zinc-100"
+                        ? "border-[#107C41] bg-[#107C41] text-white"
+                        : "border-slate-300 bg-slate-50 text-slate-800 hover:bg-slate-100"
                     }`}
                   >
                     {num}
@@ -365,18 +365,17 @@ export function ReportDrawer({
                   onChange={(e) => setJumlahPersonil(e.target.value)}
                   placeholder="Lain"
                   aria-label="Jumlah personil lainnya"
-                  className="h-11 w-16 rounded-xl border-2 border-zinc-900 bg-white px-2 text-center text-base font-bold text-zinc-900"
+                  className="h-10 w-16 rounded-lg border border-slate-300 bg-white px-2 text-center text-sm font-semibold text-slate-900"
                 />
               </div>
             </div>
 
-            {/* Nama Pelapor */}
             <div>
               <label
                 htmlFor="report-reporter"
-                className="block text-sm font-extrabold text-zinc-900"
+                className="block text-xs font-bold text-slate-700"
               >
-                Nama &amp; Jabatan Pelapor (Otomatis Diingat)
+                Nama &amp; Jabatan Pelapor
               </label>
               <input
                 id="report-reporter"
@@ -385,16 +384,15 @@ export function ReportDrawer({
                 onChange={(e) => setNamaPejabat(e.target.value)}
                 placeholder="Contoh: Budi (COS)"
                 maxLength={80}
-                className="mt-1.5 h-11 w-full rounded-xl border-2 border-zinc-900 bg-white px-3.5 text-base font-bold text-zinc-900 placeholder:font-normal placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-[#00529B]"
+                className="mt-1 h-10 w-full rounded-lg border border-slate-300 bg-white px-3 text-sm font-semibold text-slate-900 placeholder:font-normal placeholder:text-slate-400 focus:border-[#107C41] focus:outline-none"
               />
             </div>
           </div>
 
-          {/* Keterangan Tambahan + Quick Chips */}
           <div>
             <label
               htmlFor="report-kendala"
-              className="block text-sm font-extrabold text-zinc-900"
+              className="block text-xs font-bold text-slate-700"
             >
               Keterangan Tambahan / Tindak Lanjut
             </label>
@@ -404,7 +402,7 @@ export function ReportDrawer({
                   key={note}
                   type="button"
                   onClick={() => setKendala(note)}
-                  className="rounded-lg border border-zinc-900 bg-white px-2.5 py-1 text-xs font-bold text-zinc-800 hover:bg-amber-50"
+                  className="rounded-md border border-slate-300 bg-slate-50 px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-emerald-50"
                 >
                   + {note}
                 </button>
@@ -415,31 +413,31 @@ export function ReportDrawer({
               rows={3}
               value={kendala}
               onChange={(e) => setKendala(e.target.value)}
-              placeholder="Tulis keterangan singkat kondisi di toko/lapangan..."
-              className="mt-2 w-full rounded-xl border-2 border-zinc-900 bg-white p-3 text-base text-zinc-900 placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-[#00529B]"
+              placeholder="Tulis keterangan singkat kondisi di toko..."
+              className="mt-2 w-full rounded-lg border border-slate-300 bg-white p-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-[#107C41] focus:outline-none"
             />
           </div>
 
-          <div className="sticky -bottom-5 -mx-5 mt-2 flex flex-col-reverse gap-2 border-t-2 border-zinc-900 bg-[#FFFDF5] px-5 py-3.5 sm:static sm:mx-0 sm:flex-row sm:justify-end sm:px-0 sm:pb-0">
+          <div className="sticky -bottom-5 -mx-5 mt-2 flex flex-col-reverse gap-2 border-t border-slate-200 bg-white px-5 py-3.5 sm:static sm:mx-0 sm:flex-row sm:justify-end sm:px-0 sm:pb-0">
             <button
               type="button"
               onClick={onClose}
               disabled={saving}
-              className="rounded-xl border-2 border-zinc-900 bg-white px-5 py-3 text-base font-extrabold text-zinc-900 hover:bg-zinc-100"
+              className="rounded-lg border border-slate-300 bg-white px-5 py-2.5 text-sm font-bold text-slate-700 hover:bg-slate-50"
             >
               Batal
             </button>
             <button
               type="submit"
               disabled={saving}
-              className="inline-flex items-center justify-center gap-2 rounded-xl border-2 border-zinc-900 bg-[#10B981] px-6 py-3.5 text-base font-extrabold text-white transition-all hover:bg-emerald-600 active:translate-x-[2px] active:translate-y-[2px] disabled:opacity-60 sm:py-3 nb-shadow-sm"
+              className="inline-flex items-center justify-center gap-2 rounded-lg bg-[#107C41] px-6 py-2.5 text-sm font-bold text-white transition-colors hover:bg-[#0B5A30] disabled:opacity-60"
             >
               {saving ? (
-                <Loader2 className="h-5 w-5 animate-spin" />
+                <Loader2 className="h-4 w-4 animate-spin" />
               ) : (
-                <Check className="h-5 w-5" />
+                <Check className="h-4 w-4" />
               )}
-              <span>Simpan Laporan ke SistemSAPA</span>
+              <span>Simpan ke SistemSAPA</span>
             </button>
           </div>
         </form>

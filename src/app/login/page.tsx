@@ -1,36 +1,39 @@
 import { Suspense } from "react";
-import { ClipboardList } from "lucide-react";
+import { FileSpreadsheet } from "lucide-react";
 import { RoleEntrySelector } from "@/components/RoleEntrySelector";
 
 export default function LoginPage() {
   return (
-    <main className="mx-auto flex w-full max-w-4xl flex-1 flex-col gap-6 px-4 py-8 sm:py-12">
-      <header className="rounded-xl border-2 border-zinc-900 bg-[#00529B] p-6 text-white nb-shadow-lg">
-        <div className="flex items-center gap-4">
-          <div className="flex h-14 w-14 shrink-0 items-center justify-center rounded-xl border-2 border-zinc-900 bg-[#FFD100] text-zinc-900">
-            <ClipboardList className="h-8 w-8" />
-          </div>
-          <div>
-            <h1 className="text-2xl font-extrabold tracking-tight sm:text-3xl">
-              TemPad-SAPA
-            </h1>
-            <p className="mt-0.5 text-sm text-blue-100 sm:text-base">
-              Pilih Toko atau Nama AC/AM Anda untuk Melihat &amp; Mengisi Laporan
-              Pendingan
-            </p>
+    <div className="flex min-h-screen flex-col bg-[#F3F4F6] text-slate-900">
+      <header className="border-b border-[#0B5A30] bg-[#107C41] text-white">
+        <div className="mx-auto flex w-full max-w-4xl items-center justify-between gap-3 px-4 py-3">
+          <div className="flex items-center gap-3">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-white/15 ring-1 ring-white/25">
+              <FileSpreadsheet className="h-6 w-6 text-white" />
+            </div>
+            <div>
+              <h1 className="text-lg font-bold tracking-tight sm:text-xl">
+                TemPad-SAPA
+              </h1>
+              <p className="text-xs text-emerald-100">
+                Pilih Toko atau Nama AC/AM untuk Membuka Sheet Laporan
+              </p>
+            </div>
           </div>
         </div>
       </header>
 
-      <Suspense
-        fallback={
-          <div className="rounded-xl border-2 border-zinc-900 bg-white p-6 text-base font-bold text-zinc-700 nb-shadow">
-            Menyiapkan pilihan peran...
-          </div>
-        }
-      >
-        <RoleEntrySelector />
-      </Suspense>
-    </main>
+      <main className="mx-auto w-full max-w-4xl flex-1 px-4 py-6">
+        <Suspense
+          fallback={
+            <div className="rounded-lg border border-slate-300 bg-white p-6 text-sm font-semibold text-slate-600">
+              Menyiapkan workbook...
+            </div>
+          }
+        >
+          <RoleEntrySelector />
+        </Suspense>
+      </main>
+    </div>
   );
 }

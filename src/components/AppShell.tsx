@@ -3,13 +3,11 @@
 import { useState, type ReactNode } from "react";
 import { useRouter } from "next/navigation";
 import {
-  ClipboardList,
+  FileSpreadsheet,
   ArrowLeftRight,
   Phone,
   Clock,
   ShieldCheck,
-  Store,
-  Briefcase,
   Loader2,
 } from "lucide-react";
 import type { BranchPicInfo } from "@/lib/pic-contact";
@@ -42,95 +40,56 @@ export function AppShell({ session, branchInfo, children }: AppShellProps) {
     null;
 
   const isToko = session.role === "TOKO";
-  const containerWidth = isToko ? "max-w-3xl" : "max-w-[1440px]";
+  const containerWidth = isToko ? "max-w-3xl" : "max-w-[1480px]";
+  const workbookTitle = isToko
+    ? `${session.kode_toko}_${session.nama_toko.replace(/\s+/g, "_")}.xlsx`
+    : `${session.role}_${session.supervisor_name.replace(/\s+/g, "_")}.xlsx`;
 
   return (
-    <div className="flex min-h-screen flex-col bg-[#FFFDF5]">
-      <header className="border-b-2 border-zinc-900 bg-[#00529B] text-white">
+    <div className="flex min-h-screen flex-col bg-[#F3F4F6] text-slate-900">
+      {/* Top Excel/Sheets Application Bar */}
+      <header className="border-b border-[#0B5A30] bg-[#107C41] text-white">
         <div
-          className={`mx-auto flex w-full ${containerWidth} flex-col gap-3 px-3.5 py-3.5 sm:flex-row sm:items-center sm:justify-between sm:px-5`}
+          className={`mx-auto flex w-full ${containerWidth} items-center justify-between gap-3 px-3 py-2.5 sm:px-5`}
         >
-          <div className="flex items-start justify-between gap-2.5">
-            <div className="flex items-start gap-2.5 sm:gap-3">
-              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border-2 border-zinc-900 bg-[#FFD100] text-zinc-900 sm:h-11 sm:w-11">
-                <ClipboardList className="h-5 w-5 sm:h-6 sm:w-6" />
-              </div>
-              <div className="min-w-0">
-                <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
-                  <span className="text-base font-extrabold tracking-tight sm:text-lg">
-                    TemPad-SAPA
-                  </span>
-                  {session.role === "TOKO" ? (
-                    <span className="inline-flex items-center gap-1 rounded-md border-2 border-zinc-900 bg-white px-2 py-0.5 text-xs font-extrabold text-[#00529B]">
-                      <Store className="h-3.5 w-3.5" />
-                      {session.kode_toko}
-                      {session.tipe_toko ? ` • ${session.tipe_toko}` : ""}
-                    </span>
-                  ) : (
-                    <span className="inline-flex items-center gap-1 rounded-md border-2 border-zinc-900 bg-[#FFD100] px-2 py-0.5 text-xs font-extrabold text-zinc-900">
-                      <Briefcase className="h-3.5 w-3.5" />
-                      {session.role}
-                    </span>
-                  )}
-                </div>
-
-                {session.role === "TOKO" ? (
-                  <p className="mt-0.5 truncate text-sm font-bold text-white sm:text-base">
-                    {session.nama_toko}{" "}
-                    <span className="text-xs font-normal text-blue-100 sm:text-sm">
-                      ({session.cabang})
-                    </span>
-                  </p>
-                ) : (
-                  <p className="mt-0.5 text-sm font-bold text-white sm:text-base">
-                    {session.supervisor_name}{" "}
-                    <span className="text-xs font-normal text-blue-100 sm:text-sm">
-                      (Cabang {session.cabang})
-                    </span>
-                  </p>
-                )}
-              </div>
+          <div className="flex min-w-0 items-center gap-2.5">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-white/15 ring-1 ring-white/25">
+              <FileSpreadsheet className="h-5 w-5 text-white" />
             </div>
-
-            {/* Tombol Ganti ringkas di HP */}
-            <button
-              type="button"
-              onClick={handleSwitchRole}
-              disabled={switching}
-              className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border-2 border-zinc-900 bg-[#FFD100] px-3 py-2 text-xs font-extrabold text-zinc-900 sm:hidden"
-            >
-              {switching ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <ArrowLeftRight className="h-3.5 w-3.5" />
-              )}
-              <span>Ganti</span>
-            </button>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <span className="text-sm font-bold tracking-tight sm:text-base">
+                  TemPad-SAPA
+                </span>
+                <span className="hidden rounded bg-white/20 px-2 py-0.5 font-mono text-xs font-medium text-emerald-50 sm:inline-block">
+                  {workbookTitle}
+                </span>
+              </div>
+              <p className="truncate text-xs text-emerald-100">
+                {isToko
+                  ? `[${session.kode_toko}] ${session.nama_toko} • Cabang ${session.cabang}`
+                  : `${session.role}: ${session.supervisor_name} • Cabang ${session.cabang}`}
+              </p>
+            </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-3">
+          <div className="flex shrink-0 items-center gap-2">
             {picDisplayName && (
-              <div className="w-full rounded-xl border-2 border-zinc-900 bg-white px-3 py-1.5 text-xs text-zinc-900 sm:w-auto sm:px-3.5 sm:py-2 nb-shadow-sm">
-                <div className="flex flex-wrap items-center justify-between gap-2 sm:block">
-                  <div className="flex items-center gap-1.5 font-extrabold text-[#00529B]">
-                    <ShieldCheck className="h-4 w-4 shrink-0" />
-                    <span>PIC HO: {picDisplayName}</span>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-3 text-zinc-700 sm:mt-0.5">
-                    {branchInfo?.pic_contact?.no_kantor && (
-                      <span className="inline-flex items-center gap-1 font-semibold">
-                        <Phone className="h-3 w-3" />
-                        {branchInfo.pic_contact.no_kantor}
-                      </span>
-                    )}
-                    {branchInfo?.pic_contact?.jam_shift && (
-                      <span className="inline-flex items-center gap-1">
-                        <Clock className="h-3 w-3" />
-                        {branchInfo.pic_contact.jam_shift}
-                      </span>
-                    )}
-                  </div>
-                </div>
+              <div className="hidden items-center gap-2 rounded-lg bg-white/15 px-3 py-1.5 text-xs text-white ring-1 ring-white/20 md:flex">
+                <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-200" />
+                <span className="font-semibold">PIC HO: {picDisplayName}</span>
+                {branchInfo?.pic_contact?.no_kantor && (
+                  <span className="inline-flex items-center gap-1 text-emerald-100">
+                    <Phone className="h-3 w-3" />
+                    {branchInfo.pic_contact.no_kantor}
+                  </span>
+                )}
+                {branchInfo?.pic_contact?.jam_shift && (
+                  <span className="inline-flex items-center gap-1 text-emerald-100">
+                    <Clock className="h-3 w-3" />
+                    {branchInfo.pic_contact.jam_shift}
+                  </span>
+                )}
               </div>
             )}
 
@@ -138,24 +97,59 @@ export function AppShell({ session, branchInfo, children }: AppShellProps) {
               type="button"
               onClick={handleSwitchRole}
               disabled={switching}
-              className="hidden items-center gap-2 rounded-xl border-2 border-zinc-900 bg-[#FFD100] px-4 py-2.5 text-sm font-extrabold text-zinc-900 transition-all hover:bg-yellow-300 active:translate-x-[2px] active:translate-y-[2px] disabled:opacity-60 sm:inline-flex nb-shadow-sm"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-white px-3 py-1.5 text-xs font-semibold text-[#107C41] shadow-sm transition hover:bg-emerald-50 disabled:opacity-60 sm:text-sm"
             >
               {switching ? (
                 <Loader2 className="h-4 w-4 animate-spin" />
               ) : (
                 <ArrowLeftRight className="h-4 w-4" />
               )}
-              <span>Ganti Toko / Peran</span>
+              <span className="sm:hidden">Ganti</span>
+              <span className="hidden sm:inline">Ganti Toko / Akun</span>
             </button>
           </div>
         </div>
       </header>
 
+      {/* Formula Bar (fx) Info Strip */}
+      <div className="border-b border-slate-300 bg-white">
+        <div
+          className={`mx-auto flex w-full ${containerWidth} items-center gap-2.5 px-3 py-1.5 text-xs text-slate-600 sm:px-5`}
+        >
+          <span className="rounded border border-slate-300 bg-slate-100 px-2 py-0.5 font-mono font-bold italic text-slate-700">
+            fx
+          </span>
+          <span className="truncate">
+            {isToko
+              ? `Sheet Toko [${session.kode_toko}] • Pilih atau ubah status order, otomatis tersinkron ke SistemSAPA HO`
+              : `Sheet Supervisi ${session.role} • Klik kolom Status Pesanan & Kategori seperti di Excel / Google Sheets`}
+          </span>
+          {picDisplayName && (
+            <span className="ml-auto shrink-0 font-medium text-[#107C41] md:hidden">
+              PIC HO: {picDisplayName}
+            </span>
+          )}
+        </div>
+      </div>
+
+      {/* Main Workbook Area */}
       <main
-        className={`mx-auto w-full ${containerWidth} flex-1 px-3.5 py-4 sm:px-5 sm:py-6`}
+        className={`mx-auto w-full ${containerWidth} flex-1 px-2.5 py-3 sm:px-5 sm:py-4`}
       >
         {children}
       </main>
+
+      {/* Excel-style Bottom Status Bar */}
+      <footer className="border-t border-slate-300 bg-[#E2E8F0] px-4 py-1.5 text-[11px] font-medium text-slate-600">
+        <div
+          className={`mx-auto flex w-full ${containerWidth} items-center justify-between`}
+        >
+          <span>Siap • Terhubung ke Database SistemSAPA</span>
+          <span className="hidden sm:inline">
+            Mode: {isToko ? "Tampilan HP Toko" : "Spreadsheet Laptop AC/AM"}
+          </span>
+        </div>
+      </footer>
     </div>
   );
 }

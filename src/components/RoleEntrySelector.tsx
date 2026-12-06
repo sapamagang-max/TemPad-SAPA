@@ -9,9 +9,9 @@ import {
   ArrowRight,
   Clock,
   Loader2,
-  CheckCircle2,
   Building2,
   X,
+  FileSpreadsheet,
 } from "lucide-react";
 
 type SelectedRoleMode = "TOKO" | "AC_AM" | null;
@@ -118,7 +118,6 @@ export function RoleEntrySelector() {
     return () => clearTimeout(id);
   }, []);
 
-  // Ambil daftar cabang sekali saat masuk mode AC/AM
   useEffect(() => {
     if (mode !== "AC_AM" || branches.length > 0) return;
     let active = true;
@@ -135,7 +134,6 @@ export function RoleEntrySelector() {
     };
   }, [mode, branches.length]);
 
-  // Autocomplete Toko
   useEffect(() => {
     if (mode !== "TOKO") return;
     const trimmed = storeQuery.trim();
@@ -172,7 +170,6 @@ export function RoleEntrySelector() {
     };
   }, [mode, storeQuery]);
 
-  // Autocomplete AC / AM
   useEffect(() => {
     if (mode !== "AC_AM") return;
     const trimmed = supervisorQuery.trim();
@@ -257,7 +254,7 @@ export function RoleEntrySelector() {
       });
       const data = await res.json();
       if (!res.ok || !data.ok) {
-        setErrorMsg(data.error || "Gagal membuka halaman toko.");
+        setErrorMsg(data.error || "Gagal membuka sheet toko.");
         setSubmittingKey(null);
         return;
       }
@@ -297,7 +294,7 @@ export function RoleEntrySelector() {
       });
       const data = await res.json();
       if (!res.ok || !data.ok) {
-        setErrorMsg(data.error || "Gagal membuka halaman AC/AM.");
+        setErrorMsg(data.error || "Gagal membuka sheet AC/AM.");
         setSubmittingKey(null);
         return;
       }
@@ -319,52 +316,54 @@ export function RoleEntrySelector() {
   }
 
   return (
-    <div className="space-y-6">
-      {/* Langkah 1: Pilih Peran */}
-      <section className="rounded-xl border-2 border-zinc-900 bg-white p-5 nb-shadow">
-        <p className="text-sm font-bold uppercase tracking-wide text-zinc-500">
-          Langkah 1 dari 2
-        </p>
-        <h2 className="mt-1 text-xl font-extrabold text-zinc-900">
-          Pilih Anda Masuk Sebagai Siapa:
-        </h2>
+    <div className="space-y-4">
+      {/* Langkah 1: Pilih Sheet Peran (Mirip Tab Workbook Excel) */}
+      <section className="overflow-hidden rounded-lg border border-slate-300 bg-white shadow-sm">
+        <div className="border-b border-slate-200 bg-slate-50 px-4 py-3">
+          <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wide text-slate-500">
+            <FileSpreadsheet className="h-4 w-4 text-[#107C41]" />
+            <span>Langkah 1 — Pilih Sheet Kerja Anda</span>
+          </div>
+          <h2 className="mt-0.5 text-lg font-bold text-slate-900">
+            Anda Masuk Sebagai Siapa?
+          </h2>
+        </div>
 
-        <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2">
+        <div className="grid grid-cols-1 gap-3 p-4 sm:grid-cols-2">
           <button
             type="button"
             onClick={() => {
               setMode("TOKO");
               setErrorMsg(null);
             }}
-            className={`flex items-start gap-4 rounded-xl border-2 border-zinc-900 p-5 text-left transition-all active:translate-x-[2px] active:translate-y-[2px] active:shadow-none ${
+            className={`flex items-center gap-3.5 rounded-lg border p-4 text-left transition-all ${
               mode === "TOKO"
-                ? "bg-[#00529B] text-white nb-shadow"
-                : "bg-[#FFFDF5] text-zinc-900 hover:bg-blue-50 nb-shadow-sm"
+                ? "border-[#107C41] bg-emerald-50 ring-2 ring-[#107C41]"
+                : "border-slate-300 bg-white hover:border-slate-400 hover:bg-slate-50"
             }`}
           >
             <div
-              className={`flex h-14 w-14 shrink-0 items-center justify-center rounded-xl border-2 border-zinc-900 ${
+              className={`flex h-12 w-12 shrink-0 items-center justify-center rounded-lg ${
                 mode === "TOKO"
-                  ? "bg-[#FFD100] text-zinc-900"
-                  : "bg-[#00529B] text-white"
+                  ? "bg-[#107C41] text-white"
+                  : "bg-emerald-100 text-[#107C41]"
               }`}
             >
-              <Store className="h-7 w-7" />
+              <Store className="h-6 w-6" />
             </div>
-            <div className="flex-1">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-lg font-extrabold">Saya Anak Toko</span>
-                {mode === "TOKO" && <CheckCircle2 className="h-5 w-5 shrink-0" />}
-              </div>
-              <p
-                className={`mt-1 text-sm ${
-                  mode === "TOKO" ? "text-blue-100" : "text-zinc-600"
-                }`}
-              >
-                Tampilan HP praktis untuk cek order toko &amp; isi alasan
-                keterlambatan dengan 1 klik.
+            <div className="min-w-0 flex-1">
+              <p className="text-base font-bold text-slate-900">
+                Saya Anak Toko
+              </p>
+              <p className="mt-0.5 text-xs text-slate-600">
+                Buka daftar order toko di HP &amp; pilih alasan keterlambatan.
               </p>
             </div>
+            <ArrowRight
+              className={`h-5 w-5 shrink-0 ${
+                mode === "TOKO" ? "text-[#107C41]" : "text-slate-400"
+              }`}
+            />
           </button>
 
           <button
@@ -373,197 +372,206 @@ export function RoleEntrySelector() {
               setMode("AC_AM");
               setErrorMsg(null);
             }}
-            className={`flex items-start gap-4 rounded-xl border-2 border-zinc-900 p-5 text-left transition-all active:translate-x-[2px] active:translate-y-[2px] active:shadow-none ${
+            className={`flex items-center gap-3.5 rounded-lg border p-4 text-left transition-all ${
               mode === "AC_AM"
-                ? "bg-[#FFD100] text-zinc-900 nb-shadow"
-                : "bg-[#FFFDF5] text-zinc-900 hover:bg-amber-50 nb-shadow-sm"
+                ? "border-[#1A73E8] bg-blue-50 ring-2 ring-[#1A73E8]"
+                : "border-slate-300 bg-white hover:border-slate-400 hover:bg-slate-50"
             }`}
           >
             <div
-              className={`flex h-14 w-14 shrink-0 items-center justify-center rounded-xl border-2 border-zinc-900 ${
+              className={`flex h-12 w-12 shrink-0 items-center justify-center rounded-lg ${
                 mode === "AC_AM"
-                  ? "bg-zinc-900 text-[#FFD100]"
-                  : "bg-[#FFD100] text-zinc-900"
+                  ? "bg-[#1A73E8] text-white"
+                  : "bg-blue-100 text-[#1A73E8]"
               }`}
             >
-              <Briefcase className="h-7 w-7" />
+              <Briefcase className="h-6 w-6" />
             </div>
-            <div className="flex-1">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-lg font-extrabold">Saya AC / AM</span>
-                {mode === "AC_AM" && (
-                  <CheckCircle2 className="h-5 w-5 shrink-0" />
-                )}
-              </div>
-              <p className="mt-1 text-sm text-zinc-700">
-                Tampilan Laptop ala Excel untuk pantau semua toko binaan &amp;
-                isi laporan pendingan secara cepat.
+            <div className="min-w-0 flex-1">
+              <p className="text-base font-bold text-slate-900">Saya AC / AM</p>
+              <p className="mt-0.5 text-xs text-slate-600">
+                Buka Spreadsheet laptop untuk seluruh toko yang Anda pegang.
               </p>
             </div>
+            <ArrowRight
+              className={`h-5 w-5 shrink-0 ${
+                mode === "AC_AM" ? "text-[#1A73E8]" : "text-slate-400"
+              }`}
+            />
           </button>
         </div>
       </section>
 
-      {/* Pesan Error Ramah */}
       {errorMsg && (
-        <div className="rounded-xl border-2 border-zinc-900 bg-red-50 p-4 text-base font-bold text-[#E31E24] nb-shadow-sm">
+        <div className="rounded-lg border border-red-300 bg-red-50 px-4 py-3 text-sm font-semibold text-red-700">
           {errorMsg}
         </div>
       )}
 
-      {/* Langkah 2A: Menu Anak Toko */}
+      {/* Langkah 2A: Pencarian Toko ala Tabel Spreadsheet */}
       {mode === "TOKO" && (
-        <section className="rounded-xl border-2 border-zinc-900 bg-white p-5 nb-shadow">
-          <p className="text-sm font-bold uppercase tracking-wide text-[#00529B]">
-            Langkah 2 dari 2 • Khusus Anak Toko
-          </p>
-          <h3 className="mt-1 text-xl font-extrabold text-zinc-900">
-            Ketik Kode Toko atau Nama Toko Anda
-          </h3>
-          <p className="mt-1 text-sm text-zinc-600">
-            Ketik minimal 2 huruf/angka, lalu klik langsung nama toko yang muncul di
-            bawah.
-          </p>
-
-          <div className="relative mt-4">
-            <Search className="pointer-events-none absolute left-4 top-1/2 h-5 w-5 -translate-y-1/2 text-zinc-500" />
-            <input
-              type="text"
-              value={storeQuery}
-              onChange={(e) => handleStoreQueryChange(e.target.value)}
-              placeholder="Contoh: 1AJX atau Sudirman..."
-              autoFocus
-              className="w-full rounded-xl border-2 border-zinc-900 bg-[#FFFDF5] py-3.5 pl-12 pr-12 text-lg font-bold text-zinc-900 placeholder:font-normal placeholder:text-zinc-400 focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#00529B]"
-            />
-            {storeQuery && (
-              <button
-                type="button"
-                onClick={() => handleStoreQueryChange("")}
-                aria-label="Hapus pencarian toko"
-                className="absolute right-3 top-1/2 -translate-y-1/2 rounded-lg p-1.5 text-zinc-500 hover:bg-zinc-200"
-              >
-                <X className="h-5 w-5" />
-              </button>
-            )}
+        <section className="overflow-hidden rounded-lg border border-slate-300 bg-white shadow-sm">
+          <div className="border-b border-slate-200 bg-slate-50 px-4 py-3">
+            <p className="text-xs font-semibold uppercase tracking-wide text-[#107C41]">
+              Langkah 2 — Cari Sheet Toko Anda
+            </p>
+            <h3 className="mt-0.5 text-base font-bold text-slate-900">
+              Ketik Kode Toko atau Nama Toko
+            </h3>
           </div>
 
-          {/* Hasil Rekomendasi Toko */}
-          <div className="mt-4">
+          <div className="p-4">
+            <div className="relative">
+              <Search className="pointer-events-none absolute left-3.5 top-1/2 h-5 w-5 -translate-y-1/2 text-slate-400" />
+              <input
+                type="text"
+                value={storeQuery}
+                onChange={(e) => handleStoreQueryChange(e.target.value)}
+                placeholder="Contoh: 1AJX atau Sudirman..."
+                autoFocus
+                className="w-full rounded-lg border border-slate-300 bg-white py-3 pl-11 pr-10 text-base font-semibold text-slate-900 placeholder:font-normal placeholder:text-slate-400 focus:border-[#107C41] focus:outline-none focus:ring-2 focus:ring-[#107C41]/20"
+              />
+              {storeQuery && (
+                <button
+                  type="button"
+                  onClick={() => handleStoreQueryChange("")}
+                  aria-label="Hapus pencarian toko"
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              )}
+            </div>
+
             {loadingStores && (
-              <div className="flex items-center gap-2 py-4 text-base font-semibold text-zinc-600">
-                <Loader2 className="h-5 w-5 animate-spin text-[#00529B]" />
-                <span>Mencari toko yang mirip...</span>
+              <div className="mt-3 flex items-center gap-2 text-sm font-medium text-slate-600">
+                <Loader2 className="h-4 w-4 animate-spin text-[#107C41]" />
+                <span>Mencari toko yang cocok...</span>
               </div>
             )}
 
-            {!loadingStores && storeQuery.trim().length >= 2 && storeResults.length === 0 && (
-              <div className="rounded-xl border-2 border-dashed border-zinc-400 bg-zinc-50 p-4 text-base text-zinc-700">
-                Tidak ada toko yang cocok dengan{" "}
-                <strong>&ldquo;{storeQuery.trim()}&rdquo;</strong>. Coba ketik kode
-                toko 4 karakter atau kata kunci nama jalan/toko.
-              </div>
-            )}
+            {!loadingStores &&
+              storeQuery.trim().length >= 2 &&
+              storeResults.length === 0 && (
+                <p className="mt-3 rounded-lg border border-dashed border-slate-300 bg-slate-50 px-4 py-3 text-sm text-slate-600">
+                  Tidak ada toko yang cocok dengan{" "}
+                  <strong>&ldquo;{storeQuery.trim()}&rdquo;</strong>. Coba
+                  ketik kode toko 4 karakter atau sebagian nama toko.
+                </p>
+              )}
 
             {!loadingStores && storeResults.length > 0 && (
-              <div className="space-y-2.5">
-                <p className="text-sm font-bold text-zinc-600">
-                  Pilih salah satu toko di bawah ini ({storeResults.length} ditemukan):
-                </p>
-                {storeResults.map((store) => {
-                  const isBusy = submittingKey === `TOKO:${store.kode_toko}`;
-                  return (
-                    <button
-                      key={store.kode_toko}
-                      type="button"
-                      disabled={Boolean(submittingKey)}
-                      onClick={() => enterAsToko(store)}
-                      className="flex w-full items-center justify-between gap-3 rounded-xl border-2 border-zinc-900 bg-[#FFFDF5] p-4 text-left transition-all hover:bg-blue-50 active:translate-x-[2px] active:translate-y-[2px] disabled:opacity-60 nb-shadow-sm"
-                    >
-                      <div className="min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="rounded-md border-2 border-zinc-900 bg-[#00529B] px-2.5 py-0.5 text-sm font-extrabold text-white">
+              <div className="mt-4 overflow-x-auto rounded-lg border border-slate-300">
+                <table className="w-full border-collapse text-left text-sm">
+                  <thead>
+                    <tr className="border-b border-slate-300 bg-slate-100 text-xs font-bold uppercase text-slate-600">
+                      <th className="w-10 border-r border-slate-300 px-2.5 py-2 text-center">
+                        #
+                      </th>
+                      <th className="border-r border-slate-300 px-3 py-2">
+                        Kode Toko
+                      </th>
+                      <th className="border-r border-slate-300 px-3 py-2">
+                        Nama Toko
+                      </th>
+                      <th className="hidden border-r border-slate-300 px-3 py-2 sm:table-cell">
+                        Cabang / AC
+                      </th>
+                      <th className="w-24 px-3 py-2 text-center">Aksi</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {storeResults.map((store, idx) => {
+                      const isBusy =
+                        submittingKey === `TOKO:${store.kode_toko}`;
+                      return (
+                        <tr
+                          key={store.kode_toko}
+                          onClick={() => enterAsToko(store)}
+                          className="cursor-pointer border-b border-slate-200 last:border-b-0 hover:bg-emerald-50/70"
+                        >
+                          <td className="border-r border-slate-200 bg-slate-50 px-2.5 py-2.5 text-center text-xs font-semibold text-slate-500">
+                            {idx + 1}
+                          </td>
+                          <td className="border-r border-slate-200 px-3 py-2.5 font-mono font-bold text-[#107C41]">
                             {store.kode_toko}
-                          </span>
-                          {store.tipe_toko && (
-                            <span className="rounded-md border border-zinc-900 bg-[#FFD100] px-2 py-0.5 text-xs font-extrabold text-zinc-900">
-                              {store.tipe_toko}
-                            </span>
-                          )}
-                          <span className="truncate text-base font-extrabold text-zinc-900">
+                          </td>
+                          <td className="border-r border-slate-200 px-3 py-2.5 font-semibold text-slate-900">
                             {store.nama_toko}
-                          </span>
-                        </div>
-                        <p className="mt-1 text-sm text-zinc-600">
-                          Cabang: <strong>{store.cabang || "-"}</strong>
-                          {store.nama_ac ? ` • AC: ${store.nama_ac}` : ""}
-                        </p>
-                      </div>
-                      <span className="flex shrink-0 items-center gap-1.5 rounded-lg border-2 border-zinc-900 bg-[#10B981] px-3.5 py-2 text-sm font-extrabold text-white">
-                        {isBusy ? (
-                          <Loader2 className="h-4 w-4 animate-spin" />
-                        ) : (
-                          <>
-                            Buka <ArrowRight className="h-4 w-4" />
-                          </>
-                        )}
-                      </span>
-                    </button>
-                  );
-                })}
+                            <p className="mt-0.5 text-xs font-normal text-slate-500 sm:hidden">
+                              {store.cabang || "-"}
+                              {store.nama_ac ? ` • AC: ${store.nama_ac}` : ""}
+                            </p>
+                          </td>
+                          <td className="hidden border-r border-slate-200 px-3 py-2.5 text-xs text-slate-600 sm:table-cell">
+                            {store.cabang || "-"}
+                            {store.nama_ac ? ` • AC: ${store.nama_ac}` : ""}
+                          </td>
+                          <td className="px-2.5 py-2 text-center">
+                            <span className="inline-flex items-center gap-1 rounded bg-[#107C41] px-2.5 py-1 text-xs font-semibold text-white">
+                              {isBusy ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <>
+                                  Buka <ArrowRight className="h-3.5 w-3.5" />
+                                </>
+                              )}
+                            </span>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
               </div>
             )}
           </div>
         </section>
       )}
 
-      {/* Langkah 2B: Menu AC / AM */}
+      {/* Langkah 2B: Pencarian AC / AM ala Tabel Spreadsheet */}
       {mode === "AC_AM" && (
-        <section className="rounded-xl border-2 border-zinc-900 bg-white p-5 nb-shadow">
-          <p className="text-sm font-bold uppercase tracking-wide text-zinc-700">
-            Langkah 2 dari 2 • Khusus AC / AM
-          </p>
-          <h3 className="mt-1 text-xl font-extrabold text-zinc-900">
-            Ketik Nama Anda (AC atau AM)
-          </h3>
-          <p className="mt-1 text-sm text-zinc-600">
-            Ketik minimal 2 huruf nama Anda, atau pilih Cabang untuk langsung melihat
-            daftar nama.
-          </p>
+        <section className="overflow-hidden rounded-lg border border-slate-300 bg-white shadow-sm">
+          <div className="border-b border-slate-200 bg-slate-50 px-4 py-3">
+            <p className="text-xs font-semibold uppercase tracking-wide text-[#1A73E8]">
+              Langkah 2 — Cari Nama AC / AM Anda
+            </p>
+            <h3 className="mt-0.5 text-base font-bold text-slate-900">
+              Ketik Nama Anda atau Filter Cabang
+            </h3>
+          </div>
 
-          <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-3">
-            <div className="relative sm:col-span-2">
-              <Search className="pointer-events-none absolute left-4 top-1/2 h-5 w-5 -translate-y-1/2 text-zinc-500" />
-              <input
-                type="text"
-                value={supervisorQuery}
-                onChange={(e) => handleSupervisorQueryChange(e.target.value)}
-                placeholder="Ketik nama AC / AM Anda..."
-                autoFocus
-                className="w-full rounded-xl border-2 border-zinc-900 bg-[#FFFDF5] py-3.5 pl-12 pr-12 text-lg font-bold text-zinc-900 placeholder:font-normal placeholder:text-zinc-400 focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#00529B]"
-              />
-              {supervisorQuery && (
-                <button
-                  type="button"
-                  onClick={() => handleSupervisorQueryChange("")}
-                  aria-label="Hapus pencarian nama"
-                  className="absolute right-3 top-1/2 -translate-y-1/2 rounded-lg p-1.5 text-zinc-500 hover:bg-zinc-200"
-                >
-                  <X className="h-5 w-5" />
-                </button>
-              )}
-            </div>
+          <div className="p-4">
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+              <div className="relative sm:col-span-2">
+                <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                <input
+                  type="text"
+                  value={supervisorQuery}
+                  onChange={(e) => handleSupervisorQueryChange(e.target.value)}
+                  placeholder="Ketik nama AC / AM Anda..."
+                  autoFocus
+                  className="w-full rounded-lg border border-slate-300 bg-white py-2.5 pl-10 pr-9 text-sm font-semibold text-slate-900 placeholder:font-normal placeholder:text-slate-400 focus:border-[#1A73E8] focus:outline-none focus:ring-2 focus:ring-[#1A73E8]/20"
+                />
+                {supervisorQuery && (
+                  <button
+                    type="button"
+                    onClick={() => handleSupervisorQueryChange("")}
+                    aria-label="Hapus pencarian nama"
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded p-1 text-slate-400 hover:bg-slate-100"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                )}
+              </div>
 
-            <div>
-              <label className="sr-only" htmlFor="cabang-filter">
-                Filter Cabang
-              </label>
               <div className="relative">
-                <Building2 className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-500" />
+                <Building2 className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
                 <select
-                  id="cabang-filter"
                   value={selectedCabang}
                   onChange={(e) => handleCabangChange(e.target.value)}
-                  className="w-full rounded-xl border-2 border-zinc-900 bg-[#FFFDF5] py-3.5 pl-9 pr-3 text-base font-bold text-zinc-900 focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#00529B]"
+                  aria-label="Filter Cabang"
+                  className="w-full rounded-lg border border-slate-300 bg-white py-2.5 pl-9 pr-3 text-sm font-semibold text-slate-900 focus:border-[#1A73E8] focus:outline-none"
                 >
                   <option value="">Semua Cabang</option>
                   {branches.map((b) => (
@@ -574,112 +582,132 @@ export function RoleEntrySelector() {
                 </select>
               </div>
             </div>
-          </div>
 
-          {/* Filter Cepat Jabatan AC / AM */}
-          <div className="mt-3 flex flex-wrap gap-2">
-            {(
-              [
-                { value: "ALL", label: "Semua (AC & AM)" },
-                { value: "AC", label: "Hanya AC" },
-                { value: "AM", label: "Hanya AM" },
-              ] as const
-            ).map((opt) => (
-              <button
-                key={opt.value}
-                type="button"
-                onClick={() => setSupervisorRoleFilter(opt.value)}
-                className={`rounded-lg border-2 border-zinc-900 px-3.5 py-1.5 text-sm font-bold transition-all ${
-                  supervisorRoleFilter === opt.value
-                    ? "bg-zinc-900 text-white"
-                    : "bg-[#FFFDF5] text-zinc-800 hover:bg-zinc-100"
-                }`}
-              >
-                {opt.label}
-              </button>
-            ))}
-          </div>
+            <div className="mt-2.5 flex flex-wrap gap-1.5">
+              {(
+                [
+                  { value: "ALL", label: "Semua (AC & AM)" },
+                  { value: "AC", label: "Hanya AC" },
+                  { value: "AM", label: "Hanya AM" },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.value}
+                  type="button"
+                  onClick={() => setSupervisorRoleFilter(opt.value)}
+                  className={`rounded-md border px-3 py-1 text-xs font-semibold transition-colors ${
+                    supervisorRoleFilter === opt.value
+                      ? "border-[#1A73E8] bg-[#1A73E8] text-white"
+                      : "border-slate-300 bg-slate-50 text-slate-700 hover:bg-slate-100"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
 
-          {/* Hasil Rekomendasi AC / AM */}
-          <div className="mt-4">
             {loadingSupervisors && (
-              <div className="flex items-center gap-2 py-4 text-base font-semibold text-zinc-600">
-                <Loader2 className="h-5 w-5 animate-spin text-[#00529B]" />
-                <span>Mencari nama AC / AM yang cocok...</span>
+              <div className="mt-3 flex items-center gap-2 text-sm font-medium text-slate-600">
+                <Loader2 className="h-4 w-4 animate-spin text-[#1A73E8]" />
+                <span>Mencari nama AC / AM...</span>
               </div>
             )}
 
             {!loadingSupervisors &&
               (selectedCabang || supervisorQuery.trim().length >= 2) &&
               supervisorResults.length === 0 && (
-                <div className="rounded-xl border-2 border-dashed border-zinc-400 bg-zinc-50 p-4 text-base text-zinc-700">
-                  Belum ditemukan nama AC/AM yang cocok. Coba ketik sebagian nama
-                  saja atau pilih Cabang lain.
-                </div>
+                <p className="mt-3 rounded-lg border border-dashed border-slate-300 bg-slate-50 px-4 py-3 text-sm text-slate-600">
+                  Belum ditemukan nama AC/AM yang cocok. Coba ketik sebagian
+                  nama atau pilih Cabang lain.
+                </p>
               )}
 
             {!loadingSupervisors && supervisorResults.length > 0 && (
-              <div className="space-y-2.5">
-                <p className="text-sm font-bold text-zinc-600">
-                  Klik nama Anda untuk membuka daftar toko binaan ({supervisorResults.length} ditemukan):
-                </p>
-                {supervisorResults.map((sup) => {
-                  const key = `${sup.role}:${sup.cabang}:${sup.nama}`;
-                  const isBusy = submittingKey === key;
-                  return (
-                    <button
-                      key={key}
-                      type="button"
-                      disabled={Boolean(submittingKey)}
-                      onClick={() => enterAsSupervisor(sup)}
-                      className="flex w-full items-center justify-between gap-3 rounded-xl border-2 border-zinc-900 bg-[#FFFDF5] p-4 text-left transition-all hover:bg-amber-50 active:translate-x-[2px] active:translate-y-[2px] disabled:opacity-60 nb-shadow-sm"
-                    >
-                      <div className="min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span
-                            className={`rounded-md border-2 border-zinc-900 px-2.5 py-0.5 text-sm font-extrabold ${
-                              sup.role === "AC"
-                                ? "bg-[#00529B] text-white"
-                                : "bg-[#FFD100] text-zinc-900"
-                            }`}
-                          >
-                            {sup.role}
-                          </span>
-                          <span className="truncate text-base font-extrabold text-zinc-900">
+              <div className="mt-4 overflow-x-auto rounded-lg border border-slate-300">
+                <table className="w-full border-collapse text-left text-sm">
+                  <thead>
+                    <tr className="border-b border-slate-300 bg-slate-100 text-xs font-bold uppercase text-slate-600">
+                      <th className="w-10 border-r border-slate-300 px-2.5 py-2 text-center">
+                        #
+                      </th>
+                      <th className="w-20 border-r border-slate-300 px-3 py-2 text-center">
+                        Jabatan
+                      </th>
+                      <th className="border-r border-slate-300 px-3 py-2">
+                        Nama AC / AM
+                      </th>
+                      <th className="border-r border-slate-300 px-3 py-2">
+                        Cabang
+                      </th>
+                      <th className="w-24 border-r border-slate-300 px-3 py-2 text-center">
+                        Toko
+                      </th>
+                      <th className="w-24 px-3 py-2 text-center">Aksi</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {supervisorResults.map((sup, idx) => {
+                      const key = `${sup.role}:${sup.cabang}:${sup.nama}`;
+                      const isBusy = submittingKey === key;
+                      return (
+                        <tr
+                          key={key}
+                          onClick={() => enterAsSupervisor(sup)}
+                          className="cursor-pointer border-b border-slate-200 last:border-b-0 hover:bg-blue-50/70"
+                        >
+                          <td className="border-r border-slate-200 bg-slate-50 px-2.5 py-2.5 text-center text-xs font-semibold text-slate-500">
+                            {idx + 1}
+                          </td>
+                          <td className="border-r border-slate-200 px-3 py-2.5 text-center">
+                            <span
+                              className={`inline-block rounded-full px-2.5 py-0.5 text-xs font-bold ${
+                                sup.role === "AC"
+                                  ? "bg-blue-100 text-blue-800"
+                                  : "bg-amber-100 text-amber-800"
+                              }`}
+                            >
+                              {sup.role}
+                            </span>
+                          </td>
+                          <td className="border-r border-slate-200 px-3 py-2.5 font-semibold text-slate-900">
                             {sup.nama}
-                          </span>
-                        </div>
-                        <p className="mt-1 text-sm text-zinc-600">
-                          Cabang: <strong>{sup.cabang}</strong> • Memegang{" "}
-                          <strong>{sup.store_count} toko</strong>
-                        </p>
-                      </div>
-                      <span className="flex shrink-0 items-center gap-1.5 rounded-lg border-2 border-zinc-900 bg-[#10B981] px-3.5 py-2 text-sm font-extrabold text-white">
-                        {isBusy ? (
-                          <Loader2 className="h-4 w-4 animate-spin" />
-                        ) : (
-                          <>
-                            Buka <ArrowRight className="h-4 w-4" />
-                          </>
-                        )}
-                      </span>
-                    </button>
-                  );
-                })}
+                          </td>
+                          <td className="border-r border-slate-200 px-3 py-2.5 text-xs text-slate-600">
+                            {sup.cabang}
+                          </td>
+                          <td className="border-r border-slate-200 px-3 py-2.5 text-center font-semibold text-slate-700">
+                            {sup.store_count}
+                          </td>
+                          <td className="px-2.5 py-2 text-center">
+                            <span className="inline-flex items-center gap-1 rounded bg-[#107C41] px-2.5 py-1 text-xs font-semibold text-white">
+                              {isBusy ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <>
+                                  Buka <ArrowRight className="h-3.5 w-3.5" />
+                                </>
+                              )}
+                            </span>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
               </div>
             )}
           </div>
         </section>
       )}
 
-      {/* Akses Cepat Terakhir Dibuka */}
+      {/* Terakhir Dibuka (Recent Workbooks) */}
       {recentList.length > 0 && (
-        <section className="rounded-xl border-2 border-zinc-900 bg-white p-5 nb-shadow-sm">
-          <div className="flex items-center gap-2 text-sm font-extrabold uppercase tracking-wide text-zinc-600">
-            <Clock className="h-4 w-4" />
-            <span>Terakhir Dibuka di Perangkat Ini (Klik Langsung)</span>
+        <section className="overflow-hidden rounded-lg border border-slate-300 bg-white shadow-sm">
+          <div className="flex items-center gap-2 border-b border-slate-200 bg-slate-50 px-4 py-2.5 text-xs font-bold uppercase tracking-wide text-slate-600">
+            <Clock className="h-4 w-4 text-[#107C41]" />
+            <span>File Terakhir Dibuka (Klik Langsung)</span>
           </div>
-          <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+          <div className="divide-y divide-slate-200">
             {recentList.map((item, idx) => (
               <button
                 key={`${item.type}-${item.kode_toko || item.supervisor_name}-${idx}`}
@@ -700,17 +728,22 @@ export function RoleEntrySelector() {
                     });
                   }
                 }}
-                className="flex items-center justify-between gap-2 rounded-xl border-2 border-zinc-900 bg-[#FFFDF5] px-4 py-3 text-left hover:bg-zinc-100 disabled:opacity-60"
+                className="flex w-full items-center justify-between gap-3 px-4 py-3 text-left transition-colors hover:bg-emerald-50/60 disabled:opacity-60"
               >
-                <div className="min-w-0">
-                  <p className="truncate text-base font-extrabold text-zinc-900">
-                    {item.label}
-                  </p>
-                  <p className="truncate text-xs font-medium text-zinc-600">
-                    {item.sublabel}
-                  </p>
+                <div className="flex min-w-0 items-center gap-3">
+                  <FileSpreadsheet className="h-5 w-5 shrink-0 text-[#107C41]" />
+                  <div className="min-w-0">
+                    <p className="truncate text-sm font-bold text-slate-900">
+                      {item.label}
+                    </p>
+                    <p className="truncate text-xs text-slate-500">
+                      {item.sublabel}
+                    </p>
+                  </div>
                 </div>
-                <ArrowRight className="h-5 w-5 shrink-0 text-[#00529B]" />
+                <span className="shrink-0 text-xs font-semibold text-[#107C41]">
+                  Buka →
+                </span>
               </button>
             ))}
           </div>

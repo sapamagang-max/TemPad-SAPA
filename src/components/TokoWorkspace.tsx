@@ -64,14 +64,13 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
 
   const lastFocusRefreshRef = useRef<number>(0);
 
-  // Baca nama pelapor tersimpan
   useEffect(() => {
     const id = setTimeout(() => {
       try {
         const saved = window.localStorage.getItem(REPORTER_STORAGE_KEY);
         if (saved) setReporterName(saved);
       } catch {
-        // Abaikan jika storage diblokir
+        // Abaikan
       }
     }, 0);
     return () => clearTimeout(id);
@@ -86,7 +85,6 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
     }
   }
 
-  // Ambil opsi dropdown dari SistemSAPA sekali saat mount
   useEffect(() => {
     let active = true;
     fetch("/api/options")
@@ -182,7 +180,6 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
     setShowSampaiTujuan(checked);
   }
 
-  // Auto-refresh santai saat tab difokuskan kembali (cooldown 60 detik)
   useEffect(() => {
     function handleFocus() {
       const now = Date.now();
@@ -281,10 +278,9 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
       })
     );
     setSelectedIds([]);
-    showToast(`${data.updatedCount} shipment berhasil diperbarui sekaligus!`);
+    showToast(`${data.updatedCount} shipment berhasil diperbarui!`);
   }
 
-  // Statistik KPI
   const stats = useMemo(() => {
     let unresponded = 0;
     let critical = 0;
@@ -294,11 +290,8 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
       const isBelum =
         (t.status.trim().toLowerCase() === "belum" || t.status.trim() === "") &&
         !t.updated_by?.trim();
-      if (isBelum) {
-        unresponded += 1;
-      } else {
-        reported += 1;
-      }
+      if (isBelum) unresponded += 1;
+      else reported += 1;
 
       const sla = (t.sla ?? "").trim();
       if (sla.startsWith("7.") || sla.startsWith("6.") || sla.startsWith("5.")) {
@@ -306,15 +299,9 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
       }
     }
 
-    return {
-      total: tickets.length,
-      unresponded,
-      critical,
-      reported,
-    };
+    return { total: tickets.length, unresponded, critical, reported };
   }, [tickets]);
 
-  // Filter daftar sesuai quickFilter + searchQuery
   const filteredTickets = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return tickets.filter((t) => {
@@ -357,29 +344,28 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
   }
 
   return (
-    <div className={`space-y-4 ${selectedIds.length > 0 ? "pb-24 sm:pb-0" : ""}`}>
-      {/* Toast Sukses */}
+    <div className={`space-y-3.5 ${selectedIds.length > 0 ? "pb-24 sm:pb-0" : ""}`}>
       {toastMsg && (
-        <div className="fixed bottom-4 left-4 right-4 z-50 flex items-center justify-center gap-2 rounded-xl border-2 border-zinc-900 bg-[#10B981] px-4 py-3 text-sm font-extrabold text-white sm:left-auto sm:right-5 nb-shadow">
-          <CheckCircle2 className="h-5 w-5 shrink-0" />
+        <div className="fixed bottom-4 left-4 right-4 z-50 flex items-center justify-center gap-2 rounded-lg bg-[#107C41] px-4 py-2.5 text-sm font-bold text-white shadow-lg sm:left-auto sm:right-5">
+          <CheckCircle2 className="h-4 w-4 shrink-0" />
           <span>{toastMsg}</span>
         </div>
       )}
 
-      {/* Bar Identitas Pelapor Toko (Opsional, diingat otomatis) */}
-      <section className="flex flex-col gap-3 rounded-xl border-2 border-zinc-900 bg-white p-3.5 sm:flex-row sm:items-center sm:justify-between sm:p-4 nb-shadow-sm">
+      {/* Info Pelapor & Toko */}
+      <section className="flex flex-col gap-2.5 rounded-lg border border-slate-300 bg-white p-3.5 shadow-xs sm:flex-row sm:items-center sm:justify-between">
         <div className="min-w-0">
-          <h1 className="text-base font-black text-zinc-900 sm:text-xl">
-            Pendingan Toko [{session.kode_toko}]
+          <h1 className="text-base font-bold text-slate-900 sm:text-lg">
+            Sheet Toko [{session.kode_toko}] {session.nama_toko}
           </h1>
-          <p className="text-xs text-zinc-600 sm:text-sm">
-            AC: <strong>{session.nama_ac || "-"}</strong>
+          <p className="text-xs text-slate-500">
+            AC: <strong className="text-slate-700">{session.nama_ac || "-"}</strong>
             {lastLoadedLabel && ` • Dimuat ${lastLoadedLabel}`}
           </p>
         </div>
 
         <div className="flex items-center gap-2">
-          <UserCheck className="h-5 w-5 shrink-0 text-[#00529B]" />
+          <UserCheck className="h-4 w-4 shrink-0 text-[#107C41]" />
           <input
             type="text"
             value={reporterName}
@@ -387,12 +373,12 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
             placeholder="Nama Anda (mis: Budi COS)"
             aria-label="Nama Pelapor"
             maxLength={60}
-            className="w-full rounded-xl border-2 border-zinc-900 bg-[#FFFDF5] px-3 py-2.5 text-sm font-bold text-zinc-900 placeholder:font-normal placeholder:text-zinc-400 sm:w-56 sm:py-2"
+            className="w-full rounded-lg border border-slate-300 bg-slate-50 px-3 py-2 text-sm font-semibold text-slate-900 placeholder:font-normal placeholder:text-slate-400 focus:border-[#107C41] focus:bg-white focus:outline-none sm:w-52 sm:py-1.5"
           />
         </div>
       </section>
 
-      {/* 4 Kartu Ringkas */}
+      {/* Summary Strip */}
       <KpiCards
         totalCount={stats.total}
         unrespondedCount={stats.unresponded}
@@ -402,17 +388,17 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
         onSelectFilter={setQuickFilter}
       />
 
-      {/* Toolbar Filter HP-First */}
-      <section className="space-y-3 rounded-xl border-2 border-zinc-900 bg-white p-3.5 sm:p-4 nb-shadow-sm">
-        <div className="grid grid-cols-1 gap-2.5 sm:flex sm:flex-wrap sm:items-center sm:justify-between">
-          <div className="grid grid-cols-2 gap-2 sm:flex sm:items-center sm:gap-2.5">
-            <label className="inline-flex items-center justify-between gap-1.5 rounded-xl border-2 border-zinc-900 bg-[#FFFDF5] px-3 py-2.5 text-sm font-extrabold text-zinc-900 sm:py-2">
-              <Calendar className="h-4 w-4 shrink-0 text-[#00529B]" />
+      {/* Ribbon Toolbar Filter */}
+      <section className="space-y-2.5 rounded-lg border border-slate-300 bg-slate-50 p-3">
+        <div className="grid grid-cols-1 gap-2 sm:flex sm:flex-wrap sm:items-center sm:justify-between">
+          <div className="grid grid-cols-2 gap-2 sm:flex sm:items-center">
+            <label className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs font-semibold text-slate-800 sm:py-1.5">
+              <Calendar className="h-4 w-4 shrink-0 text-[#107C41]" />
               <input
                 type="date"
                 value={tanggal}
                 onChange={(e) => handleDateChange(e.target.value)}
-                className="w-full min-w-0 bg-transparent text-xs font-extrabold text-zinc-900 focus:outline-none sm:text-sm"
+                className="w-full min-w-0 bg-transparent font-semibold text-slate-900 focus:outline-none"
               />
             </label>
 
@@ -420,57 +406,55 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
               type="button"
               onClick={() => loadTickets(tanggal, showSampaiTujuan)}
               disabled={loading}
-              className="inline-flex items-center justify-center gap-1.5 rounded-xl border-2 border-zinc-900 bg-[#FFD100] px-3.5 py-2.5 text-xs font-extrabold text-zinc-900 hover:bg-yellow-300 disabled:opacity-60 sm:py-2"
+              className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-bold text-slate-800 hover:bg-slate-100 disabled:opacity-60 sm:py-1.5"
             >
               <RefreshCw
-                className={`h-4 w-4 ${loading ? "animate-spin" : ""}`}
+                className={`h-3.5 w-3.5 text-[#107C41] ${loading ? "animate-spin" : ""}`}
               />
               <span>Muat Ulang</span>
             </button>
           </div>
 
           <div className="relative w-full sm:w-64">
-            <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-500" />
+            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
             <input
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="Cari No. Shipment / Nama..."
-              className="w-full rounded-xl border-2 border-zinc-900 bg-[#FFFDF5] py-2.5 pl-9 pr-3 text-sm font-bold text-zinc-900 placeholder:font-normal placeholder:text-zinc-400 sm:py-2"
+              className="w-full rounded-lg border border-slate-300 bg-white py-2 pl-8 pr-3 text-sm font-medium text-slate-900 placeholder:text-slate-400 focus:border-[#107C41] focus:outline-none sm:py-1.5 sm:text-xs"
             />
           </div>
 
-          {/* Switch Mode opsional (terutama bila dibuka di PC toko) */}
-          <div className="hidden items-center rounded-xl border-2 border-zinc-900 bg-[#FFFDF5] p-0.5 sm:inline-flex">
+          <div className="hidden items-center rounded-lg border border-slate-300 bg-white p-0.5 sm:inline-flex">
             <button
               type="button"
               onClick={() => setViewMode("CARD")}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-extrabold transition-all ${
+              className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-bold transition-colors ${
                 viewMode === "CARD"
-                  ? "bg-[#00529B] text-white"
-                  : "text-zinc-800 hover:bg-zinc-200"
+                  ? "bg-[#107C41] text-white"
+                  : "text-slate-600 hover:bg-slate-100"
               }`}
             >
-              <LayoutList className="h-4 w-4" />
+              <LayoutList className="h-3.5 w-3.5" />
               <span>Kartu</span>
             </button>
             <button
               type="button"
               onClick={() => setViewMode("TABLE")}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-extrabold transition-all ${
+              className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-bold transition-colors ${
                 viewMode === "TABLE"
-                  ? "bg-[#00529B] text-white"
-                  : "text-zinc-800 hover:bg-zinc-200"
+                  ? "bg-[#107C41] text-white"
+                  : "text-slate-600 hover:bg-slate-100"
               }`}
             >
-              <Table2 className="h-4 w-4" />
+              <Table2 className="h-3.5 w-3.5" />
               <span>Tabel</span>
             </button>
           </div>
         </div>
 
-        {/* Filter Status + Toggle Sampai Tujuan */}
-        <div className="flex flex-col gap-2.5 pt-1 sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex flex-col gap-2 border-t border-slate-200 pt-2 sm:flex-row sm:items-center sm:justify-between">
           <div className="grid grid-cols-2 gap-1.5 sm:flex sm:flex-wrap">
             {(
               [
@@ -484,10 +468,10 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
                 key={chip.id}
                 type="button"
                 onClick={() => setQuickFilter(chip.id)}
-                className={`rounded-lg border-2 border-zinc-900 px-3 py-2 text-xs font-extrabold transition-all sm:py-1 ${
+                className={`rounded-md border px-3 py-1.5 text-xs font-bold transition-colors sm:py-1 ${
                   quickFilter === chip.id
-                    ? "bg-zinc-900 text-white"
-                    : "bg-[#FFFDF5] text-zinc-800 hover:bg-zinc-100"
+                    ? "border-[#107C41] bg-[#107C41] text-white"
+                    : "border-slate-300 bg-white text-slate-700 hover:bg-slate-100"
                 }`}
               >
                 {chip.label}
@@ -495,43 +479,41 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
             ))}
           </div>
 
-          <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-bold text-zinc-700">
+          <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-slate-600">
             <input
               type="checkbox"
               checked={showSampaiTujuan}
               onChange={(e) => handleToggleSampaiTujuan(e.target.checked)}
-              className="h-4 w-4 accent-[#00529B]"
+              className="h-4 w-4 accent-[#107C41]"
             />
             <span>
               Tampilkan &ldquo;Sampai Tujuan&rdquo;
               {hiddenSampaiTujuanCount > 0
-                ? ` (${hiddenSampaiTujuanCount} disembunyikan)`
+                ? ` (${hiddenSampaiTujuanCount})`
                 : ""}
             </span>
           </label>
         </div>
       </section>
 
-      {/* Error Banner */}
       {errorMsg && (
-        <div className="flex items-center gap-2 rounded-xl border-2 border-zinc-900 bg-red-50 p-4 text-sm font-bold text-[#E31E24]">
-          <AlertCircle className="h-5 w-5 shrink-0" />
+        <div className="flex items-center gap-2 rounded-lg border border-red-300 bg-red-50 p-3 text-sm font-semibold text-red-700">
+          <AlertCircle className="h-4 w-4 shrink-0" />
           <span>{errorMsg}</span>
         </div>
       )}
 
-      {/* Floating Sticky Bottom Batch Action Bar di HP */}
       {selectedIds.length > 0 && (
-        <div className="fixed inset-x-3 bottom-3 z-40 flex flex-wrap items-center justify-between gap-2 rounded-xl border-2 border-zinc-900 bg-[#00529B] px-3.5 py-3 text-white sm:static sm:px-4 nb-shadow-lg">
-          <div className="flex items-center gap-2 text-sm font-extrabold">
-            <Layers className="h-5 w-5 shrink-0 text-[#FFD100]" />
-            <span>{selectedIds.length} dipilih</span>
+        <div className="fixed inset-x-3 bottom-3 z-40 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#0B5A30] bg-[#107C41] px-3.5 py-2.5 text-white shadow-lg sm:static">
+          <div className="flex items-center gap-2 text-sm font-bold">
+            <Layers className="h-4 w-4 shrink-0" />
+            <span>{selectedIds.length} order dipilih</span>
           </div>
           <div className="flex items-center gap-2">
             <button
               type="button"
               onClick={() => setSelectedIds([])}
-              className="rounded-lg border-2 border-zinc-900 bg-white px-3 py-2 text-xs font-extrabold text-zinc-900 sm:py-1.5"
+              className="rounded-md bg-white/20 px-3 py-1.5 text-xs font-bold text-white hover:bg-white/30"
             >
               Batal
             </button>
@@ -542,7 +524,7 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
                   tickets.filter((t) => selectedIds.includes(t.id))
                 )
               }
-              className="rounded-lg border-2 border-zinc-900 bg-[#FFD100] px-3.5 py-2 text-xs font-extrabold text-zinc-900 hover:bg-yellow-300 sm:py-1.5"
+              className="rounded-md bg-white px-3.5 py-1.5 text-xs font-bold text-[#107C41] hover:bg-emerald-50"
             >
               Isi Sekaligus ({selectedIds.length})
             </button>
@@ -550,26 +532,25 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
         </div>
       )}
 
-      {/* Konten Daftar Shipment */}
       {loading ? (
-        <div className="rounded-xl border-2 border-zinc-900 bg-white p-8 text-center text-base font-bold text-zinc-700 nb-shadow-sm">
+        <div className="rounded-lg border border-slate-300 bg-white p-8 text-center text-sm font-semibold text-slate-600">
           Memuat daftar shipment toko {session.kode_toko}...
         </div>
       ) : filteredTickets.length === 0 ? (
-        <div className="rounded-xl border-2 border-zinc-900 bg-white p-8 text-center nb-shadow-sm">
-          <p className="text-lg font-extrabold text-zinc-900">
+        <div className="rounded-lg border border-slate-300 bg-white p-8 text-center shadow-xs">
+          <p className="text-base font-bold text-slate-900">
             Tidak ada pendingan pada filter/tanggal ini
           </p>
-          <p className="mt-1 text-sm text-zinc-600">
+          <p className="mt-1 text-xs text-slate-500">
             {tickets.length === 0
-              ? `Belum ada data pesanan tertunda yang diunggah HO untuk tanggal ${tanggal}.`
+              ? `Belum ada data pesanan tertunda untuk tanggal ${tanggal}.`
               : "Coba ubah filter status atau kata kunci pencarian."}
           </p>
           {tickets.length === 0 && latestAvailableDate && (
             <button
               type="button"
               onClick={() => handleDateChange(latestAvailableDate)}
-              className="mt-4 inline-flex items-center gap-2 rounded-xl border-2 border-zinc-900 bg-[#FFD100] px-5 py-2.5 text-sm font-extrabold text-zinc-900 hover:bg-yellow-300 nb-shadow-sm"
+              className="mt-4 inline-flex items-center gap-2 rounded-lg bg-[#107C41] px-4 py-2 text-xs font-bold text-white hover:bg-[#0B5A30]"
             >
               <Calendar className="h-4 w-4" />
               <span>Lihat Data Terakhir ({latestAvailableDate})</span>
@@ -595,7 +576,6 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
         />
       )}
 
-      {/* Modal Form Laporan (Mobile / Detail / Batch) */}
       {drawerTickets && drawerTickets.length > 0 && (
         <ReportDrawer
           tickets={drawerTickets}

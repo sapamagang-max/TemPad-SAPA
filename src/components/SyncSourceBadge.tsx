@@ -15,8 +15,8 @@ export function SyncSourceBadge({ status, updatedBy }: SyncSourceBadgeProps) {
 
   if (isBelum) {
     return (
-      <span className="inline-flex items-center gap-1 rounded-md border-2 border-zinc-900 bg-[#FFD100] px-2.5 py-0.5 text-xs font-extrabold text-zinc-900">
-        <Clock className="h-3.5 w-3.5" />
+      <span className="inline-flex items-center gap-1 rounded-full border border-amber-300 bg-amber-100 px-2.5 py-0.5 text-[11px] font-bold text-amber-900">
+        <Clock className="h-3 w-3" />
         Belum Diisi
       </span>
     );
@@ -26,9 +26,9 @@ export function SyncSourceBadge({ status, updatedBy }: SyncSourceBadgeProps) {
     return (
       <span
         title={cleanBy}
-        className="inline-flex items-center gap-1 rounded-md border-2 border-zinc-900 bg-[#10B981] px-2.5 py-0.5 text-xs font-extrabold text-white"
+        className="inline-flex items-center gap-1 rounded-full border border-emerald-700 bg-[#107C41] px-2.5 py-0.5 text-[11px] font-bold text-white"
       >
-        <Store className="h-3.5 w-3.5" />
+        <Store className="h-3 w-3" />
         Sudah Diisi Toko
       </span>
     );
@@ -38,10 +38,10 @@ export function SyncSourceBadge({ status, updatedBy }: SyncSourceBadgeProps) {
     return (
       <span
         title={cleanBy}
-        className="inline-flex items-center gap-1 rounded-md border-2 border-zinc-900 bg-indigo-600 px-2.5 py-0.5 text-xs font-extrabold text-white"
+        className="inline-flex items-center gap-1 rounded-full border border-blue-700 bg-[#1A73E8] px-2.5 py-0.5 text-[11px] font-bold text-white"
       >
-        <Briefcase className="h-3.5 w-3.5" />
-        Follow Up AC/AM
+        <Briefcase className="h-3 w-3" />
+        Diisi AC/AM
       </span>
     );
   }
@@ -49,9 +49,9 @@ export function SyncSourceBadge({ status, updatedBy }: SyncSourceBadgeProps) {
   return (
     <span
       title={cleanBy || status}
-      className="inline-flex items-center gap-1 rounded-md border-2 border-zinc-900 bg-[#00529B] px-2.5 py-0.5 text-xs font-extrabold text-white"
+      className="inline-flex items-center gap-1 rounded-full border border-slate-400 bg-slate-700 px-2.5 py-0.5 text-[11px] font-bold text-white"
     >
-      <ShieldCheck className="h-3.5 w-3.5" />
+      <ShieldCheck className="h-3 w-3" />
       Diproses HO
     </span>
   );
