@@ -23,7 +23,17 @@ body {
   font-family: var(--font-sans);
   font-size: 15px;
   line-height: 1.45;
+  overflow-x: hidden;
   -webkit-font-smoothing: antialiased;
+  -webkit-tap-highlight-color: transparent;
+}
+
+button,
+[role="button"],
+a,
+input,
+select {
+  touch-action: manipulation;
 }
 
 .sheet-card {
