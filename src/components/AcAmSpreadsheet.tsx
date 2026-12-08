@@ -18,6 +18,7 @@ import {
   type AcOrderStatus,
 } from "@/lib/ac-am-status";
 import type { DropdownOptionItem } from "@/components/ReportDrawer";
+import { SyncSourceBadge } from "@/components/SyncSourceBadge";
 import type { MonitoringTicket } from "@/types/database";
 
 interface SheetRowDraft {
@@ -313,11 +314,34 @@ export function AcAmSpreadsheet({
                   </td>
 
                   <td className="border-r border-slate-200 px-2.5 py-1.5 font-mono font-bold text-slate-900">
-                    {ticket.kode_toko || "-"}
+                    <div>{ticket.kode_toko || "-"}</div>
+                    {(ticket.updated_by || ticket.status !== "Belum") && (
+                      <div className="mt-1 font-sans">
+                        <SyncSourceBadge
+                          status={ticket.status}
+                          updatedBy={ticket.updated_by}
+                        />
+                      </div>
+                    )}
                   </td>
 
                   <td className="border-r border-slate-200 px-2.5 py-1.5 font-medium text-slate-800">
-                    {ticket.nama_toko || "-"}
+                    <div>{ticket.nama_toko || "-"}</div>
+                    {(ticket.kondisi_motor ||
+                      typeof ticket.jumlah_personil === "number") && (
+                      <p className="mt-0.5 text-[11px] font-normal text-slate-500">
+                        {[
+                          ticket.kondisi_motor
+                            ? `Motor: ${ticket.kondisi_motor}`
+                            : null,
+                          typeof ticket.jumlah_personil === "number"
+                            ? `Personil: ${ticket.jumlah_personil}`
+                            : null,
+                        ]
+                          .filter(Boolean)
+                          .join(" • ")}
+                      </p>
+                    )}
                   </td>
 
                   <td className="border-r border-slate-200 px-2.5 py-1.5">

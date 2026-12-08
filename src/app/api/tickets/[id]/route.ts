@@ -47,7 +47,9 @@ export async function PATCH(request: Request, context: RouteContext) {
     const supabase = getSupabaseAdmin();
     const { data: ticket, error: fetchError } = await supabase
       .from("monitoring_tickets")
-      .select("id, tanggal, tipe, shipment, kode_toko, cabang, nama_ac, nama_am")
+      .select(
+        "id, tanggal, tipe, shipment, kode_toko, cabang, nama_ac, nama_am, kondisi_motor, jumlah_personil, nama_pejabat, grouping, kendala"
+      )
       .eq("id", numericId)
       .maybeSingle();
 

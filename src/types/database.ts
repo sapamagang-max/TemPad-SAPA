@@ -9,7 +9,9 @@ export type DropdownKategori =
   | "status_konfirmasi"
   | "input_pusat_bantuan"
   | "kategori_pusat_bantuan"
-  | "input_admin_tools";
+  | "input_admin_tools"
+  | "alasan_req_batal"
+  | "alasan_pembatalan";
 
 export interface MasterCabangPic {
   id: number;
@@ -90,6 +92,8 @@ export interface MonitoringTicket {
   last_jam?: string | null;
   jam_count?: number;
   jam_history?: string[];
+  latest_pull_jam?: string | null;
+  is_in_latest_pull?: boolean;
   previous_report_summary?: {
     jam: string;
     status: string;

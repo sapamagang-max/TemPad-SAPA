@@ -16,6 +16,7 @@ import {
   X,
 } from "lucide-react";
 import type { DropdownOptionsMap } from "@/components/ReportDrawer";
+import { SyncSourceBadge } from "@/components/SyncSourceBadge";
 import { DEFAULT_PEMBATALAN_CATEGORIES } from "@/lib/ac-am-status";
 import { formatWibLongDate } from "@/lib/date";
 import type { MonitoringTicket, TokoSession } from "@/types/database";
@@ -67,11 +68,35 @@ function isUrgentSla(sla: string | null | undefined): boolean {
 
 function deriveInitialDraft(ticket: MonitoringTicket): TicketDraft {
   const rawKendala = (ticket.kendala ?? "").trim();
-  const isBatal = rawKendala.startsWith("[REQ BATAL]");
+  const upperKendala = rawKendala.toUpperCase();
+
+  const knownPrefixes: Array<{ prefix: string; reasonType: SlaReasonType }> = [
+    { prefix: "[REQ BATAL]", reasonType: "PEMBATALAN" },
+    { prefix: "[AKAN DIKIRIM]", reasonType: "KETERLAMBATAN" },
+    { prefix: "[BARANG DARI DC BELUM DIKIRIM]", reasonType: "KETERLAMBATAN" },
+    {
+      prefix: "[BARANG SUDAH DITERIMA TIDAK BISA POD]",
+      reasonType: "KETERLAMBATAN",
+    },
+  ];
+
+  for (const item of knownPrefixes) {
+    if (upperKendala.startsWith(item.prefix)) {
+      return {
+        reasonType: item.reasonType,
+        category: ticket.grouping?.trim() ?? "",
+        note: rawKendala.slice(item.prefix.length).trim(),
+      };
+    }
+  }
+
   return {
-    reasonType: isBatal ? "PEMBATALAN" : "KETERLAMBATAN",
+    reasonType:
+      ticket.status.trim().toLowerCase() === "eskalasi pusat bantuan"
+        ? "PEMBATALAN"
+        : "KETERLAMBATAN",
     category: ticket.grouping?.trim() ?? "",
-    note: isBatal ? rawKendala.slice("[REQ BATAL]".length).trim() : rawKendala,
+    note: rawKendala,
   };
 }
 
@@ -127,6 +152,7 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
   const [copiedId, setCopiedId] = useState<number | null>(null);
 
   const lastFocusRefreshRef = useRef<number>(0);
+  const motorTouchedRef = useRef<boolean>(false);
 
   // Sinkron status online browser
   useEffect(() => {
@@ -239,6 +265,32 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
       setLatestAvailableDate(data.latestAvailableDate ?? null);
       setHiddenSampaiTujuanCount(data.hiddenSampaiTujuanCount ?? 0);
       setTicketDrafts({});
+
+      if (!motorTouchedRef.current) {
+        const ticketWithMotor = list.find((t) => Boolean(t.kondisi_motor?.trim()));
+        if (ticketWithMotor?.kondisi_motor) {
+          const motorVal = ticketWithMotor.kondisi_motor.trim();
+          if (motorVal === "Motor Ready") {
+            setMotorMode("BAIK");
+          } else {
+            setMotorMode("RUSAK");
+            setKondisiMotorDetail(motorVal);
+          }
+        }
+      }
+
+      const firstWithPejabat = list.find((t) => Boolean(t.nama_pejabat?.trim()));
+      if (firstWithPejabat?.nama_pejabat) {
+        setNamaPejabat((prev) => prev || firstWithPejabat.nama_pejabat || "");
+      }
+      const firstWithPersonil = list.find(
+        (t) => typeof t.jumlah_personil === "number"
+      );
+      if (typeof firstWithPersonil?.jumlah_personil === "number") {
+        setJumlahPersonil((prev) =>
+          prev || String(firstWithPersonil.jumlah_personil)
+        );
+      }
 
       // Otomatis centang shipment yang belum diisi (atau semua jika hanya 1 order)
       const unreportedIds = list
@@ -526,7 +578,8 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
       const isAlreadyDelivered =
         draft.reasonType === "KETERLAMBATAN" &&
         (cleanCategory === "Sudah Terkirim (Belum Update)" ||
-          cleanCategory === "Pesanan Sudah Diterima Oleh Customer <1 JAM");
+          cleanCategory.toLowerCase().includes("sudah diterima") ||
+          cleanCategory.toLowerCase().includes("sudah terkirim"));
 
       const report =
         draft.reasonType === "PEMBATALAN"
@@ -850,7 +903,10 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
                 <button
                   key={opt.id}
                   type="button"
-                  onClick={() => setMotorMode(opt.id)}
+                  onClick={() => {
+                    motorTouchedRef.current = true;
+                    setMotorMode(opt.id);
+                  }}
                   className={`flex items-center gap-2.5 rounded-xl border px-3.5 py-3 text-left text-sm font-semibold transition-colors ${
                     checked
                       ? "border-[#1E40AF] bg-blue-50/30 text-slate-900 ring-1 ring-[#1E40AF]/20"
@@ -878,7 +934,10 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
                 <button
                   key={sub}
                   type="button"
-                  onClick={() => setKondisiMotorDetail(sub)}
+                  onClick={() => {
+                    motorTouchedRef.current = true;
+                    setKondisiMotorDetail(sub);
+                  }}
                   className={`rounded-full border px-3 py-1 text-xs font-medium transition-colors ${
                     kondisiMotorDetail === sub
                       ? "border-[#1E40AF] bg-blue-50 text-[#1E40AF]"
@@ -1053,19 +1112,10 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
                             )}
                           </div>
 
-                          <span
-                            className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-                              unreported
-                                ? "bg-amber-100 text-amber-800"
-                                : (ticket.kendala ?? "")
-                                      .trim()
-                                      .startsWith("[REQ BATAL]")
-                                  ? "bg-red-100 text-red-700"
-                                  : "bg-emerald-100 text-emerald-800"
-                            }`}
-                          >
-                            {unreported ? "Belum" : ticket.status}
-                          </span>
+                          <SyncSourceBadge
+                            status={ticket.status}
+                            updatedBy={ticket.updated_by}
+                          />
                         </div>
 
                         <p className="mt-0.5 truncate text-xs font-medium text-slate-700">
@@ -1073,9 +1123,25 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
                           <span className="text-[11px] font-normal text-slate-400">
                             {" "}
                             • Jam {ticket.last_jam || ticket.jam}
+                            {(ticket.jam_count ?? 1) > 1
+                              ? ` (${ticket.jam_count}x)`
+                              : ""}
                             {ticket.payment ? ` • ${ticket.payment}` : ""}
+                            {ticket.status_order_pusat
+                              ? ` • ${ticket.status_order_pusat}`
+                              : ""}
                           </span>
                         </p>
+
+                        {(!unreported || ticket.previous_report_summary) && (
+                          <p className="mt-1 text-[11px] text-slate-600">
+                            Status: <strong>{ticket.status}</strong>
+                            {ticket.updated_by ? ` • ${ticket.updated_by}` : ""}
+                            {ticket.previous_report_summary
+                              ? ` • Riwayat jam ${ticket.previous_report_summary.jam}: ${ticket.previous_report_summary.status}`
+                              : ""}
+                          </p>
+                        )}
                       </div>
                     </div>
 

@@ -214,44 +214,70 @@ function cleanOrNull(val: string | null | undefined): string | null {
   return t ? t : null;
 }
 
+export interface SyncTargetTicket {
+  id: number;
+  tanggal: string;
+  tipe: string;
+  shipment: string;
+  kode_toko: string | null;
+  cabang?: string | null;
+  kondisi_motor?: string | null;
+  jumlah_personil?: number | null;
+  nama_pejabat?: string | null;
+  grouping?: string | null;
+  kendala?: string | null;
+}
+
 /**
  * Menyimpan laporan operasional ke baris tiket target + menyelaraskan seluruh tarikan jam
  * pada (tanggal, tipe, shipment) yang sama hari itu, lalu mencatat log ke tempad_submission_logs.
+ * Kolom opsional yang bernilai `undefined` tidak disentuh agar input Toko/HO sebelumnya tetap terjaga.
  */
 export async function syncShipmentUpdate(
   supabase: SupabaseClient,
   session: TempadSession,
-  ticket: {
-    id: number;
-    tanggal: string;
-    tipe: string;
-    shipment: string;
-    kode_toko: string | null;
-  },
+  ticket: SyncTargetTicket,
   input: OperationalUpdateInput
 ): Promise<MonitoringTicket> {
   const nowIso = new Date().toISOString();
-  const cleanNamaPejabat = cleanOrNull(input.nama_pejabat);
-  const updatedBy = buildUpdatedBy(session, cleanNamaPejabat);
+  const cleanNamaPejabat =
+    input.nama_pejabat !== undefined ? cleanOrNull(input.nama_pejabat) : undefined;
+  const updatedBy = buildUpdatedBy(
+    session,
+    cleanNamaPejabat ?? ticket.nama_pejabat ?? null
+  );
 
   const defaultKonfirmasi =
     session.role === "TOKO"
       ? "Sudah Chat / Telepon Toko"
       : "Sudah Follow Up AC/AM";
 
-  const payload = {
+  const payload: Record<string, unknown> = {
     status: input.status.trim(),
-    kondisi_motor: cleanOrNull(input.kondisi_motor),
-    jumlah_personil:
-      typeof input.jumlah_personil === "number" ? input.jumlah_personil : null,
-    nama_pejabat: cleanNamaPejabat,
-    kendala: cleanOrNull(input.kendala),
-    grouping: cleanOrNull(input.grouping),
     status_konfirmasi_toko:
-      cleanOrNull(input.status_konfirmasi_toko) ?? defaultKonfirmasi,
+      input.status_konfirmasi_toko !== undefined
+        ? cleanOrNull(input.status_konfirmasi_toko) ?? defaultKonfirmasi
+        : defaultKonfirmasi,
     updated_by: updatedBy,
     updated_at: nowIso,
   };
+
+  if (input.kondisi_motor !== undefined) {
+    payload.kondisi_motor = cleanOrNull(input.kondisi_motor);
+  }
+  if (input.jumlah_personil !== undefined) {
+    payload.jumlah_personil =
+      typeof input.jumlah_personil === "number" ? input.jumlah_personil : null;
+  }
+  if (cleanNamaPejabat !== undefined) {
+    payload.nama_pejabat = cleanNamaPejabat;
+  }
+  if (input.kendala !== undefined) {
+    payload.kendala = cleanOrNull(input.kendala);
+  }
+  if (input.grouping !== undefined) {
+    payload.grouping = cleanOrNull(input.grouping);
+  }
 
   // Update seluruh tarikan jam pada (tanggal, tipe, shipment) yang sama
   // agar tab Per Jam maupun Per Shipment di SistemSAPA langsung sinkron
@@ -264,6 +290,8 @@ export async function syncShipmentUpdate(
 
   if (session.role === "TOKO") {
     syncQuery = syncQuery.eq("kode_toko", session.kode_toko);
+  } else if (session.cabang !== "-") {
+    syncQuery = syncQuery.eq("cabang", session.cabang);
   }
 
   const { data: updatedRows, error: updateError } = await syncQuery.select(
@@ -297,11 +325,25 @@ export async function syncShipmentUpdate(
     actor_name: actorName.slice(0, 120),
     actor_position:
       session.role === "TOKO" ? cleanOrNull(session.actor_position) : session.role,
-    submitted_status: payload.status,
-    submitted_kondisi_motor: payload.kondisi_motor,
-    submitted_jumlah_personil: payload.jumlah_personil,
-    submitted_grouping: payload.grouping,
-    submitted_kendala: payload.kendala,
+    submitted_status: String(payload.status),
+    submitted_kondisi_motor:
+      input.kondisi_motor !== undefined
+        ? cleanOrNull(input.kondisi_motor)
+        : ticket.kondisi_motor ?? null,
+    submitted_jumlah_personil:
+      input.jumlah_personil !== undefined
+        ? typeof input.jumlah_personil === "number"
+          ? input.jumlah_personil
+          : null
+        : ticket.jumlah_personil ?? null,
+    submitted_grouping:
+      input.grouping !== undefined
+        ? cleanOrNull(input.grouping)
+        : ticket.grouping ?? null,
+    submitted_kendala:
+      input.kendala !== undefined
+        ? cleanOrNull(input.kendala)
+        : ticket.kendala ?? null,
   });
 
   return targetRow;

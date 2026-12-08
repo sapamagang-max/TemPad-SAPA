@@ -43,7 +43,9 @@ export async function POST(request: Request) {
     const supabase = getSupabaseAdmin();
     const { data: tickets, error: fetchError } = await supabase
       .from("monitoring_tickets")
-      .select("id, tanggal, tipe, shipment, kode_toko, cabang, nama_ac, nama_am")
+      .select(
+        "id, tanggal, tipe, shipment, kode_toko, cabang, nama_ac, nama_am, kondisi_motor, jumlah_personil, nama_pejabat, grouping, kendala"
+      )
       .in("id", parsed.data.ticketIds);
 
     if (fetchError) throw new Error(fetchError.message);
