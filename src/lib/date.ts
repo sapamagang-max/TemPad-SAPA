@@ -53,6 +53,24 @@ export function formatWibDateTime(isoString: string | null | undefined): string 
 }
 
 /**
+ * Mengubah tanggal YYYY-MM-DD menjadi format panjang Indonesia (contoh "Selasa, 08 Desember 2026").
+ */
+export function formatWibLongDate(dateStr: string): string {
+  const match = dateStr.trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return dateStr;
+  const noonUtc = new Date(`${match[1]}-${match[2]}-${match[3]}T12:00:00Z`);
+  if (Number.isNaN(noonUtc.getTime())) return dateStr;
+
+  return new Intl.DateTimeFormat("id-ID", {
+    timeZone: WIB_TIMEZONE,
+    weekday: "long",
+    day: "2-digit",
+    month: "long",
+    year: "numeric",
+  }).format(noonUtc);
+}
+
+/**
  * Mengubah string jam tarikan (contoh "08.00", "12:00") menjadi angka menit untuk pengurutan akurat.
  */
 export function parseJamToMinutes(jam: string | null | undefined): number {

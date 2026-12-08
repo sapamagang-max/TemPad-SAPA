@@ -1,5 +1,8 @@
 import { NextResponse } from "next/server";
-import { DEFAULT_REQ_BATAL_CATEGORIES } from "@/lib/ac-am-status";
+import {
+  DEFAULT_PEMBATALAN_CATEGORIES,
+  DEFAULT_REQ_BATAL_CATEGORIES,
+} from "@/lib/ac-am-status";
 import { getSupabaseAdmin } from "@/lib/supabase";
 
 const ALLOWED_CATEGORIES = [
@@ -8,6 +11,7 @@ const ALLOWED_CATEGORIES = [
   "grouping",
   "status_konfirmasi",
   "alasan_req_batal",
+  "alasan_pembatalan",
 ] as const;
 
 export async function GET() {
@@ -31,6 +35,7 @@ export async function GET() {
       grouping: [],
       status_konfirmasi: [],
       alasan_req_batal: [],
+      alasan_pembatalan: [],
     };
 
     for (const row of data ?? []) {
@@ -48,6 +53,17 @@ export async function GET() {
       grouped.alasan_req_batal = DEFAULT_REQ_BATAL_CATEGORIES.map(
         (label, index) => ({
           id: -(index + 1),
+          label,
+          urutan: index + 1,
+        })
+      );
+    }
+
+    // Jika tabel belum memiliki opsi alasan_pembatalan, gunakan 7 pilihan awal Pembatalan
+    if (grouped.alasan_pembatalan.length === 0) {
+      grouped.alasan_pembatalan = DEFAULT_PEMBATALAN_CATEGORIES.map(
+        (label, index) => ({
+          id: -(100 + index + 1),
           label,
           urutan: index + 1,
         })

@@ -59,6 +59,16 @@ export const DEFAULT_REQ_BATAL_CATEGORIES = [
   "Barang TAG I Belum datang ke toko",
 ];
 
+export const DEFAULT_PEMBATALAN_CATEGORIES = [
+  "Customer tidak bisa dihubungi",
+  "Indikasi Fiktif",
+  "Titik alamat tidak sesuai",
+  "Reques Konsumen",
+  "konsumen butuh cepat",
+  "Kendala Opasional",
+  "Kendala Pengiriman",
+];
+
 const TAG_REQ_BATAL = "[REQ BATAL]";
 const TAG_AKAN_DIKIRIM = "[AKAN DIKIRIM]";
 const TAG_DC_BELUM = "[BARANG DARI DC BELUM DIKIRIM]";

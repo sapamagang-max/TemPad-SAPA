@@ -16,6 +16,8 @@ export interface DropdownOptionsMap {
   kondisi_motor: DropdownOptionItem[];
   grouping: DropdownOptionItem[];
   status_konfirmasi: DropdownOptionItem[];
+  alasan_req_batal?: DropdownOptionItem[];
+  alasan_pembatalan?: DropdownOptionItem[];
 }
 
 export interface ReportPayload {
