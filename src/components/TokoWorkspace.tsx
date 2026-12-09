@@ -39,7 +39,7 @@ function getTokoCacheKey(
   targetDate: string,
   includeSampaiTujuan: boolean
 ): string {
-  return `tempad:toko:${kodeToko.toUpperCase()}:${targetDate}:${includeSampaiTujuan ? "all" : "nosampai"}`;
+  return `tempad:toko:v2:${kodeToko.toUpperCase()}:${targetDate}:${includeSampaiTujuan ? "all" : "nosampai"}`;
 }
 
 interface OrderEditDraft {
@@ -95,7 +95,7 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
     shiftWibDate(initialDate, -1)
   );
   const [showDatePicker, setShowDatePicker] = useState(false);
-  const [showSampaiTujuan, setShowSampaiTujuan] = useState(true);
+  const showSampaiTujuan = true;
   const [isOnline, setIsOnline] = useState(true);
 
   const [todayTickets, setTodayTickets] = useState<MonitoringTicket[]>([]);
@@ -105,8 +105,6 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
   const [latestAvailableDate, setLatestAvailableDate] = useState<string | null>(
     null
   );
-  const [hiddenTodayCount, setHiddenTodayCount] = useState(0);
-  const [hiddenYesterdayCount, setHiddenYesterdayCount] = useState(0);
   const [options, setOptions] = useState<DropdownOptionsMap>(EMPTY_OPTIONS);
 
   // Mode minimalis awal: Hari Ini terbuka bila ada data, Kemarin tertutup (dapat dibuka kapan saja)
@@ -241,8 +239,6 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
       setTodayTickets(todayList);
       setYesterdayTickets(yesterdayList);
       setLatestAvailableDate(data.latestAvailableDate ?? null);
-      setHiddenTodayCount(data.hiddenSampaiTujuanCount ?? 0);
-      setHiddenYesterdayCount(data.yesterdayHiddenSampaiTujuanCount ?? 0);
       setDrafts({});
 
       // Jika hari ini kosong tapi kemarin ada data, buka panel kemarin otomatis
@@ -611,8 +607,6 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
           tickets: nextToday,
           yesterdayTickets: nextYesterday,
           latestAvailableDate,
-          hiddenSampaiTujuanCount: hiddenTodayCount,
-          yesterdayHiddenSampaiTujuanCount: hiddenYesterdayCount,
         }
       );
 
@@ -674,18 +668,18 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
       }
       : done
         ? {
-            label: "Selesai",
-            classes: "border-emerald-300 bg-emerald-100 text-emerald-900",
-          }
+          label: "Selesai",
+          classes: "border-emerald-300 bg-emerald-100 text-emerald-900",
+        }
         : sent
           ? {
-              label: "Sudah Dikirim",
-              classes: "border-emerald-200 bg-emerald-100 text-emerald-800",
-            }
+            label: "Sudah Dikirim",
+            classes: "border-emerald-200 bg-emerald-100 text-emerald-800",
+          }
           : {
-              label: "Belum",
-              classes: "border-amber-200 bg-amber-100 text-amber-800",
-            };
+            label: "Belum",
+            classes: "border-amber-200 bg-amber-100 text-amber-800",
+          };
 
     const hasCustomSavedCategory =
       Boolean(activeCategory) && !groupingOptions.includes(activeCategory);
@@ -781,11 +775,13 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
     showDone: boolean,
     onToggleDone: () => void
   ) {
+    const isCompletedForToko = (t: MonitoringTicket) =>
+      isTicketSent(t) || isTicketDone(t.status);
     const activeList = list.filter(
-      (t) => !isTicketDone(t.status) || Boolean(drafts[t.id])
+      (t) => !isCompletedForToko(t) || Boolean(drafts[t.id])
     );
     const doneList = list.filter(
-      (t) => isTicketDone(t.status) && !drafts[t.id]
+      (t) => isCompletedForToko(t) && !drafts[t.id]
     );
 
     return (
@@ -794,7 +790,7 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
           activeList.map((ticket) => renderOrderCard(ticket))
         ) : doneList.length > 0 ? (
           <p className="rounded-xl border border-emerald-200 bg-emerald-50/70 px-3 py-2 text-center text-xs font-bold text-emerald-800">
-            Semua order pada hari ini sudah diselesaikan.
+            Semua order pada hari ini sudah dikirim / diselesaikan.
           </p>
         ) : null}
 
@@ -811,7 +807,7 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
                 ) : (
                   <ChevronRight className="h-3.5 w-3.5 shrink-0" />
                 )}
-                Sudah Diselesaikan ({doneList.length} Order)
+                Sudah Dikirim / Selesai ({doneList.length} Order)
               </span>
               <span className="text-[11px] font-semibold text-emerald-700">
                 {showDone ? "Minimize" : "Lihat"}
@@ -830,7 +826,6 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
 
   const todayStats = getDayStats(todayTickets);
   const yesterdayStats = getDayStats(yesterdayTickets);
-  const totalHiddenSampaiTujuan = hiddenTodayCount + hiddenYesterdayCount;
 
   return (
     <div className="space-y-3">
@@ -1153,26 +1148,6 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
               </section>
             )}
           </div>
-        )}
-
-        {(showSampaiTujuan || totalHiddenSampaiTujuan > 0) && (
-          <label className="inline-flex cursor-pointer items-center gap-1.5 px-1 text-[11px] font-medium text-slate-500">
-            <input
-              type="checkbox"
-              checked={showSampaiTujuan}
-              onChange={(e) => {
-                setErrorMsg(null);
-                setShowSampaiTujuan(e.target.checked);
-              }}
-              className="h-3.5 w-3.5 rounded accent-[#00529B]"
-            />
-            <span>
-              Tampilkan juga status &ldquo;Sampai Tujuan&rdquo;
-              {!showSampaiTujuan && totalHiddenSampaiTujuan > 0
-                ? ` (+${totalHiddenSampaiTujuan})`
-                : " (Semua Data)"}
-            </span>
-          </label>
         )}
 
         {errorMsg && (

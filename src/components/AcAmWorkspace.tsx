@@ -42,7 +42,7 @@ function getAcSummaryCacheKey(
   targetDate: string,
   includeSampaiTujuan: boolean
 ): string {
-  return `tempad:ac:${session.role}:${session.cabang}:${session.supervisor_name}:${targetDate}:${includeSampaiTujuan ? "all" : "nosampai"}`;
+  return `tempad:ac:v2:${session.role}:${session.cabang}:${session.supervisor_name}:${targetDate}:${includeSampaiTujuan ? "all" : "nosampai"}`;
 }
 
 interface AcOptionsState {
@@ -64,7 +64,7 @@ interface AcAmWorkspaceProps {
 
 export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
   const [tanggal, setTanggal] = useState(initialDate);
-  const [showSampaiTujuan, setShowSampaiTujuan] = useState(true);
+  const showSampaiTujuan = true;
   const [showCompletedOrders, setShowCompletedOrders] = useState(false);
   const [showCompletedStores, setShowCompletedStores] = useState(false);
   const [activeTab, setActiveTab] = useState<"SPREADSHEET" | "STORES">(
@@ -80,7 +80,6 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
   const [latestAvailableDate, setLatestAvailableDate] = useState<string | null>(
     null
   );
-  const [hiddenSampaiTujuanCount, setHiddenSampaiTujuanCount] = useState(0);
   const [options, setOptions] = useState<AcOptionsState>(EMPTY_AC_OPTIONS);
 
   const [loading, setLoading] = useState(true);
@@ -153,7 +152,6 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
         setTickets(data.tickets ?? []);
         setTotalSupervisedStores(data.totalSupervisedStores ?? 0);
         setLatestAvailableDate(data.latestAvailableDate ?? null);
-        setHiddenSampaiTujuanCount(data.hiddenSampaiTujuanCount ?? 0);
         setLastLoadedLabel(getWibTimeTag());
         writeDeviceCache<AcSummaryCachePayload>(
           getAcSummaryCacheKey(session, targetDate, includeSampaiTujuan),
@@ -162,7 +160,6 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
             tickets: data.tickets ?? [],
             totalSupervisedStores: data.totalSupervisedStores ?? 0,
             latestAvailableDate: data.latestAvailableDate ?? null,
-            hiddenSampaiTujuanCount: data.hiddenSampaiTujuanCount ?? 0,
           }
         );
       } catch (err) {
@@ -194,7 +191,6 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
         setTickets(cached.tickets ?? []);
         setTotalSupervisedStores(cached.totalSupervisedStores ?? 0);
         setLatestAvailableDate(cached.latestAvailableDate ?? null);
-        setHiddenSampaiTujuanCount(cached.hiddenSampaiTujuanCount ?? 0);
         setErrorMsg(null);
         setLoading(false);
         setRefreshing(true);
@@ -208,7 +204,6 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
         setTickets(data.tickets ?? []);
         setTotalSupervisedStores(data.totalSupervisedStores ?? 0);
         setLatestAvailableDate(data.latestAvailableDate ?? null);
-        setHiddenSampaiTujuanCount(data.hiddenSampaiTujuanCount ?? 0);
         setErrorMsg(null);
         setLastLoadedLabel(getWibTimeTag());
         writeDeviceCache<AcSummaryCachePayload>(cacheKey, {
@@ -216,7 +211,6 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
           tickets: data.tickets ?? [],
           totalSupervisedStores: data.totalSupervisedStores ?? 0,
           latestAvailableDate: data.latestAvailableDate ?? null,
-          hiddenSampaiTujuanCount: data.hiddenSampaiTujuanCount ?? 0,
         });
       })
       .catch((err) => {
@@ -254,12 +248,6 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
     setLoading(true);
     setErrorMsg(null);
     setTanggal(nextDate);
-  }
-
-  function handleToggleSampaiTujuan(checked: boolean) {
-    setLoading(true);
-    setErrorMsg(null);
-    setShowSampaiTujuan(checked);
   }
 
   function showToast(message: string) {
@@ -369,7 +357,6 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
         tickets: nextTickets,
         totalSupervisedStores,
         latestAvailableDate,
-        hiddenSampaiTujuanCount,
       }
     );
     showToast(`${updated.shipment} tersimpan ke SistemSAPA!`);
@@ -556,21 +543,6 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
             </div>
 
             <div className="flex flex-wrap items-center gap-2.5">
-              <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs font-medium text-slate-600">
-                <input
-                  type="checkbox"
-                  checked={showSampaiTujuan}
-                  onChange={(e) => handleToggleSampaiTujuan(e.target.checked)}
-                  className="h-3.5 w-3.5 accent-[#107C41]"
-                />
-                <span>
-                  Sampai Tujuan
-                  {hiddenSampaiTujuanCount > 0
-                    ? ` (+${hiddenSampaiTujuanCount})`
-                    : ""}
-                </span>
-              </label>
-
               <button
                 type="button"
                 onClick={() => loadSummary(tanggal, showSampaiTujuan)}
