@@ -84,6 +84,35 @@ function cleanNotePrefix(raw: string | null | undefined): string {
   return trimmed;
 }
 
+function formatJamColon(jam: string | null | undefined): string {
+  const raw = (jam ?? "").trim();
+  if (!raw) return "--:--";
+  return raw.replace(/\./g, ":");
+}
+
+function formatCompactSla(sla: string | null | undefined): string {
+  const raw = (sla ?? "").trim();
+  if (!raw) return "";
+  return raw
+    .replace(/^\d+\.\s*/, "")
+    .replace(/>\s+/, ">")
+    .replace(/<\s+/, "<");
+}
+
+function getCompactSlaClasses(sla: string | null | undefined): string {
+  const raw = (sla ?? "").trim();
+  if (raw.startsWith("7.")) return "bg-[#E31E24] text-white";
+  if (raw.startsWith("6.")) return "bg-[#EF4444] text-white";
+  if (raw.startsWith("5.") || raw.startsWith("4.")) {
+    return "bg-amber-500 text-white";
+  }
+  if (raw.startsWith("3.") || raw.startsWith("2.")) {
+    return "bg-sky-600 text-white";
+  }
+  if (raw.startsWith("1.")) return "bg-emerald-600 text-white";
+  return "bg-slate-600 text-white";
+}
+
 interface TokoWorkspaceProps {
   session: TokoSession;
   initialDate: string;
@@ -129,7 +158,27 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
 
   // Draft lokal per order (diisi langsung dari dropdown di dalam box order)
   const [drafts, setDrafts] = useState<Record<number, OrderEditDraft>>({});
+  const [openPickerId, setOpenPickerId] = useState<number | null>(null);
   const [copiedId, setCopiedId] = useState<number | null>(null);
+
+  useEffect(() => {
+    if (openPickerId === null) return;
+    function handleOutside(e: MouseEvent) {
+      const target = e.target as HTMLElement | null;
+      if (!target?.closest("[data-order-picker]")) {
+        setOpenPickerId(null);
+      }
+    }
+    function handleEsc(e: KeyboardEvent) {
+      if (e.key === "Escape") setOpenPickerId(null);
+    }
+    document.addEventListener("mousedown", handleOutside);
+    document.addEventListener("keydown", handleEsc);
+    return () => {
+      document.removeEventListener("mousedown", handleOutside);
+      document.removeEventListener("keydown", handleEsc);
+    };
+  }, [openPickerId]);
 
   const lastFocusRefreshRef = useRef<number>(0);
   const motorTouchedRef = useRef<boolean>(false);
@@ -659,96 +708,167 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
         ? localDraft.note
         : cleanNotePrefix(ticket.kendala);
 
-    // Status: Selesai | Sudah Diisi | Sudah Dikirim | Belum
+    // Status: Dipilih | Selesai | Sudah Dikirim | Belum
     const done = isTicketDone(ticket.status);
     const badge = hasLocalFill
       ? {
-        label: "Sudah Diisi",
-        classes: "border-blue-200 bg-blue-100 text-[#00529B]",
-      }
+          label: "Dipilih",
+          classes: "text-[#00529B]",
+        }
       : done
         ? {
-          label: "Selesai",
-          classes: "border-emerald-300 bg-emerald-100 text-emerald-900",
-        }
+            label: "Selesai",
+            classes: "text-emerald-800",
+          }
         : sent
           ? {
-            label: "Sudah Dikirim",
-            classes: "border-emerald-200 bg-emerald-100 text-emerald-800",
-          }
+              label: "Sudah Dikirim",
+              classes: "text-emerald-700",
+            }
           : {
-            label: "Belum",
-            classes: "border-amber-200 bg-amber-100 text-amber-800",
-          };
+              label: "Belum",
+              classes: "text-slate-800",
+            };
 
     const hasCustomSavedCategory =
       Boolean(activeCategory) && !groupingOptions.includes(activeCategory);
+    const allChoices = hasCustomSavedCategory
+      ? [activeCategory, ...groupingOptions]
+      : groupingOptions;
+    const isPickerOpen = openPickerId === ticket.id;
+    const compactSla = formatCompactSla(ticket.sla);
+    const displayJam = formatJamColon(ticket.last_jam ?? ticket.jam);
+    const jamTooltip =
+      ticket.jam_history && ticket.jam_history.length > 0
+        ? `Tarikan jam: ${ticket.jam_history.map(formatJamColon).join(", ")}`
+        : `Tarikan jam ${displayJam}`;
 
     return (
       <div
         key={ticket.id}
-        className={`space-y-2.5 rounded-xl border p-3 transition-colors ${hasLocalFill
-          ? "border-[#00529B] bg-blue-50/30"
-          : sent
-            ? "border-emerald-200 bg-emerald-50/20"
-            : "border-slate-200 bg-white"
-          }`}
+        data-order-picker={ticket.id}
+        className={`space-y-2 rounded-2xl border p-3 transition-colors ${
+          hasLocalFill
+            ? "border-[#00529B] bg-blue-50/35"
+            : sent || done
+              ? "border-emerald-200 bg-emerald-50/20"
+              : "border-slate-300 bg-white"
+        }`}
       >
-        {/* Baris 1: No. Shipment & Nama Konsumen + Badge Status */}
-        <div className="flex items-start justify-between gap-2">
-          <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-1">
-              <span className="truncate font-mono text-sm font-extrabold text-slate-900">
-                {ticket.shipment}
-              </span>
-              <button
-                type="button"
-                onClick={() => copyShipment(ticket)}
-                aria-label="Salin nomor shipment"
-                className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-slate-400 hover:bg-slate-100 hover:text-slate-700"
-              >
-                {copiedId === ticket.id ? (
-                  <Check className="h-3.5 w-3.5 text-emerald-600" />
-                ) : (
-                  <Copy className="h-3.5 w-3.5" />
-                )}
-              </button>
-            </div>
-            <p className="truncate text-sm font-semibold text-slate-700">
-              {ticket.nama_konsumen || "-"}
-            </p>
+        {/* Baris 1: No. Shipment di kiri • Jam Tarikan + SLA di kanan */}
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-1">
+            <span className="truncate font-mono text-[14px] font-extrabold tracking-tight text-slate-900">
+              {ticket.shipment}
+            </span>
+            <button
+              type="button"
+              onClick={() => copyShipment(ticket)}
+              aria-label="Salin nomor shipment"
+              className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+            >
+              {copiedId === ticket.id ? (
+                <Check className="h-3.5 w-3.5 text-emerald-600" />
+              ) : (
+                <Copy className="h-3 w-3" />
+              )}
+            </button>
           </div>
 
+          <div
+            className="flex shrink-0 items-center gap-1.5"
+            title={jamTooltip}
+          >
+            <span className="font-mono text-xs font-extrabold tabular-nums text-slate-900">
+              {displayJam}
+            </span>
+            {compactSla ? (
+              <span
+                title={ticket.sla ?? undefined}
+                className={`inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-extrabold whitespace-nowrap ${getCompactSlaClasses(
+                  ticket.sla
+                )}`}
+              >
+                {compactSla}
+              </span>
+            ) : null}
+          </div>
+        </div>
+
+        {/* Baris 2: Nama Konsumen di kiri • Status di kanan */}
+        <div className="flex items-center justify-between gap-2">
+          <p className="min-w-0 truncate text-sm font-extrabold text-slate-900">
+            {ticket.nama_konsumen || "-"}
+          </p>
           <span
-            className={`shrink-0 rounded-full border px-2.5 py-0.5 text-[11px] font-extrabold ${badge.classes}`}
+            className={`shrink-0 text-xs font-extrabold ${badge.classes}`}
           >
             {badge.label}
           </span>
         </div>
 
-        {/* Baris 2: Langsung Kategori di Dalam Box Order */}
-        <div className="space-y-1.5">
-          <select
-            aria-label={`Pilih alasan untuk ${ticket.shipment}`}
-            value={activeCategory}
-            onChange={(e) =>
-              updateOrderDraft(ticket, { category: e.target.value })
+        {/* Baris 3: Tombol Pilihan Keterlambatan + Panel Pilihan Inline (Sesuai Sketsa) */}
+        <div className="space-y-1.5 pt-0.5">
+          <button
+            type="button"
+            onClick={() =>
+              setOpenPickerId((prev) => (prev === ticket.id ? null : ticket.id))
             }
-            className={`min-h-[44px] w-full rounded-xl border px-3 text-sm font-bold focus:border-[#00529B] focus:outline-none focus:ring-2 focus:ring-[#00529B]/15 ${activeCategory
-              ? "border-slate-300 bg-white text-slate-900"
-              : "border-amber-300 bg-amber-50/40 text-slate-700"
-              }`}
+            aria-expanded={isPickerOpen}
+            className={`min-h-[42px] w-full rounded-xl border px-3 py-2 text-center text-sm transition ${
+              activeCategory
+                ? "border-slate-300 bg-slate-200/80 font-extrabold text-slate-900 hover:bg-slate-200"
+                : "border-slate-300 bg-slate-200/75 font-semibold italic text-slate-700 hover:bg-slate-200"
+            }`}
           >
-            <option value="">-- Pilih Alasan / Kendala --</option>
-            {hasCustomSavedCategory && (
-              <option value={activeCategory}>{activeCategory}</option>
-            )}
-            {groupingOptions.map((label) => (
-              <option key={label} value={label}>
-                {label}
-              </option>
-            ))}
-          </select>
+            {activeCategory
+              ? `-- ${activeCategory} --`
+              : "-- Pilih Alasan Keterlambatan --"}
+          </button>
+
+          {isPickerOpen && (
+            <div className="space-y-1.5 rounded-xl border border-slate-300 bg-slate-200/95 p-2 shadow-md">
+              {allChoices.length === 0 ? (
+                <p className="py-2 text-center text-xs font-semibold text-slate-500">
+                  Belum ada daftar alasan.
+                </p>
+              ) : (
+                allChoices.map((label) => {
+                  const selected = activeCategory === label;
+                  return (
+                    <button
+                      key={label}
+                      type="button"
+                      onClick={() => {
+                        updateOrderDraft(ticket, { category: label });
+                        setOpenPickerId(null);
+                      }}
+                      className={`w-full rounded-lg border px-3 py-2.5 text-center text-sm font-bold transition active:scale-[0.99] ${
+                        selected
+                          ? "border-[#00529B] bg-[#DBEAFE] text-[#00529B]"
+                          : "border-slate-300 bg-white text-slate-900 hover:bg-slate-50"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  );
+                })
+              )}
+
+              {activeCategory ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    updateOrderDraft(ticket, { category: "", note: "" });
+                    setOpenPickerId(null);
+                  }}
+                  className="w-full rounded-lg py-1.5 text-center text-xs font-bold text-red-700 hover:bg-red-50"
+                >
+                  Kosongkan Pilihan
+                </button>
+              ) : null}
+            </div>
+          )}
 
           {(activeCategory || activeNote) && (
             <input
@@ -762,7 +882,7 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
               }
               placeholder="Catatan singkat (opsional)"
               maxLength={300}
-              className="min-h-[40px] w-full rounded-xl border border-slate-200 bg-slate-50/70 px-3 text-xs text-slate-900 placeholder:text-slate-400 focus:border-[#00529B] focus:bg-white focus:outline-none"
+              className="min-h-[38px] w-full rounded-xl border border-slate-200 bg-slate-50/80 px-3 text-xs text-slate-900 placeholder:text-slate-400 focus:border-[#00529B] focus:bg-white focus:outline-none"
             />
           )}
         </div>
