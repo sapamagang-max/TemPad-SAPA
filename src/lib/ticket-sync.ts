@@ -1,6 +1,7 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { buildUpdatedBy } from "@/lib/auth";
 import { parseJamToMinutes } from "@/lib/date";
+import { isTicketDone } from "@/lib/utils";
 import type { MonitoringTicket, TempadSession } from "@/types/database";
 
 /**
@@ -53,10 +54,7 @@ export function isSampaiTujuan(statusOrderPusat: string | null | undefined): boo
   return (statusOrderPusat ?? "").trim().toLowerCase() === "sampai tujuan";
 }
 
-export function isTicketDone(status: string | null | undefined): boolean {
-  const s = (status ?? "").trim().toLowerCase();
-  return s === "selesai" || s === "done" || s === "closed";
-}
+export { isTicketDone };
 
 export function isTicketUnresponded(ticket: Pick<MonitoringTicket, "status" | "updated_by">): boolean {
   const s = (ticket.status ?? "").trim().toLowerCase();
@@ -116,7 +114,7 @@ export function deduplicateAndSortTickets(
       }
     }
 
-    if (!options.showSampaiTujuan && isSampaiTujuan(latest.status_order_pusat)) {
+    if (options.showSampaiTujuan === false && isSampaiTujuan(latest.status_order_pusat)) {
       hiddenSampaiTujuanCount += 1;
       continue;
     }

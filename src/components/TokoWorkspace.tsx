@@ -15,10 +15,32 @@ import {
 } from "lucide-react";
 import type { DropdownOptionsMap } from "@/components/ReportDrawer";
 import { formatWibLongDate, shiftWibDate } from "@/lib/date";
+import { readDeviceCache, writeDeviceCache } from "@/lib/device-cache";
+import { isTicketDone } from "@/lib/utils";
 import type { MonitoringTicket, TokoSession } from "@/types/database";
 
 const REPORTER_STORAGE_KEY = "tempad_sapa_reporter_name";
 const PERSONIL_STORAGE_KEY = "tempad_sapa_last_personil";
+const TOKO_OPTIONS_CACHE_KEY = "tempad_sapa_toko_options_v1";
+const TOKO_OPTIONS_TTL_MS = 30 * 60 * 1000;
+const TOKO_TICKETS_TTL_MS = 5 * 60 * 1000;
+
+interface TokoTicketsCachePayload {
+  yesterdayTanggal?: string;
+  tickets?: MonitoringTicket[];
+  yesterdayTickets?: MonitoringTicket[];
+  latestAvailableDate?: string | null;
+  hiddenSampaiTujuanCount?: number;
+  yesterdayHiddenSampaiTujuanCount?: number;
+}
+
+function getTokoCacheKey(
+  kodeToko: string,
+  targetDate: string,
+  includeSampaiTujuan: boolean
+): string {
+  return `tempad:toko:${kodeToko.toUpperCase()}:${targetDate}:${includeSampaiTujuan ? "all" : "nosampai"}`;
+}
 
 interface OrderEditDraft {
   category: string;
@@ -73,7 +95,7 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
     shiftWibDate(initialDate, -1)
   );
   const [showDatePicker, setShowDatePicker] = useState(false);
-  const [showSampaiTujuan, setShowSampaiTujuan] = useState(false);
+  const [showSampaiTujuan, setShowSampaiTujuan] = useState(true);
   const [isOnline, setIsOnline] = useState(true);
 
   const [todayTickets, setTodayTickets] = useState<MonitoringTicket[]>([]);
@@ -90,8 +112,11 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
   // Mode minimalis awal: Hari Ini terbuka bila ada data, Kemarin tertutup (dapat dibuka kapan saja)
   const [openToday, setOpenToday] = useState(true);
   const [openYesterday, setOpenYesterday] = useState(false);
+  const [openCompletedToday, setOpenCompletedToday] = useState(false);
+  const [openCompletedYesterday, setOpenCompletedYesterday] = useState(false);
 
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
@@ -148,11 +173,20 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
 
   useEffect(() => {
     let active = true;
+    Promise.resolve().then(() => {
+      if (!active) return;
+      const cached = readDeviceCache<DropdownOptionsMap>(
+        TOKO_OPTIONS_CACHE_KEY,
+        TOKO_OPTIONS_TTL_MS
+      );
+      if (cached) setOptions(cached);
+    });
     fetch("/api/options")
       .then((res) => res.json())
       .then((data) => {
         if (active && data.ok && data.options) {
           setOptions(data.options);
+          writeDeviceCache(TOKO_OPTIONS_CACHE_KEY, data.options);
         }
       })
       .catch(() => { });
@@ -256,43 +290,106 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
 
   const loadTickets = useCallback(
     async (targetDate: string, includeSampaiTujuan: boolean) => {
-      setLoading(true);
+      const hasData = todayTickets.length > 0 || yesterdayTickets.length > 0;
+      if (hasData) setRefreshing(true);
+      else setLoading(true);
       setErrorMsg(null);
       try {
         const data = await fetchTicketsData(targetDate, includeSampaiTujuan);
         applyTicketsPayload(data);
+        writeDeviceCache<TokoTicketsCachePayload>(
+          getTokoCacheKey(session.kode_toko, targetDate, includeSampaiTujuan),
+          {
+            yesterdayTanggal: data.yesterdayTanggal,
+            tickets: data.tickets,
+            yesterdayTickets: data.yesterdayTickets,
+            latestAvailableDate: data.latestAvailableDate,
+            hiddenSampaiTujuanCount: data.hiddenSampaiTujuanCount,
+            yesterdayHiddenSampaiTujuanCount:
+              data.yesterdayHiddenSampaiTujuanCount,
+          }
+        );
       } catch (err) {
         setErrorMsg(
           err instanceof Error ? err.message : "Gagal memuat data shipment."
         );
       } finally {
         setLoading(false);
+        setRefreshing(false);
       }
     },
-    [fetchTicketsData, applyTicketsPayload]
+    [
+      fetchTicketsData,
+      applyTicketsPayload,
+      session.kode_toko,
+      todayTickets.length,
+      yesterdayTickets.length,
+    ]
   );
 
   useEffect(() => {
     let active = true;
+    const cacheKey = getTokoCacheKey(
+      session.kode_toko,
+      tanggal,
+      showSampaiTujuan
+    );
+    let hasCached = false;
+
+    Promise.resolve().then(() => {
+      if (!active) return;
+      const cached = readDeviceCache<TokoTicketsCachePayload>(
+        cacheKey,
+        TOKO_TICKETS_TTL_MS
+      );
+      if (cached) {
+        hasCached = true;
+        applyTicketsPayload(cached);
+        setErrorMsg(null);
+        setLoading(false);
+        setRefreshing(true);
+      }
+    });
+
     fetchTicketsData(tanggal, showSampaiTujuan)
       .then((data) => {
         if (!active) return;
         applyTicketsPayload(data);
         setErrorMsg(null);
+        writeDeviceCache<TokoTicketsCachePayload>(cacheKey, {
+          yesterdayTanggal: data.yesterdayTanggal,
+          tickets: data.tickets,
+          yesterdayTickets: data.yesterdayTickets,
+          latestAvailableDate: data.latestAvailableDate,
+          hiddenSampaiTujuanCount: data.hiddenSampaiTujuanCount,
+          yesterdayHiddenSampaiTujuanCount:
+            data.yesterdayHiddenSampaiTujuanCount,
+        });
       })
       .catch((err) => {
         if (!active) return;
-        setErrorMsg(
-          err instanceof Error ? err.message : "Gagal memuat data shipment."
-        );
+        if (!hasCached) {
+          setErrorMsg(
+            err instanceof Error ? err.message : "Gagal memuat data shipment."
+          );
+        }
       })
       .finally(() => {
-        if (active) setLoading(false);
+        if (active) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       });
     return () => {
       active = false;
     };
-  }, [tanggal, showSampaiTujuan, fetchTicketsData, applyTicketsPayload]);
+  }, [
+    tanggal,
+    showSampaiTujuan,
+    session.kode_toko,
+    fetchTicketsData,
+    applyTicketsPayload,
+  ]);
 
   useEffect(() => {
     function handleFocus() {
@@ -503,8 +600,21 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
           };
         });
 
-      setTodayTickets((prev) => applyUpdate(prev));
-      setYesterdayTickets((prev) => applyUpdate(prev));
+      const nextToday = applyUpdate(todayTickets);
+      const nextYesterday = applyUpdate(yesterdayTickets);
+      setTodayTickets(nextToday);
+      setYesterdayTickets(nextYesterday);
+      writeDeviceCache<TokoTicketsCachePayload>(
+        getTokoCacheKey(session.kode_toko, tanggal, showSampaiTujuan),
+        {
+          yesterdayTanggal,
+          tickets: nextToday,
+          yesterdayTickets: nextYesterday,
+          latestAvailableDate,
+          hiddenSampaiTujuanCount: hiddenTodayCount,
+          yesterdayHiddenSampaiTujuanCount: hiddenYesterdayCount,
+        }
+      );
 
       const sentIds = new Set(readyToSendTickets.map((t) => t.id));
       setDrafts((prev) => {
@@ -555,21 +665,27 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
         ? localDraft.note
         : cleanNotePrefix(ticket.kendala);
 
-    // 3 Status Jelas: Belum | Sudah Diisi | Sudah Dikirim
+    // Status: Selesai | Sudah Diisi | Sudah Dikirim | Belum
+    const done = isTicketDone(ticket.status);
     const badge = hasLocalFill
       ? {
-          label: "Sudah Diisi",
-          classes: "border-blue-200 bg-blue-100 text-[#00529B]",
-        }
-      : sent
+        label: "Sudah Diisi",
+        classes: "border-blue-200 bg-blue-100 text-[#00529B]",
+      }
+      : done
         ? {
-            label: "Sudah Dikirim",
-            classes: "border-emerald-200 bg-emerald-100 text-emerald-800",
+            label: "Selesai",
+            classes: "border-emerald-300 bg-emerald-100 text-emerald-900",
           }
-        : {
-            label: "Belum",
-            classes: "border-amber-200 bg-amber-100 text-amber-800",
-          };
+        : sent
+          ? {
+              label: "Sudah Dikirim",
+              classes: "border-emerald-200 bg-emerald-100 text-emerald-800",
+            }
+          : {
+              label: "Belum",
+              classes: "border-amber-200 bg-amber-100 text-amber-800",
+            };
 
     const hasCustomSavedCategory =
       Boolean(activeCategory) && !groupingOptions.includes(activeCategory);
@@ -577,13 +693,12 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
     return (
       <div
         key={ticket.id}
-        className={`space-y-2.5 rounded-xl border p-3 transition-colors ${
-          hasLocalFill
-            ? "border-[#00529B] bg-blue-50/30"
-            : sent
-              ? "border-emerald-200 bg-emerald-50/20"
-              : "border-slate-200 bg-white"
-        }`}
+        className={`space-y-2.5 rounded-xl border p-3 transition-colors ${hasLocalFill
+          ? "border-[#00529B] bg-blue-50/30"
+          : sent
+            ? "border-emerald-200 bg-emerald-50/20"
+            : "border-slate-200 bg-white"
+          }`}
       >
         {/* Baris 1: No. Shipment & Nama Konsumen + Badge Status */}
         <div className="flex items-start justify-between gap-2">
@@ -625,11 +740,10 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
             onChange={(e) =>
               updateOrderDraft(ticket, { category: e.target.value })
             }
-            className={`min-h-[44px] w-full rounded-xl border px-3 text-sm font-bold focus:border-[#00529B] focus:outline-none focus:ring-2 focus:ring-[#00529B]/15 ${
-              activeCategory
-                ? "border-slate-300 bg-white text-slate-900"
-                : "border-amber-300 bg-amber-50/40 text-slate-700"
-            }`}
+            className={`min-h-[44px] w-full rounded-xl border px-3 text-sm font-bold focus:border-[#00529B] focus:outline-none focus:ring-2 focus:ring-[#00529B]/15 ${activeCategory
+              ? "border-slate-300 bg-white text-slate-900"
+              : "border-amber-300 bg-amber-50/40 text-slate-700"
+              }`}
           >
             <option value="">-- Pilih Alasan / Kendala --</option>
             {hasCustomSavedCategory && (
@@ -658,6 +772,58 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
             />
           )}
         </div>
+      </div>
+    );
+  }
+
+  function renderDayTicketList(
+    list: MonitoringTicket[],
+    showDone: boolean,
+    onToggleDone: () => void
+  ) {
+    const activeList = list.filter(
+      (t) => !isTicketDone(t.status) || Boolean(drafts[t.id])
+    );
+    const doneList = list.filter(
+      (t) => isTicketDone(t.status) && !drafts[t.id]
+    );
+
+    return (
+      <div className="space-y-2.5 border-t border-slate-100 bg-slate-50/40 p-3">
+        {activeList.length > 0 ? (
+          activeList.map((ticket) => renderOrderCard(ticket))
+        ) : doneList.length > 0 ? (
+          <p className="rounded-xl border border-emerald-200 bg-emerald-50/70 px-3 py-2 text-center text-xs font-bold text-emerald-800">
+            Semua order pada hari ini sudah diselesaikan.
+          </p>
+        ) : null}
+
+        {doneList.length > 0 && (
+          <div className="rounded-xl border border-dashed border-emerald-300 bg-emerald-50/40">
+            <button
+              type="button"
+              onClick={onToggleDone}
+              className="flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left text-xs font-extrabold text-emerald-900"
+            >
+              <span className="inline-flex items-center gap-1.5">
+                {showDone ? (
+                  <ChevronDown className="h-3.5 w-3.5 shrink-0" />
+                ) : (
+                  <ChevronRight className="h-3.5 w-3.5 shrink-0" />
+                )}
+                Sudah Diselesaikan ({doneList.length} Order)
+              </span>
+              <span className="text-[11px] font-semibold text-emerald-700">
+                {showDone ? "Minimize" : "Lihat"}
+              </span>
+            </button>
+            {showDone && (
+              <div className="space-y-2.5 border-t border-emerald-200/70 p-2.5">
+                {doneList.map((ticket) => renderOrderCard(ticket))}
+              </div>
+            )}
+          </div>
+        )}
       </div>
     );
   }
@@ -691,11 +857,11 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
           <button
             type="button"
             onClick={() => loadTickets(tanggal, showSampaiTujuan)}
-            disabled={loading}
+            disabled={loading || refreshing}
             className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-bold text-slate-700 shadow-2xs active:bg-slate-50 disabled:opacity-60"
           >
             <RefreshCw
-              className={`h-3.5 w-3.5 text-[#00529B] ${loading ? "animate-spin" : ""}`}
+              className={`h-3.5 w-3.5 text-[#00529B] ${loading || refreshing ? "animate-spin" : ""}`}
             />
             <span>Refresh</span>
           </button>
@@ -922,11 +1088,12 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
                   </div>
                 </button>
 
-                {openToday && (
-                  <div className="space-y-2.5 border-t border-slate-100 bg-slate-50/40 p-3">
-                    {todayTickets.map((ticket) => renderOrderCard(ticket))}
-                  </div>
-                )}
+                {openToday &&
+                  renderDayTicketList(
+                    todayTickets,
+                    openCompletedToday,
+                    () => setOpenCompletedToday((v) => !v)
+                  )}
               </section>
             )}
 
@@ -977,31 +1144,33 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
                   </div>
                 </button>
 
-                {openYesterday && (
-                  <div className="space-y-2.5 border-t border-slate-100 bg-slate-50/40 p-3">
-                    {yesterdayTickets.map((ticket) => renderOrderCard(ticket))}
-                  </div>
-                )}
+                {openYesterday &&
+                  renderDayTicketList(
+                    yesterdayTickets,
+                    openCompletedYesterday,
+                    () => setOpenCompletedYesterday((v) => !v)
+                  )}
               </section>
             )}
           </div>
         )}
 
-        {totalHiddenSampaiTujuan > 0 && (
+        {(showSampaiTujuan || totalHiddenSampaiTujuan > 0) && (
           <label className="inline-flex cursor-pointer items-center gap-1.5 px-1 text-[11px] font-medium text-slate-500">
             <input
               type="checkbox"
               checked={showSampaiTujuan}
               onChange={(e) => {
-                setLoading(true);
                 setErrorMsg(null);
                 setShowSampaiTujuan(e.target.checked);
               }}
               className="h-3.5 w-3.5 rounded accent-[#00529B]"
             />
             <span>
-              Tampilkan yang sudah &ldquo;Sampai Tujuan&rdquo; (
-              {totalHiddenSampaiTujuan})
+              Tampilkan juga status &ldquo;Sampai Tujuan&rdquo;
+              {!showSampaiTujuan && totalHiddenSampaiTujuan > 0
+                ? ` (+${totalHiddenSampaiTujuan})`
+                : " (Semua Data)"}
             </span>
           </label>
         )}

@@ -24,3 +24,11 @@ export function getLastPhoneDigits(
   if (!digits) return "";
   return digits.slice(-count);
 }
+
+/**
+ * Mengecek apakah status tiket tergolong sudah diselesaikan.
+ */
+export function isTicketDone(status: string | null | undefined): boolean {
+  const s = (status ?? "").trim().toLowerCase();
+  return s === "selesai" || s === "done" || s === "closed";
+}

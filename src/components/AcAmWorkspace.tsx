@@ -5,6 +5,8 @@ import {
   AlertCircle,
   Calendar,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   RefreshCw,
   Search,
   Store,
@@ -19,7 +21,29 @@ import { AcStoreSummaryList } from "@/components/AcStoreSummaryList";
 import type { DropdownOptionItem } from "@/components/ReportDrawer";
 import { parseTicketToAcSpreadsheet } from "@/lib/ac-am-status";
 import { getWibTimeTag } from "@/lib/date";
+import { readDeviceCache, writeDeviceCache } from "@/lib/device-cache";
+import { isTicketDone } from "@/lib/utils";
 import type { MonitoringTicket, SupervisorSession } from "@/types/database";
+
+const AC_OPTIONS_CACHE_KEY = "tempad_sapa_ac_options_v1";
+const AC_OPTIONS_TTL_MS = 30 * 60 * 1000;
+const AC_SUMMARY_TTL_MS = 5 * 60 * 1000;
+
+interface AcSummaryCachePayload {
+  stores?: AcStoreSummaryItem[];
+  tickets?: MonitoringTicket[];
+  totalSupervisedStores?: number;
+  latestAvailableDate?: string | null;
+  hiddenSampaiTujuanCount?: number;
+}
+
+function getAcSummaryCacheKey(
+  session: SupervisorSession,
+  targetDate: string,
+  includeSampaiTujuan: boolean
+): string {
+  return `tempad:ac:${session.role}:${session.cabang}:${session.supervisor_name}:${targetDate}:${includeSampaiTujuan ? "all" : "nosampai"}`;
+}
 
 interface AcOptionsState {
   grouping: DropdownOptionItem[];
@@ -40,7 +64,9 @@ interface AcAmWorkspaceProps {
 
 export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
   const [tanggal, setTanggal] = useState(initialDate);
-  const [showSampaiTujuan, setShowSampaiTujuan] = useState(false);
+  const [showSampaiTujuan, setShowSampaiTujuan] = useState(true);
+  const [showCompletedOrders, setShowCompletedOrders] = useState(false);
+  const [showCompletedStores, setShowCompletedStores] = useState(false);
   const [activeTab, setActiveTab] = useState<"SPREADSHEET" | "STORES">(
     "SPREADSHEET"
   );
@@ -58,6 +84,7 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
   const [options, setOptions] = useState<AcOptionsState>(EMPTY_AC_OPTIONS);
 
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [lastLoadedLabel, setLastLoadedLabel] = useState("");
   const [toastMsg, setToastMsg] = useState<string | null>(null);
@@ -66,14 +93,24 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
 
   useEffect(() => {
     let active = true;
+    Promise.resolve().then(() => {
+      if (!active) return;
+      const cached = readDeviceCache<AcOptionsState>(
+        AC_OPTIONS_CACHE_KEY,
+        AC_OPTIONS_TTL_MS
+      );
+      if (cached) setOptions(cached);
+    });
     fetch("/api/options")
       .then((res) => res.json())
       .then((data) => {
         if (active && data.ok && data.options) {
-          setOptions({
+          const nextOpts = {
             grouping: data.options.grouping ?? [],
             alasan_req_batal: data.options.alasan_req_batal ?? [],
-          });
+          };
+          setOptions(nextOpts);
+          writeDeviceCache(AC_OPTIONS_CACHE_KEY, nextOpts);
         }
       })
       .catch(() => {});
@@ -106,7 +143,9 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
 
   const loadSummary = useCallback(
     async (targetDate: string, includeSampaiTujuan: boolean) => {
-      setLoading(true);
+      const hasData = stores.length > 0 || tickets.length > 0;
+      if (hasData) setRefreshing(true);
+      else setLoading(true);
       setErrorMsg(null);
       try {
         const data = await fetchSummaryData(targetDate, includeSampaiTujuan);
@@ -116,19 +155,52 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
         setLatestAvailableDate(data.latestAvailableDate ?? null);
         setHiddenSampaiTujuanCount(data.hiddenSampaiTujuanCount ?? 0);
         setLastLoadedLabel(getWibTimeTag());
+        writeDeviceCache<AcSummaryCachePayload>(
+          getAcSummaryCacheKey(session, targetDate, includeSampaiTujuan),
+          {
+            stores: data.stores ?? [],
+            tickets: data.tickets ?? [],
+            totalSupervisedStores: data.totalSupervisedStores ?? 0,
+            latestAvailableDate: data.latestAvailableDate ?? null,
+            hiddenSampaiTujuanCount: data.hiddenSampaiTujuanCount ?? 0,
+          }
+        );
       } catch (err) {
         setErrorMsg(
           err instanceof Error ? err.message : "Gagal memuat data supervisi."
         );
       } finally {
         setLoading(false);
+        setRefreshing(false);
       }
     },
-    [fetchSummaryData]
+    [fetchSummaryData, session, stores.length, tickets.length]
   );
 
   useEffect(() => {
     let active = true;
+    const cacheKey = getAcSummaryCacheKey(session, tanggal, showSampaiTujuan);
+    let hasCached = false;
+
+    Promise.resolve().then(() => {
+      if (!active) return;
+      const cached = readDeviceCache<AcSummaryCachePayload>(
+        cacheKey,
+        AC_SUMMARY_TTL_MS
+      );
+      if (cached) {
+        hasCached = true;
+        setStores(cached.stores ?? []);
+        setTickets(cached.tickets ?? []);
+        setTotalSupervisedStores(cached.totalSupervisedStores ?? 0);
+        setLatestAvailableDate(cached.latestAvailableDate ?? null);
+        setHiddenSampaiTujuanCount(cached.hiddenSampaiTujuanCount ?? 0);
+        setErrorMsg(null);
+        setLoading(false);
+        setRefreshing(true);
+      }
+    });
+
     fetchSummaryData(tanggal, showSampaiTujuan)
       .then((data) => {
         if (!active) return;
@@ -139,20 +211,32 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
         setHiddenSampaiTujuanCount(data.hiddenSampaiTujuanCount ?? 0);
         setErrorMsg(null);
         setLastLoadedLabel(getWibTimeTag());
+        writeDeviceCache<AcSummaryCachePayload>(cacheKey, {
+          stores: data.stores ?? [],
+          tickets: data.tickets ?? [],
+          totalSupervisedStores: data.totalSupervisedStores ?? 0,
+          latestAvailableDate: data.latestAvailableDate ?? null,
+          hiddenSampaiTujuanCount: data.hiddenSampaiTujuanCount ?? 0,
+        });
       })
       .catch((err) => {
         if (!active) return;
-        setErrorMsg(
-          err instanceof Error ? err.message : "Gagal memuat data supervisi."
-        );
+        if (!hasCached) {
+          setErrorMsg(
+            err instanceof Error ? err.message : "Gagal memuat data supervisi."
+          );
+        }
       })
       .finally(() => {
-        if (active) setLoading(false);
+        if (active) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       });
     return () => {
       active = false;
     };
-  }, [tanggal, showSampaiTujuan, fetchSummaryData]);
+  }, [tanggal, showSampaiTujuan, session, fetchSummaryData]);
 
   useEffect(() => {
     function handleFocus() {
@@ -212,34 +296,35 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
     return created;
   }
 
-  function syncStoreAggregatesFromTickets(nextTickets: MonitoringTicket[]) {
-    setStores((prevStores) =>
-      prevStores.map((st) => {
-        const storeTickets = nextTickets.filter(
-          (t) => (t.kode_toko ?? "").toUpperCase() === st.kode_toko
-        );
-        let belum = 0;
-        let proses = 0;
-        let selesai = 0;
-        for (const t of storeTickets) {
-          const s = t.status.trim().toLowerCase();
-          if ((s === "" || s === "belum") && !t.updated_by?.trim()) {
-            belum += 1;
-          } else if (s === "selesai" || s === "done" || s === "closed") {
-            selesai += 1;
-          } else {
-            proses += 1;
-          }
+  function computeUpdatedStoreAggregates(
+    prevStores: AcStoreSummaryItem[],
+    nextTickets: MonitoringTicket[]
+  ): AcStoreSummaryItem[] {
+    return prevStores.map((st) => {
+      const storeTickets = nextTickets.filter(
+        (t) => (t.kode_toko ?? "").toUpperCase() === st.kode_toko
+      );
+      let belum = 0;
+      let proses = 0;
+      let selesai = 0;
+      for (const t of storeTickets) {
+        const s = t.status.trim().toLowerCase();
+        if ((s === "" || s === "belum") && !t.updated_by?.trim()) {
+          belum += 1;
+        } else if (s === "selesai" || s === "done" || s === "closed") {
+          selesai += 1;
+        } else {
+          proses += 1;
         }
-        return {
-          ...st,
-          total_active: storeTickets.length,
-          belum_diisi: belum,
-          dalam_proses: proses,
-          selesai,
-        };
-      })
-    );
+      }
+      return {
+        ...st,
+        total_active: storeTickets.length,
+        belum_diisi: belum,
+        dalam_proses: proses,
+        selesai,
+      };
+    });
   }
 
   async function handleSaveRow(
@@ -274,8 +359,19 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
           }
         : row
     );
+    const nextStores = computeUpdatedStoreAggregates(stores, nextTickets);
     setTickets(nextTickets);
-    syncStoreAggregatesFromTickets(nextTickets);
+    setStores(nextStores);
+    writeDeviceCache<AcSummaryCachePayload>(
+      getAcSummaryCacheKey(session, tanggal, showSampaiTujuan),
+      {
+        stores: nextStores,
+        tickets: nextTickets,
+        totalSupervisedStores,
+        latestAvailableDate,
+        hiddenSampaiTujuanCount,
+      }
+    );
     showToast(`${updated.shipment} tersimpan ke SistemSAPA!`);
   }
 
@@ -344,6 +440,32 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
       return true;
     });
   }, [stores, searchQuery]);
+
+  const activeFilteredTickets = useMemo(
+    () => filteredTickets.filter((t) => !isTicketDone(t.status)),
+    [filteredTickets]
+  );
+
+  const completedFilteredTickets = useMemo(
+    () => filteredTickets.filter((t) => isTicketDone(t.status)),
+    [filteredTickets]
+  );
+
+  const activePendingStores = useMemo(
+    () =>
+      filteredPendingStores.filter(
+        (s) => !(s.belum_diisi === 0 && s.dalam_proses === 0 && s.total_active > 0)
+      ),
+    [filteredPendingStores]
+  );
+
+  const completedPendingStores = useMemo(
+    () =>
+      filteredPendingStores.filter(
+        (s) => s.belum_diisi === 0 && s.dalam_proses === 0 && s.total_active > 0
+      ),
+    [filteredPendingStores]
+  );
 
   const resolvedCabang =
     session.cabang !== "-"
@@ -452,11 +574,11 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
               <button
                 type="button"
                 onClick={() => loadSummary(tanggal, showSampaiTujuan)}
-                disabled={loading}
+                disabled={loading || refreshing}
                 className="inline-flex items-center gap-1.5 rounded border border-slate-300 bg-white px-2.5 py-1 text-xs font-bold text-slate-800 hover:bg-slate-100 disabled:opacity-60"
               >
                 <RefreshCw
-                  className={`h-3.5 w-3.5 text-[#107C41] ${loading ? "animate-spin" : ""}`}
+                  className={`h-3.5 w-3.5 text-[#107C41] ${loading || refreshing ? "animate-spin" : ""}`}
                 />
                 <span>Muat Ulang</span>
               </button>
@@ -504,27 +626,109 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
             )}
           </div>
         ) : activeTab === "STORES" ? (
-          <AcStoreSummaryList
-            stores={filteredPendingStores}
-            viewMode="TABLE"
-            onOpenStoreOrders={(kodeToko) => {
-              setSelectedStoreCode(kodeToko);
-              setQuickFilter("ALL");
-              setActiveTab("SPREADSHEET");
-            }}
-          />
+          <div>
+            {activePendingStores.length > 0 ? (
+              <AcStoreSummaryList
+                stores={activePendingStores}
+                viewMode="TABLE"
+                onOpenStoreOrders={(kodeToko) => {
+                  setSelectedStoreCode(kodeToko);
+                  setQuickFilter("ALL");
+                  setActiveTab("SPREADSHEET");
+                }}
+              />
+            ) : (
+              <div className="p-8 text-center text-sm font-semibold text-emerald-800 bg-emerald-50/40 border-b border-slate-200">
+                Semua toko pada filter ini sudah selesai ditindaklanjuti.
+              </div>
+            )}
+
+            {completedPendingStores.length > 0 && (
+              <div className="border-t border-slate-200 bg-emerald-50/40">
+                <button
+                  type="button"
+                  onClick={() => setShowCompletedStores((v) => !v)}
+                  className="flex w-full items-center justify-between gap-2 px-4 py-2.5 text-left text-xs font-bold text-emerald-900 hover:bg-emerald-50/80"
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    {showCompletedStores ? (
+                      <ChevronDown className="h-4 w-4" />
+                    ) : (
+                      <ChevronRight className="h-4 w-4" />
+                    )}
+                    Toko Sudah Selesai Semua ({completedPendingStores.length}{" "}
+                    toko)
+                  </span>
+                  <span className="text-[11px] font-semibold text-emerald-700">
+                    {showCompletedStores ? "Minimize" : "Klik untuk lihat"}
+                  </span>
+                </button>
+                {showCompletedStores && (
+                  <AcStoreSummaryList
+                    stores={completedPendingStores}
+                    viewMode="TABLE"
+                    onOpenStoreOrders={(kodeToko) => {
+                      setSelectedStoreCode(kodeToko);
+                      setQuickFilter("ALL");
+                      setActiveTab("SPREADSHEET");
+                    }}
+                  />
+                )}
+              </div>
+            )}
+          </div>
         ) : filteredTickets.length === 0 ? (
           <div className="p-10 text-center text-sm font-semibold text-slate-600">
             Tidak ada baris yang cocok dengan filter ini.
           </div>
         ) : (
-          <AcAmSpreadsheet
-            tickets={filteredTickets}
-            groupingOptions={options.grouping}
-            reqBatalOptions={options.alasan_req_batal}
-            onAddReqBatalOption={handleAddReqBatalOption}
-            onSaveRow={handleSaveRow}
-          />
+          <div>
+            {activeFilteredTickets.length > 0 ? (
+              <AcAmSpreadsheet
+                tickets={activeFilteredTickets}
+                groupingOptions={options.grouping}
+                reqBatalOptions={options.alasan_req_batal}
+                onAddReqBatalOption={handleAddReqBatalOption}
+                onSaveRow={handleSaveRow}
+              />
+            ) : (
+              <div className="border-b border-slate-200 bg-emerald-50/40 p-8 text-center text-sm font-semibold text-emerald-800">
+                Semua pesanan pada filter ini sudah diselesaikan.
+              </div>
+            )}
+
+            {completedFilteredTickets.length > 0 && (
+              <div className="border-t border-slate-200 bg-emerald-50/40">
+                <button
+                  type="button"
+                  onClick={() => setShowCompletedOrders((v) => !v)}
+                  className="flex w-full items-center justify-between gap-2 px-4 py-2.5 text-left text-xs font-bold text-emerald-900 hover:bg-emerald-50/80"
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    {showCompletedOrders ? (
+                      <ChevronDown className="h-4 w-4" />
+                    ) : (
+                      <ChevronRight className="h-4 w-4" />
+                    )}
+                    Pesanan Sudah Diselesaikan (
+                    {completedFilteredTickets.length} Order)
+                  </span>
+                  <span className="text-[11px] font-semibold text-emerald-700">
+                    {showCompletedOrders ? "Minimize" : "Klik untuk lihat"}
+                  </span>
+                </button>
+                {showCompletedOrders && (
+                  <AcAmSpreadsheet
+                    tickets={completedFilteredTickets}
+                    groupingOptions={options.grouping}
+                    reqBatalOptions={options.alasan_req_batal}
+                    onAddReqBatalOption={handleAddReqBatalOption}
+                    onSaveRow={handleSaveRow}
+                  />
+                )}
+              </div>
+            )}
+          </div>
         )}
 
         {/* Bottom Excel Sheet Tabs Bar */}

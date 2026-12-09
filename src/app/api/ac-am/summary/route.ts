@@ -48,7 +48,7 @@ export async function GET(request: Request) {
       tanggalParam && /^\d{4}-\d{2}-\d{2}$/.test(tanggalParam)
         ? tanggalParam
         : getWibTodayDate();
-    const showSampaiTujuan = searchParams.get("showSampaiTujuan") === "1";
+    const showSampaiTujuan = searchParams.get("showSampaiTujuan") !== "0";
 
     const supabase = getSupabaseAdmin();
     const supCol = session.role === "AC" ? "nama_ac" : "nama_am";

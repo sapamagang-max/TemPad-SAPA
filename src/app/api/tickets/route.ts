@@ -26,7 +26,7 @@ export async function GET(request: Request) {
         : getWibTodayDate();
     const includeYesterday = searchParams.get("includeYesterday") === "1";
     const yesterdayTanggal = shiftWibDate(tanggal, -1);
-    const showSampaiTujuan = searchParams.get("showSampaiTujuan") === "1";
+    const showSampaiTujuan = searchParams.get("showSampaiTujuan") !== "0";
     const filterKodeToko = searchParams.get("kode_toko")?.trim().toUpperCase();
 
     const supabase = getSupabaseAdmin();
