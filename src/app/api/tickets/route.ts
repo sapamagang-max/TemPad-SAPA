@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { getSession } from "@/lib/auth";
-import { getWibTodayDate } from "@/lib/date";
+import { getWibTodayDate, shiftWibDate } from "@/lib/date";
 import { getSupabaseAdmin } from "@/lib/supabase";
 import {
   deduplicateAndSortTickets,
@@ -24,6 +24,8 @@ export async function GET(request: Request) {
       tanggalParam && /^\d{4}-\d{2}-\d{2}$/.test(tanggalParam)
         ? tanggalParam
         : getWibTodayDate();
+    const includeYesterday = searchParams.get("includeYesterday") === "1";
+    const yesterdayTanggal = shiftWibDate(tanggal, -1);
     const showSampaiTujuan = searchParams.get("showSampaiTujuan") === "1";
     const filterKodeToko = searchParams.get("kode_toko")?.trim().toUpperCase();
 
@@ -31,8 +33,13 @@ export async function GET(request: Request) {
 
     let query = supabase
       .from("monitoring_tickets")
-      .select(TICKET_SELECT_COLUMNS)
-      .eq("tanggal", tanggal);
+      .select(TICKET_SELECT_COLUMNS);
+
+    if (includeYesterday) {
+      query = query.in("tanggal", [tanggal, yesterdayTanggal]);
+    } else {
+      query = query.eq("tanggal", tanggal);
+    }
 
     if (session.role === "TOKO") {
       query = query.eq("kode_toko", session.kode_toko);
@@ -50,14 +57,20 @@ export async function GET(request: Request) {
       }
     }
 
-    const { data, error } = await query.limit(3000);
+    const { data, error } = await query.limit(4000);
     if (error) throw new Error(error.message);
 
     const rawRows = (data ?? []) as unknown as MonitoringTicket[];
+    const todayRawRows = includeYesterday
+      ? rawRows.filter((r) => r.tanggal === tanggal)
+      : rawRows;
+    const yesterdayRawRows = includeYesterday
+      ? rawRows.filter((r) => r.tanggal === yesterdayTanggal)
+      : [];
 
-    // Jika tanggal yang dipilih belum ada data sama sekali, cek tanggal terakhir yang ada data
+    // Jika tanggal yang dipilih (& kemarin) belum ada data sama sekali, cek tanggal terakhir yang ada data
     let latestAvailableDate: string | null = null;
-    if (rawRows.length === 0) {
+    if (todayRawRows.length === 0 && yesterdayRawRows.length === 0) {
       let latestQuery = supabase
         .from("monitoring_tickets")
         .select("tanggal")
@@ -81,20 +94,27 @@ export async function GET(request: Request) {
       latestAvailableDate = latestRow?.tanggal ?? null;
     }
 
-    const { tickets, hiddenSampaiTujuanCount } = deduplicateAndSortTickets(
-      rawRows,
-      {
-        showSampaiTujuan,
-        mode: session.role === "TOKO" ? "TOKO" : "AC_AM",
-      }
-    );
+    const mode = session.role === "TOKO" ? "TOKO" : "AC_AM";
+    const todayRes = deduplicateAndSortTickets(todayRawRows, {
+      showSampaiTujuan,
+      mode,
+    });
+    const yesterdayRes = includeYesterday
+      ? deduplicateAndSortTickets(yesterdayRawRows, {
+          showSampaiTujuan,
+          mode,
+        })
+      : { tickets: [], hiddenSampaiTujuanCount: 0 };
 
     return NextResponse.json({
       ok: true,
       tanggal,
+      yesterdayTanggal,
       latestAvailableDate,
-      hiddenSampaiTujuanCount,
-      tickets,
+      hiddenSampaiTujuanCount: todayRes.hiddenSampaiTujuanCount,
+      yesterdayHiddenSampaiTujuanCount: yesterdayRes.hiddenSampaiTujuanCount,
+      tickets: todayRes.tickets,
+      yesterdayTickets: yesterdayRes.tickets,
     });
   } catch (error) {
     return NextResponse.json(

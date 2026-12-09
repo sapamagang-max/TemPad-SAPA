@@ -71,6 +71,27 @@ export function formatWibLongDate(dateStr: string): string {
 }
 
 /**
+ * Menggeser tanggal YYYY-MM-DD sebanyak deltaDays hari (misal -1 untuk kemarin).
+ */
+export function shiftWibDate(dateStr: string, deltaDays: number): string {
+  const match = dateStr.trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return dateStr;
+  const utcMs = Date.UTC(
+    Number(match[1]),
+    Number(match[2]) - 1,
+    Number(match[3]) + deltaDays,
+    12,
+    0,
+    0
+  );
+  const d = new Date(utcMs);
+  const y = d.getUTCFullYear();
+  const m = String(d.getUTCMonth() + 1).padStart(2, "0");
+  const day = String(d.getUTCDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+/**
  * Mengubah string jam tarikan (contoh "08.00", "12:00") menjadi angka menit untuk pengurutan akurat.
  */
 export function parseJamToMinutes(jam: string | null | undefined): number {

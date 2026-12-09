@@ -6,25 +6,21 @@ import {
   Calendar,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Copy,
   Loader2,
   RefreshCw,
   Send,
-  SlidersHorizontal,
-  X,
 } from "lucide-react";
 import type { DropdownOptionsMap } from "@/components/ReportDrawer";
-import { DEFAULT_PEMBATALAN_CATEGORIES } from "@/lib/ac-am-status";
-import { formatWibLongDate } from "@/lib/date";
+import { formatWibLongDate, shiftWibDate } from "@/lib/date";
 import type { MonitoringTicket, TokoSession } from "@/types/database";
 
 const REPORTER_STORAGE_KEY = "tempad_sapa_reporter_name";
 const PERSONIL_STORAGE_KEY = "tempad_sapa_last_personil";
 
-type SlaReasonType = "KETERLAMBATAN" | "PEMBATALAN";
-
-interface TicketDraft {
-  reasonType: SlaReasonType;
+interface OrderEditDraft {
   category: string;
   note: string;
 }
@@ -44,84 +40,26 @@ const RUSAK_MOTOR_SUBOPTIONS = [
   "Driver Tidak Masuk",
 ];
 
-function isTicketUnreported(ticket: MonitoringTicket): boolean {
+function isTicketSent(ticket: MonitoringTicket): boolean {
   const s = (ticket.status ?? "").trim().toLowerCase();
-  return (s === "" || s === "belum") && !ticket.updated_by?.trim();
+  return Boolean(ticket.updated_by?.trim()) || (s !== "" && s !== "belum");
 }
 
-function parseSavedDraft(ticket: MonitoringTicket): TicketDraft {
-  const rawKendala = (ticket.kendala ?? "").trim();
-  const upperKendala = rawKendala.toUpperCase();
-
-  const knownPrefixes: Array<{ prefix: string; reasonType: SlaReasonType }> = [
-    { prefix: "[REQ BATAL]", reasonType: "PEMBATALAN" },
-    { prefix: "[AKAN DIKIRIM]", reasonType: "KETERLAMBATAN" },
-    { prefix: "[BARANG DARI DC BELUM DIKIRIM]", reasonType: "KETERLAMBATAN" },
-    {
-      prefix: "[BARANG SUDAH DITERIMA TIDAK BISA POD]",
-      reasonType: "KETERLAMBATAN",
-    },
+function cleanNotePrefix(raw: string | null | undefined): string {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) return "";
+  const prefixes = [
+    "[REQ BATAL]",
+    "[AKAN DIKIRIM]",
+    "[BARANG DARI DC BELUM DIKIRIM]",
+    "[BARANG SUDAH DITERIMA TIDAK BISA POD]",
   ];
-
-  for (const item of knownPrefixes) {
-    if (upperKendala.startsWith(item.prefix)) {
-      return {
-        reasonType: item.reasonType,
-        category: ticket.grouping?.trim() ?? "",
-        note: rawKendala.slice(item.prefix.length).trim(),
-      };
+  for (const p of prefixes) {
+    if (trimmed.toUpperCase().startsWith(p)) {
+      return trimmed.slice(p.length).trim();
     }
   }
-
-  return {
-    reasonType:
-      ticket.status.trim().toLowerCase() === "eskalasi pusat bantuan"
-        ? "PEMBATALAN"
-        : "KETERLAMBATAN",
-    category: ticket.grouping?.trim() ?? "",
-    note: rawKendala,
-  };
-}
-
-function getCompactStatusChip(ticket: MonitoringTicket): {
-  label: string;
-  className: string;
-} {
-  if (isTicketUnreported(ticket)) {
-    return {
-      label: "Belum",
-      className: "bg-amber-100 text-amber-800 border-amber-200",
-    };
-  }
-
-  const rawKendala = (ticket.kendala ?? "").trim().toUpperCase();
-  const statusLower = ticket.status.trim().toLowerCase();
-
-  if (
-    rawKendala.startsWith("[REQ BATAL]") ||
-    statusLower === "eskalasi pusat bantuan"
-  ) {
-    return {
-      label: "Req Batal",
-      className: "bg-red-100 text-red-700 border-red-200",
-    };
-  }
-
-  if (
-    statusLower === "selesai" ||
-    statusLower === "done" ||
-    statusLower === "closed"
-  ) {
-    return {
-      label: "Selesai",
-      className: "bg-emerald-100 text-emerald-800 border-emerald-200",
-    };
-  }
-
-  return {
-    label: "Terisi",
-    className: "bg-blue-100 text-[#00529B] border-blue-200",
-  };
+  return trimmed;
 }
 
 interface TokoWorkspaceProps {
@@ -131,16 +69,27 @@ interface TokoWorkspaceProps {
 
 export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
   const [tanggal, setTanggal] = useState(initialDate);
+  const [yesterdayTanggal, setYesterdayTanggal] = useState(() =>
+    shiftWibDate(initialDate, -1)
+  );
   const [showDatePicker, setShowDatePicker] = useState(false);
   const [showSampaiTujuan, setShowSampaiTujuan] = useState(false);
   const [isOnline, setIsOnline] = useState(true);
 
-  const [tickets, setTickets] = useState<MonitoringTicket[]>([]);
+  const [todayTickets, setTodayTickets] = useState<MonitoringTicket[]>([]);
+  const [yesterdayTickets, setYesterdayTickets] = useState<MonitoringTicket[]>(
+    []
+  );
   const [latestAvailableDate, setLatestAvailableDate] = useState<string | null>(
     null
   );
-  const [hiddenSampaiTujuanCount, setHiddenSampaiTujuanCount] = useState(0);
+  const [hiddenTodayCount, setHiddenTodayCount] = useState(0);
+  const [hiddenYesterdayCount, setHiddenYesterdayCount] = useState(0);
   const [options, setOptions] = useState<DropdownOptionsMap>(EMPTY_OPTIONS);
+
+  // Mode minimalis awal: Hari Ini terbuka bila ada data, Kemarin tertutup (dapat dibuka kapan saja)
+  const [openToday, setOpenToday] = useState(true);
+  const [openYesterday, setOpenYesterday] = useState(false);
 
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -155,36 +104,13 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
     "Motor Rusak / Bengkel"
   );
 
-  // Seleksi order
-  const [selectedIds, setSelectedIds] = useState<number[]>([]);
+  // Draft lokal per order (diisi langsung dari dropdown di dalam box order)
+  const [drafts, setDrafts] = useState<Record<number, OrderEditDraft>>({});
   const [copiedId, setCopiedId] = useState<number | null>(null);
-
-  // Panel Alasan Utama (berlaku ke order tercentang yang tidak diatur khusus)
-  const [sharedDraft, setSharedDraft] = useState<TicketDraft>({
-    reasonType: "KETERLAMBATAN",
-    category: "",
-    note: "",
-  });
-
-  // Alasan khusus per order (via tombol "Atur")
-  const [customDrafts, setCustomDrafts] = useState<Record<number, TicketDraft>>(
-    {}
-  );
-
-  // Bottom-sheet edit per-order
-  const [editingTicket, setEditingTicket] = useState<MonitoringTicket | null>(
-    null
-  );
-  const [sheetDraft, setSheetDraft] = useState<TicketDraft>({
-    reasonType: "KETERLAMBATAN",
-    category: "",
-    note: "",
-  });
 
   const lastFocusRefreshRef = useRef<number>(0);
   const motorTouchedRef = useRef<boolean>(false);
 
-  // Sinkron status online/offline
   useEffect(() => {
     const syncId = setTimeout(() => {
       if (typeof navigator !== "undefined") {
@@ -202,7 +128,6 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
     };
   }, []);
 
-  // Pulihkan nama COS & jumlah personil dari localStorage HP atau sesi
   useEffect(() => {
     const id = setTimeout(() => {
       try {
@@ -221,7 +146,6 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
     return () => clearTimeout(id);
   }, [session.actor_name]);
 
-  // Muat opsi dropdown dari database SistemSAPA
   useEffect(() => {
     let active = true;
     fetch("/api/options")
@@ -231,7 +155,7 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
           setOptions(data.options);
         }
       })
-      .catch(() => {});
+      .catch(() => { });
     return () => {
       active = false;
     };
@@ -242,16 +166,11 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
     [options.grouping]
   );
 
-  const pembatalanOptions = useMemo(() => {
-    const list = options.alasan_pembatalan ?? [];
-    if (list.length > 0) return list.map((o) => o.label);
-    return DEFAULT_PEMBATALAN_CATEGORIES;
-  }, [options.alasan_pembatalan]);
-
   const fetchTicketsData = useCallback(
     async (targetDate: string, includeSampaiTujuan: boolean) => {
       const params = new URLSearchParams({
         tanggal: targetDate,
+        includeYesterday: "1",
         showSampaiTujuan: includeSampaiTujuan ? "1" : "0",
       });
       const res = await fetch(`/api/tickets?${params.toString()}`);
@@ -260,9 +179,12 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
         throw new Error(data.error || "Gagal memuat data shipment.");
       }
       return data as {
+        yesterdayTanggal?: string;
         tickets?: MonitoringTicket[];
+        yesterdayTickets?: MonitoringTicket[];
         latestAvailableDate?: string | null;
         hiddenSampaiTujuanCount?: number;
+        yesterdayHiddenSampaiTujuanCount?: number;
       };
     },
     []
@@ -270,18 +192,39 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
 
   const applyTicketsPayload = useCallback(
     (data: {
+      yesterdayTanggal?: string;
       tickets?: MonitoringTicket[];
+      yesterdayTickets?: MonitoringTicket[];
       latestAvailableDate?: string | null;
       hiddenSampaiTujuanCount?: number;
+      yesterdayHiddenSampaiTujuanCount?: number;
     }) => {
-      const list = data.tickets ?? [];
-      setTickets(list);
+      const todayList = data.tickets ?? [];
+      const yesterdayList = data.yesterdayTickets ?? [];
+      if (data.yesterdayTanggal) {
+        setYesterdayTanggal(data.yesterdayTanggal);
+      }
+      setTodayTickets(todayList);
+      setYesterdayTickets(yesterdayList);
       setLatestAvailableDate(data.latestAvailableDate ?? null);
-      setHiddenSampaiTujuanCount(data.hiddenSampaiTujuanCount ?? 0);
-      setCustomDrafts({});
+      setHiddenTodayCount(data.hiddenSampaiTujuanCount ?? 0);
+      setHiddenYesterdayCount(data.yesterdayHiddenSampaiTujuanCount ?? 0);
+      setDrafts({});
+
+      // Jika hari ini kosong tapi kemarin ada data, buka panel kemarin otomatis
+      if (todayList.length === 0 && yesterdayList.length > 0) {
+        setOpenToday(false);
+        setOpenYesterday(true);
+      } else {
+        setOpenToday(todayList.length > 0);
+      }
+
+      const combined = [...todayList, ...yesterdayList];
 
       if (!motorTouchedRef.current) {
-        const ticketWithMotor = list.find((t) => Boolean(t.kondisi_motor?.trim()));
+        const ticketWithMotor = combined.find((t) =>
+          Boolean(t.kondisi_motor?.trim())
+        );
         if (ticketWithMotor?.kondisi_motor) {
           const motorVal = ticketWithMotor.kondisi_motor.trim();
           if (motorVal === "Motor Ready") {
@@ -293,33 +236,19 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
         }
       }
 
-      const firstWithPejabat = list.find((t) => Boolean(t.nama_pejabat?.trim()));
+      const firstWithPejabat = combined.find((t) =>
+        Boolean(t.nama_pejabat?.trim())
+      );
       if (firstWithPejabat?.nama_pejabat) {
         setNamaPejabat((prev) => prev || firstWithPejabat.nama_pejabat || "");
       }
-      const firstWithPersonil = list.find(
+      const firstWithPersonil = combined.find(
         (t) => typeof t.jumlah_personil === "number"
       );
       if (typeof firstWithPersonil?.jumlah_personil === "number") {
         setJumlahPersonil(
           (prev) => prev || String(firstWithPersonil.jumlah_personil)
         );
-      }
-
-      const unreportedIds = list
-        .filter((t) => isTicketUnreported(t))
-        .map((t) => t.id);
-
-      if (unreportedIds.length > 0) {
-        setSelectedIds(unreportedIds);
-      } else if (list.length === 1) {
-        setSelectedIds([list[0].id]);
-        const existing = parseSavedDraft(list[0]);
-        if (existing.category) {
-          setSharedDraft(existing);
-        }
-      } else {
-        setSelectedIds([]);
       }
     },
     []
@@ -402,9 +331,8 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
     }
   }
 
-  function copyShipment(e: React.MouseEvent, ticket: MonitoringTicket) {
-    e.stopPropagation();
-    navigator.clipboard?.writeText(ticket.shipment).catch(() => {});
+  function copyShipment(ticket: MonitoringTicket) {
+    navigator.clipboard?.writeText(ticket.shipment).catch(() => { });
     setCopiedId(ticket.id);
     setTimeout(
       () => setCopiedId((cur) => (cur === ticket.id ? null : cur)),
@@ -412,102 +340,39 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
     );
   }
 
-  function toggleSelect(id: number) {
-    setSelectedIds((prev) =>
-      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
-    );
-  }
-
-  function updateSharedDraft(patch: Partial<TicketDraft>) {
-    setSharedDraft((prev) => {
-      const next = { ...prev, ...patch };
-      if (patch.reasonType && patch.reasonType !== prev.reasonType) {
-        const pool =
-          patch.reasonType === "KETERLAMBATAN"
-            ? groupingOptions
-            : pembatalanOptions;
-        if (!pool.includes(next.category)) {
-          next.category = "";
-        }
+  function updateOrderDraft(
+    ticket: MonitoringTicket,
+    patch: Partial<OrderEditDraft>
+  ) {
+    setDrafts((prev) => {
+      const current = prev[ticket.id] ?? {
+        category: ticket.grouping?.trim() ?? "",
+        note: cleanNotePrefix(ticket.kendala),
+      };
+      const next: OrderEditDraft = { ...current, ...patch };
+      if (!next.category.trim()) {
+        const copy = { ...prev };
+        delete copy[ticket.id];
+        return copy;
       }
-      return next;
+      return { ...prev, [ticket.id]: next };
     });
   }
 
-  function openSingleTicketSheet(
-    e: React.MouseEvent,
-    ticket: MonitoringTicket
-  ) {
-    e.stopPropagation();
-    const existingCustom = customDrafts[ticket.id];
-    const fromDb = parseSavedDraft(ticket);
-    const initial =
-      existingCustom ??
-      (fromDb.category
-        ? fromDb
-        : sharedDraft.category
-          ? sharedDraft
-          : fromDb);
-    setSheetDraft(initial);
-    setEditingTicket(ticket);
-  }
-
-  function saveSingleTicketSheet() {
-    if (!editingTicket) return;
-    if (!sheetDraft.category.trim()) {
-      setErrorMsg("Pilih alasan terlebih dahulu sebelum menyimpan.");
-      return;
-    }
-    setCustomDrafts((prev) => ({
-      ...prev,
-      [editingTicket.id]: { ...sheetDraft },
-    }));
-    setSelectedIds((prev) =>
-      prev.includes(editingTicket.id) ? prev : [...prev, editingTicket.id]
-    );
-    setEditingTicket(null);
-    setErrorMsg(null);
-    showToast(`Alasan untuk ${editingTicket.shipment} disiapkan.`);
-  }
-
-  function getEffectiveDraftForTicket(
-    ticket: MonitoringTicket
-  ): { draft: TicketDraft; source: "CUSTOM" | "SHARED" | "DB" | "EMPTY" } {
-    if (customDrafts[ticket.id]) {
-      return { draft: customDrafts[ticket.id], source: "CUSTOM" };
-    }
-    if (sharedDraft.category.trim()) {
-      return { draft: sharedDraft, source: "SHARED" };
-    }
-    const dbDraft = parseSavedDraft(ticket);
-    if (dbDraft.category.trim()) {
-      return { draft: dbDraft, source: "DB" };
-    }
-    return {
-      draft: { reasonType: sharedDraft.reasonType, category: "", note: "" },
-      source: "EMPTY",
-    };
-  }
-
-  const unreportedIds = useMemo(
-    () => tickets.filter((t) => isTicketUnreported(t)).map((t) => t.id),
-    [tickets]
+  const allTickets = useMemo(
+    () => [...todayTickets, ...yesterdayTickets],
+    [todayTickets, yesterdayTickets]
   );
 
-  const sharedOverrideCount = useMemo(
-    () => selectedIds.filter((id) => Boolean(customDrafts[id])).length,
-    [selectedIds, customDrafts]
+  // Order yang baru diisi / diubah di layar & siap dikirim
+  const readyToSendTickets = useMemo(
+    () =>
+      allTickets.filter((t) => {
+        const d = drafts[t.id];
+        return Boolean(d && d.category.trim());
+      }),
+    [allTickets, drafts]
   );
-
-  const sharedDropdownItems =
-    sharedDraft.reasonType === "PEMBATALAN"
-      ? pembatalanOptions
-      : groupingOptions;
-
-  const sheetDropdownItems =
-    sheetDraft.reasonType === "PEMBATALAN"
-      ? pembatalanOptions
-      : groupingOptions;
 
   async function handleSubmitReport(e: React.FormEvent) {
     e.preventDefault();
@@ -530,22 +395,11 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
       return;
     }
 
-    if (selectedIds.length === 0) {
-      setErrorMsg("Centang minimal 1 No. Shipment yang ingin dilaporkan.");
+    if (readyToSendTickets.length === 0) {
+      setErrorMsg(
+        "Pilih kategori alasan langsung di kotak order sebelum mengirim."
+      );
       return;
-    }
-
-    const targetTickets = tickets.filter((t) => selectedIds.includes(t.id));
-    for (const ticket of targetTickets) {
-      const { draft } = getEffectiveDraftForTicket(ticket);
-      if (!draft.category.trim()) {
-        setErrorMsg(
-          `Pilih Alasan (${
-            draft.reasonType === "PEMBATALAN" ? "Pembatalan" : "Keterlambatan"
-          }) terlebih dahulu.`
-        );
-        return;
-      }
     }
 
     const kondisiMotorValue =
@@ -568,35 +422,24 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
       }
     >();
 
-    for (const ticket of targetTickets) {
-      const { draft } = getEffectiveDraftForTicket(ticket);
-      const cleanCategory = draft.category.trim();
-      const cleanNote = draft.note.trim();
+    for (const ticket of readyToSendTickets) {
+      const d = drafts[ticket.id];
+      const cleanCategory = d.category.trim();
+      const cleanNote = d.note.trim();
 
       const isAlreadyDelivered =
-        draft.reasonType === "KETERLAMBATAN" &&
-        (cleanCategory === "Sudah Terkirim (Belum Update)" ||
-          cleanCategory.toLowerCase().includes("sudah diterima") ||
-          cleanCategory.toLowerCase().includes("sudah terkirim"));
+        cleanCategory === "Sudah Terkirim (Belum Update)" ||
+        cleanCategory.toLowerCase().includes("sudah diterima") ||
+        cleanCategory.toLowerCase().includes("sudah terkirim");
 
-      const report =
-        draft.reasonType === "PEMBATALAN"
-          ? {
-              status: "Eskalasi Pusat Bantuan",
-              kondisi_motor: kondisiMotorValue,
-              jumlah_personil: parsedPersonil,
-              nama_pejabat: cleanNama,
-              grouping: cleanCategory,
-              kendala: cleanNote ? `[REQ BATAL] ${cleanNote}` : "[REQ BATAL]",
-            }
-          : {
-              status: isAlreadyDelivered ? "Selesai" : "Proses",
-              kondisi_motor: kondisiMotorValue,
-              jumlah_personil: parsedPersonil,
-              nama_pejabat: cleanNama,
-              grouping: cleanCategory,
-              kendala: cleanNote || null,
-            };
+      const report = {
+        status: isAlreadyDelivered ? "Selesai" : "Proses",
+        kondisi_motor: kondisiMotorValue,
+        jumlah_personil: parsedPersonil,
+        nama_pejabat: cleanNama,
+        grouping: cleanCategory,
+        kendala: cleanNote || null,
+      };
 
       const key = JSON.stringify(report);
       const existing = groups.get(key);
@@ -642,12 +485,12 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
 
       const updatedMap = new Map<string, MonitoringTicket>();
       for (const u of updatedRows) {
-        updatedMap.set(`${u.tipe}::${u.shipment}`, u);
+        updatedMap.set(`${u.tanggal}::${u.tipe}::${u.shipment}`, u);
       }
 
-      setTickets((prev) =>
-        prev.map((row) => {
-          const u = updatedMap.get(`${row.tipe}::${row.shipment}`);
+      const applyUpdate = (list: MonitoringTicket[]) =>
+        list.map((row) => {
+          const u = updatedMap.get(`${row.tanggal}::${row.tipe}::${row.shipment}`);
           if (!u) return row;
           return {
             ...row,
@@ -658,21 +501,23 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
             jam_history: row.jam_history,
             previous_report_summary: null,
           };
-        })
-      );
+        });
 
-      const submittedSet = new Set(selectedIds);
-      setSelectedIds((prev) => prev.filter((id) => !submittedSet.has(id)));
-      setCustomDrafts((prev) => {
+      setTodayTickets((prev) => applyUpdate(prev));
+      setYesterdayTickets((prev) => applyUpdate(prev));
+
+      const sentIds = new Set(readyToSendTickets.map((t) => t.id));
+      setDrafts((prev) => {
         const next = { ...prev };
-        for (const id of submittedSet) {
+        for (const id of sentIds) {
           delete next[id];
         }
         return next;
       });
-      setSharedDraft((prev) => ({ ...prev, note: "" }));
 
-      showToast(`Terkirim! ${updatedRows.length} order masuk ke SistemSAPA.`);
+      showToast(
+        `Sudah Dikirim! ${updatedRows.length} order masuk ke SistemSAPA.`
+      );
     } catch (err) {
       setErrorMsg(
         err instanceof Error ? err.message : "Gagal mengirim laporan."
@@ -681,6 +526,145 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
       setSaving(false);
     }
   }
+
+  function getDayStats(list: MonitoringTicket[]) {
+    let belum = 0;
+    let sudahDiisi = 0;
+    let sudahDikirim = 0;
+    for (const t of list) {
+      if (drafts[t.id]?.category.trim()) {
+        sudahDiisi += 1;
+      } else if (isTicketSent(t)) {
+        sudahDikirim += 1;
+      } else {
+        belum += 1;
+      }
+    }
+    return { total: list.length, belum, sudahDiisi, sudahDikirim };
+  }
+
+  function renderOrderCard(ticket: MonitoringTicket) {
+    const localDraft = drafts[ticket.id];
+    const sent = isTicketSent(ticket);
+    const hasLocalFill = Boolean(localDraft?.category.trim());
+
+    const activeCategory =
+      localDraft?.category ?? ticket.grouping?.trim() ?? "";
+    const activeNote =
+      localDraft !== undefined
+        ? localDraft.note
+        : cleanNotePrefix(ticket.kendala);
+
+    // 3 Status Jelas: Belum | Sudah Diisi | Sudah Dikirim
+    const badge = hasLocalFill
+      ? {
+          label: "Sudah Diisi",
+          classes: "border-blue-200 bg-blue-100 text-[#00529B]",
+        }
+      : sent
+        ? {
+            label: "Sudah Dikirim",
+            classes: "border-emerald-200 bg-emerald-100 text-emerald-800",
+          }
+        : {
+            label: "Belum",
+            classes: "border-amber-200 bg-amber-100 text-amber-800",
+          };
+
+    const hasCustomSavedCategory =
+      Boolean(activeCategory) && !groupingOptions.includes(activeCategory);
+
+    return (
+      <div
+        key={ticket.id}
+        className={`space-y-2.5 rounded-xl border p-3 transition-colors ${
+          hasLocalFill
+            ? "border-[#00529B] bg-blue-50/30"
+            : sent
+              ? "border-emerald-200 bg-emerald-50/20"
+              : "border-slate-200 bg-white"
+        }`}
+      >
+        {/* Baris 1: No. Shipment & Nama Konsumen + Badge Status */}
+        <div className="flex items-start justify-between gap-2">
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-1">
+              <span className="truncate font-mono text-sm font-extrabold text-slate-900">
+                {ticket.shipment}
+              </span>
+              <button
+                type="button"
+                onClick={() => copyShipment(ticket)}
+                aria-label="Salin nomor shipment"
+                className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+              >
+                {copiedId === ticket.id ? (
+                  <Check className="h-3.5 w-3.5 text-emerald-600" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" />
+                )}
+              </button>
+            </div>
+            <p className="truncate text-sm font-semibold text-slate-700">
+              {ticket.nama_konsumen || "-"}
+            </p>
+          </div>
+
+          <span
+            className={`shrink-0 rounded-full border px-2.5 py-0.5 text-[11px] font-extrabold ${badge.classes}`}
+          >
+            {badge.label}
+          </span>
+        </div>
+
+        {/* Baris 2: Langsung Kategori di Dalam Box Order */}
+        <div className="space-y-1.5">
+          <select
+            aria-label={`Pilih alasan untuk ${ticket.shipment}`}
+            value={activeCategory}
+            onChange={(e) =>
+              updateOrderDraft(ticket, { category: e.target.value })
+            }
+            className={`min-h-[44px] w-full rounded-xl border px-3 text-sm font-bold focus:border-[#00529B] focus:outline-none focus:ring-2 focus:ring-[#00529B]/15 ${
+              activeCategory
+                ? "border-slate-300 bg-white text-slate-900"
+                : "border-amber-300 bg-amber-50/40 text-slate-700"
+            }`}
+          >
+            <option value="">-- Pilih Alasan / Kendala --</option>
+            {hasCustomSavedCategory && (
+              <option value={activeCategory}>{activeCategory}</option>
+            )}
+            {groupingOptions.map((label) => (
+              <option key={label} value={label}>
+                {label}
+              </option>
+            ))}
+          </select>
+
+          {(activeCategory || activeNote) && (
+            <input
+              type="text"
+              value={activeNote}
+              onChange={(e) =>
+                updateOrderDraft(ticket, {
+                  category: activeCategory,
+                  note: e.target.value,
+                })
+              }
+              placeholder="Catatan singkat (opsional)"
+              maxLength={300}
+              className="min-h-[40px] w-full rounded-xl border border-slate-200 bg-slate-50/70 px-3 text-xs text-slate-900 placeholder:text-slate-400 focus:border-[#00529B] focus:bg-white focus:outline-none"
+            />
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  const todayStats = getDayStats(todayTickets);
+  const yesterdayStats = getDayStats(yesterdayTickets);
+  const totalHiddenSampaiTujuan = hiddenTodayCount + hiddenYesterdayCount;
 
   return (
     <div className="space-y-3">
@@ -718,16 +702,14 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
 
           <span
             title={isOnline ? "Online" : "Offline"}
-            className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border px-2.5 text-[11px] font-bold ${
-              isOnline
-                ? "border-emerald-200 bg-emerald-50 text-emerald-700"
-                : "border-red-200 bg-red-50 text-red-700"
-            }`}
+            className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border px-2.5 text-[11px] font-bold ${isOnline
+              ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+              : "border-red-200 bg-red-50 text-red-700"
+              }`}
           >
             <span
-              className={`h-2 w-2 rounded-full ${
-                isOnline ? "bg-emerald-500" : "bg-red-500"
-              }`}
+              className={`h-2 w-2 rounded-full ${isOnline ? "bg-emerald-500" : "bg-red-500"
+                }`}
             />
             <span className="hidden sm:inline">
               {isOnline ? "Online" : "Offline"}
@@ -765,7 +747,7 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
         onSubmit={handleSubmitReport}
         className="space-y-3"
       >
-        {/* Kartu 1: Petugas & Kondisi Motor (Kompak 1 Baris di HP) */}
+        {/* Kartu 1: Petugas & Kondisi Motor */}
         <section className="space-y-2.5 rounded-2xl border border-slate-200 bg-white p-3.5 shadow-2xs">
           <div className="grid grid-cols-12 gap-2">
             <div className="col-span-8">
@@ -827,13 +809,12 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
                       motorTouchedRef.current = true;
                       setMotorMode(opt.id);
                     }}
-                    className={`min-h-[42px] rounded-xl border px-3 text-sm font-bold transition-all active:scale-[0.98] ${
-                      checked
-                        ? opt.id === "BAIK"
-                          ? "border-[#107C41] bg-emerald-50 text-[#107C41] ring-1 ring-[#107C41]/25"
-                          : "border-red-600 bg-red-50 text-red-700 ring-1 ring-red-600/25"
-                        : "border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100"
-                    }`}
+                    className={`min-h-[42px] rounded-xl border px-3 text-sm font-bold transition-all active:scale-[0.98] ${checked
+                      ? opt.id === "BAIK"
+                        ? "border-[#107C41] bg-emerald-50 text-[#107C41] ring-1 ring-[#107C41]/25"
+                        : "border-red-600 bg-red-50 text-red-700 ring-1 ring-red-600/25"
+                      : "border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100"
+                      }`}
                   >
                     {opt.label}
                   </button>
@@ -851,11 +832,10 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
                       motorTouchedRef.current = true;
                       setKondisiMotorDetail(sub);
                     }}
-                    className={`rounded-full border px-3 py-1.5 text-xs font-bold transition-colors ${
-                      kondisiMotorDetail === sub
-                        ? "border-red-600 bg-red-600 text-white"
-                        : "border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100"
-                    }`}
+                    className={`rounded-full border px-3 py-1.5 text-xs font-bold transition-colors ${kondisiMotorDetail === sub
+                      ? "border-red-600 bg-red-600 text-white"
+                      : "border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100"
+                      }`}
                   >
                     {sub}
                   </button>
@@ -865,281 +845,165 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
           </div>
         </section>
 
-        {/* Kartu 2: Daftar Order — Ultra Bersih (Hanya No. Shipment & Nama Konsumen) */}
-        <section className="rounded-2xl border border-slate-200 bg-white p-3.5 shadow-2xs">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h2 className="text-sm font-extrabold text-slate-900">
-                Data No. Shipment ({tickets.length})
-              </h2>
-              <p className="text-[11px] text-slate-500">
-                Centang order yang ingin dilaporkan
-              </p>
-            </div>
-
-            {tickets.length > 0 && (
-              <div className="flex items-center gap-1.5">
-                {unreportedIds.length > 0 &&
-                  unreportedIds.length < tickets.length && (
-                    <button
-                      type="button"
-                      onClick={() => setSelectedIds(unreportedIds)}
-                      className="rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-xs font-bold text-amber-800 active:scale-95"
-                    >
-                      Belum ({unreportedIds.length})
-                    </button>
-                  )}
-                <button
-                  type="button"
-                  onClick={() =>
-                    setSelectedIds(
-                      selectedIds.length === tickets.length
-                        ? []
-                        : tickets.map((t) => t.id)
-                    )
-                  }
-                  className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-bold text-slate-700 active:scale-95"
-                >
-                  {selectedIds.length === tickets.length
-                    ? "Lepas Semua"
-                    : "Pilih Semua"}
-                </button>
-              </div>
-            )}
+        {/* Bagian Data Pesanan — Dipisah Per Hari (Hari Ini & Kemarin) dalam Mode Minimalis */}
+        {loading ? (
+          <div className="flex items-center justify-center gap-2 rounded-2xl border border-slate-200 bg-white py-10 text-xs font-semibold text-slate-500">
+            <Loader2 className="h-4 w-4 animate-spin text-[#00529B]" />
+            <span>Memuat data pesanan...</span>
           </div>
-
-          {loading ? (
-            <div className="mt-3 flex items-center justify-center gap-2 rounded-xl border border-slate-100 bg-slate-50 py-8 text-xs font-semibold text-slate-500">
-              <Loader2 className="h-4 w-4 animate-spin text-[#00529B]" />
-              <span>Memuat daftar shipment...</span>
-            </div>
-          ) : tickets.length === 0 ? (
-            <div className="mt-3 rounded-xl border border-dashed border-slate-200 bg-slate-50 px-4 py-6 text-center">
-              <p className="text-sm font-bold text-slate-700">
-                Tidak ada order pending hari ini
-              </p>
-              <p className="mt-0.5 text-xs text-slate-500">
-                Tanggal {tanggal} sudah bersih atau belum ada data baru dari HO.
-              </p>
-              {latestAvailableDate && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setLoading(true);
-                    setErrorMsg(null);
-                    setTanggal(latestAvailableDate);
-                  }}
-                  className="mt-3 inline-flex items-center gap-1.5 rounded-xl bg-white px-3.5 py-2 text-xs font-bold text-[#00529B] ring-1 ring-slate-200 active:bg-slate-50"
-                >
-                  <Calendar className="h-3.5 w-3.5" />
-                  <span>Cek Data Terakhir ({latestAvailableDate})</span>
-                </button>
-              )}
-            </div>
-          ) : (
-            <div className="mt-3 space-y-2">
-              {tickets.map((ticket) => {
-                const checked = selectedIds.includes(ticket.id);
-                const statusChip = getCompactStatusChip(ticket);
-                const customDraft = customDrafts[ticket.id];
-                const savedDraft = parseSavedDraft(ticket);
-
-                const previewReason = customDraft
-                  ? `${customDraft.reasonType === "PEMBATALAN" ? "Pembatalan" : "Keterlambatan"}: ${customDraft.category}`
-                  : savedDraft.category && !isTicketUnreported(ticket)
-                    ? `${savedDraft.reasonType === "PEMBATALAN" ? "Pembatalan" : "Keterlambatan"}: ${savedDraft.category}`
-                    : null;
-
-                return (
-                  <div
-                    key={ticket.id}
-                    onClick={() => toggleSelect(ticket.id)}
-                    className={`flex cursor-pointer items-center gap-2.5 rounded-xl border p-3 transition-all active:scale-[0.995] ${
-                      checked
-                        ? "border-[#00529B] bg-blue-50/40 ring-1 ring-[#00529B]/20"
-                        : "border-slate-200 bg-white hover:bg-slate-50/70"
-                    }`}
-                  >
-                    <input
-                      type="checkbox"
-                      checked={checked}
-                      onChange={() => {}}
-                      aria-label={`Pilih shipment ${ticket.shipment}`}
-                      className="h-5 w-5 shrink-0 cursor-pointer rounded accent-[#00529B]"
-                    />
-
-                    {/* Hanya No. Shipment & Nama Konsumen */}
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1">
-                        <span className="truncate font-mono text-sm font-extrabold text-slate-900">
-                          {ticket.shipment}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={(e) => copyShipment(e, ticket)}
-                          aria-label="Salin nomor shipment"
-                          className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-slate-400 hover:bg-white hover:text-slate-700"
-                        >
-                          {copiedId === ticket.id ? (
-                            <Check className="h-3.5 w-3.5 text-emerald-600" />
-                          ) : (
-                            <Copy className="h-3.5 w-3.5" />
-                          )}
-                        </button>
-                      </div>
-
-                      <p className="truncate text-sm font-semibold text-slate-700">
-                        {ticket.nama_konsumen || "-"}
-                      </p>
-
-                      {previewReason && (
-                        <p className="mt-0.5 truncate text-[11px] font-semibold text-[#00529B]">
-                          {customDraft ? "Diatur khusus: " : "Sudah diisi: "}
-                          {previewReason}
-                        </p>
-                      )}
-                    </div>
-
-                    {/* Status Chip & Tombol Atur Beda */}
-                    <div className="flex shrink-0 flex-col items-end gap-1.5">
-                      <span
-                        className={`rounded-full border px-2 py-0.5 text-[10px] font-bold ${statusChip.className}`}
-                      >
-                        {statusChip.label}
-                      </span>
-
-                      <button
-                        type="button"
-                        onClick={(e) => openSingleTicketSheet(e, ticket)}
-                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-bold text-slate-600 hover:border-slate-300 hover:bg-slate-50"
-                      >
-                        <SlidersHorizontal className="h-3 w-3" />
-                        <span>Atur</span>
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-
-          {hiddenSampaiTujuanCount > 0 && (
-            <label className="mt-3 inline-flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-slate-500">
-              <input
-                type="checkbox"
-                checked={showSampaiTujuan}
-                onChange={(e) => {
+        ) : todayTickets.length === 0 && yesterdayTickets.length === 0 ? (
+          <div className="rounded-2xl border border-dashed border-slate-200 bg-white px-4 py-7 text-center">
+            <p className="text-sm font-bold text-slate-700">
+              Tidak ada order pending hari ini &amp; kemarin
+            </p>
+            <p className="mt-0.5 text-xs text-slate-500">
+              Data pada {tanggal} sudah bersih atau belum diupload tim HO.
+            </p>
+            {latestAvailableDate && (
+              <button
+                type="button"
+                onClick={() => {
                   setLoading(true);
                   setErrorMsg(null);
-                  setShowSampaiTujuan(e.target.checked);
+                  setTanggal(latestAvailableDate);
                 }}
-                className="h-3.5 w-3.5 rounded accent-[#00529B]"
-              />
-              <span>
-                Tampilkan yang sudah &ldquo;Sampai Tujuan&rdquo; (
-                {hiddenSampaiTujuanCount})
-              </span>
-            </label>
-          )}
-        </section>
-
-        {/* Kartu 3: 1 Panel Alasan Bersama (Super Ringkas & Jelas) */}
-        {tickets.length > 0 && (
-          <section className="space-y-2.5 rounded-2xl border border-slate-200 bg-white p-3.5 shadow-2xs">
-            <div>
-              <h2 className="text-sm font-extrabold text-slate-900">
-                Alasan Pendingan
-              </h2>
-              <p className="text-[11px] text-slate-500">
-                {selectedIds.length === 0
-                  ? "Centang order di atas untuk mengisi alasan"
-                  : sharedOverrideCount > 0
-                    ? `Berlaku ke ${selectedIds.length - sharedOverrideCount} order (${sharedOverrideCount} order diatur terpisah)`
-                    : `Berlaku untuk ${selectedIds.length} order tercentang`}
-              </p>
-            </div>
-
-            <div className="grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                onClick={() =>
-                  updateSharedDraft({ reasonType: "KETERLAMBATAN" })
-                }
-                className={`flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border px-3 text-sm font-bold transition-all active:scale-[0.98] ${
-                  sharedDraft.reasonType === "KETERLAMBATAN"
-                    ? "border-[#DB2777] bg-[#FDF2F8] text-[#9D174D] ring-1 ring-[#DB2777]/25"
-                    : "border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100"
-                }`}
+                className="mt-3 inline-flex items-center gap-1.5 rounded-xl bg-slate-50 px-3.5 py-2 text-xs font-bold text-[#00529B] ring-1 ring-slate-200 active:bg-slate-100"
               >
-                <span
-                  className={`h-2.5 w-2.5 rounded-full ${
-                    sharedDraft.reasonType === "KETERLAMBATAN"
-                      ? "bg-[#DB2777]"
-                      : "bg-slate-300"
-                  }`}
-                />
-                <span>Keterlambatan</span>
+                <Calendar className="h-3.5 w-3.5" />
+                <span>Cek Data Terakhir ({latestAvailableDate})</span>
               </button>
+            )}
+          </div>
+        ) : (
+          <div className="space-y-3">
+            {/* Panel 1: Pesanan Hari Ini */}
+            {todayTickets.length > 0 && (
+              <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xs">
+                <button
+                  type="button"
+                  onClick={() => setOpenToday((v) => !v)}
+                  className="flex w-full items-center justify-between gap-2 px-3.5 py-3 text-left transition-colors hover:bg-slate-50"
+                >
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      {openToday ? (
+                        <ChevronDown className="h-4 w-4 shrink-0 text-[#00529B]" />
+                      ) : (
+                        <ChevronRight className="h-4 w-4 shrink-0 text-slate-400" />
+                      )}
+                      <span className="text-sm font-extrabold text-slate-900">
+                        Hari Ini
+                      </span>
+                      <span className="rounded-md bg-slate-100 px-1.5 py-0.5 text-[11px] font-bold text-slate-600">
+                        {todayStats.total} Order
+                      </span>
+                    </div>
+                    <p className="mt-0.5 pl-6 text-[11px] text-slate-500">
+                      {formatWibLongDate(tanggal)}
+                    </p>
+                  </div>
 
-              <button
-                type="button"
-                onClick={() => updateSharedDraft({ reasonType: "PEMBATALAN" })}
-                className={`flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border px-3 text-sm font-bold transition-all active:scale-[0.98] ${
-                  sharedDraft.reasonType === "PEMBATALAN"
-                    ? "border-[#B91C1C] bg-[#FEF2F2] text-[#991B1B] ring-1 ring-[#B91C1C]/25"
-                    : "border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100"
-                }`}
-              >
-                <span
-                  className={`h-2.5 w-2.5 rounded-full ${
-                    sharedDraft.reasonType === "PEMBATALAN"
-                      ? "bg-[#B91C1C]"
-                      : "bg-slate-300"
-                  }`}
-                />
-                <span>Pembatalan</span>
-              </button>
-            </div>
+                  <div className="flex shrink-0 items-center gap-1 text-[11px] font-bold">
+                    {todayStats.belum > 0 && (
+                      <span className="rounded-full bg-amber-100 px-2 py-0.5 text-amber-800">
+                        {todayStats.belum} Belum
+                      </span>
+                    )}
+                    {todayStats.sudahDiisi > 0 && (
+                      <span className="rounded-full bg-blue-100 px-2 py-0.5 text-[#00529B]">
+                        {todayStats.sudahDiisi} Diisi
+                      </span>
+                    )}
+                    {todayStats.belum === 0 && todayStats.sudahDiisi === 0 && (
+                      <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-emerald-800">
+                        Dikirim
+                      </span>
+                    )}
+                  </div>
+                </button>
 
-            <select
-              aria-label="Pilih alasan"
-              value={sharedDraft.category}
-              onChange={(e) =>
-                updateSharedDraft({ category: e.target.value })
-              }
-              className="min-h-[46px] w-full rounded-xl border border-slate-300 bg-white px-3 text-sm font-bold text-slate-900 focus:border-[#00529B] focus:outline-none focus:ring-2 focus:ring-[#00529B]/15"
-            >
-              <option value="">
-                {sharedDraft.reasonType === "PEMBATALAN"
-                  ? "-- Pilih Alasan Pembatalan --"
-                  : "-- Pilih Alasan Keterlambatan --"}
-              </option>
-              {Boolean(sharedDraft.category) &&
-                !sharedDropdownItems.includes(sharedDraft.category) && (
-                  <option value={sharedDraft.category}>
-                    {sharedDraft.category}
-                  </option>
+                {openToday && (
+                  <div className="space-y-2.5 border-t border-slate-100 bg-slate-50/40 p-3">
+                    {todayTickets.map((ticket) => renderOrderCard(ticket))}
+                  </div>
                 )}
-              {sharedDropdownItems.map((label) => (
-                <option key={label} value={label}>
-                  {label}
-                </option>
-              ))}
-            </select>
+              </section>
+            )}
 
+            {/* Panel 2: Pesanan Kemarin (Mode Minimalis Awal — Bisa Diklik Buka) */}
+            {yesterdayTickets.length > 0 && (
+              <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xs">
+                <button
+                  type="button"
+                  onClick={() => setOpenYesterday((v) => !v)}
+                  className="flex w-full items-center justify-between gap-2 px-3.5 py-3 text-left transition-colors hover:bg-slate-50"
+                >
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      {openYesterday ? (
+                        <ChevronDown className="h-4 w-4 shrink-0 text-[#00529B]" />
+                      ) : (
+                        <ChevronRight className="h-4 w-4 shrink-0 text-slate-400" />
+                      )}
+                      <span className="text-sm font-extrabold text-slate-900">
+                        Kemarin
+                      </span>
+                      <span className="rounded-md bg-slate-100 px-1.5 py-0.5 text-[11px] font-bold text-slate-600">
+                        {yesterdayStats.total} Order
+                      </span>
+                    </div>
+                    <p className="mt-0.5 pl-6 text-[11px] text-slate-500">
+                      {formatWibLongDate(yesterdayTanggal)}
+                    </p>
+                  </div>
+
+                  <div className="flex shrink-0 items-center gap-1 text-[11px] font-bold">
+                    {yesterdayStats.belum > 0 && (
+                      <span className="rounded-full bg-amber-100 px-2 py-0.5 text-amber-800">
+                        {yesterdayStats.belum} Belum
+                      </span>
+                    )}
+                    {yesterdayStats.sudahDiisi > 0 && (
+                      <span className="rounded-full bg-blue-100 px-2 py-0.5 text-[#00529B]">
+                        {yesterdayStats.sudahDiisi} Diisi
+                      </span>
+                    )}
+                    {yesterdayStats.belum === 0 &&
+                      yesterdayStats.sudahDiisi === 0 && (
+                        <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-emerald-800">
+                          Dikirim
+                        </span>
+                      )}
+                  </div>
+                </button>
+
+                {openYesterday && (
+                  <div className="space-y-2.5 border-t border-slate-100 bg-slate-50/40 p-3">
+                    {yesterdayTickets.map((ticket) => renderOrderCard(ticket))}
+                  </div>
+                )}
+              </section>
+            )}
+          </div>
+        )}
+
+        {totalHiddenSampaiTujuan > 0 && (
+          <label className="inline-flex cursor-pointer items-center gap-1.5 px-1 text-[11px] font-medium text-slate-500">
             <input
-              type="text"
-              value={sharedDraft.note}
-              onChange={(e) => updateSharedDraft({ note: e.target.value })}
-              placeholder={
-                sharedDraft.reasonType === "PEMBATALAN"
-                  ? "Catatan pembatalan singkat (opsional)"
-                  : "Catatan keterlambatan singkat (opsional)"
-              }
-              maxLength={300}
-              className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50/70 px-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-[#00529B] focus:bg-white focus:outline-none"
+              type="checkbox"
+              checked={showSampaiTujuan}
+              onChange={(e) => {
+                setLoading(true);
+                setErrorMsg(null);
+                setShowSampaiTujuan(e.target.checked);
+              }}
+              className="h-3.5 w-3.5 rounded accent-[#00529B]"
             />
-          </section>
+            <span>
+              Tampilkan yang sudah &ldquo;Sampai Tujuan&rdquo; (
+              {totalHiddenSampaiTujuan})
+            </span>
+          </label>
         )}
 
         {errorMsg && (
@@ -1150,13 +1014,13 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
         )}
       </form>
 
-      {/* Sticky Bottom Bar Khusus HP (Selalu Mudah Dijangkau Jempol) */}
+      {/* Sticky Bottom Bar Khusus HP */}
       <div className="fixed inset-x-0 bottom-0 z-30 border-t border-slate-200 bg-white/95 px-3.5 py-3 backdrop-blur-sm">
         <div className="mx-auto max-w-lg">
           <button
             type="submit"
             form="toko-report-form"
-            disabled={saving || loading || selectedIds.length === 0}
+            disabled={saving || loading || readyToSendTickets.length === 0}
             className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-xl bg-[#00529B] px-4 text-sm font-extrabold text-white shadow-sm transition hover:bg-[#003F7D] active:scale-[0.99] disabled:opacity-50"
           >
             {saving ? (
@@ -1167,165 +1031,13 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
             <span>
               {saving
                 ? "Mengirim Laporan..."
-                : selectedIds.length === 0
-                  ? "Pilih Order Terlebih Dahulu"
-                  : `Kirim Laporan (${selectedIds.length} Order)`}
+                : readyToSendTickets.length === 0
+                  ? "Pilih Alasan pada Order di Atas"
+                  : `Kirim Laporan (${readyToSendTickets.length} Order)`}
             </span>
           </button>
         </div>
       </div>
-
-      {/* Bottom Sheet: Atur Alasan Khusus 1 Shipment */}
-      {editingTicket && (
-        <div className="fixed inset-0 z-50 flex items-end justify-center bg-slate-900/50 sm:items-center sm:p-4">
-          <div
-            className="fixed inset-0"
-            onClick={() => setEditingTicket(null)}
-            aria-hidden="true"
-          />
-          <div className="relative z-10 w-full max-w-lg rounded-t-3xl bg-white p-4 pb-6 shadow-2xl sm:rounded-2xl">
-            <div className="mx-auto mb-3 h-1 w-10 rounded-full bg-slate-300 sm:hidden" />
-
-            <div className="flex items-start justify-between gap-3 border-b border-slate-100 pb-3">
-              <div className="min-w-0">
-                <p className="text-[11px] font-bold uppercase tracking-wider text-[#00529B]">
-                  Atur Khusus Order Ini
-                </p>
-                <p className="mt-0.5 truncate font-mono text-base font-extrabold text-slate-900">
-                  {editingTicket.shipment}
-                </p>
-                <p className="truncate text-sm font-semibold text-slate-600">
-                  {editingTicket.nama_konsumen || "-"}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setEditingTicket(null)}
-                aria-label="Tutup"
-                className="rounded-xl border border-slate-200 bg-slate-50 p-2 text-slate-500"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            {(editingTicket.kendala || editingTicket.updated_by) && (
-              <div className="mt-3 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
-                <strong>Catatan tersimpan:</strong>{" "}
-                {editingTicket.kendala || editingTicket.status}
-                {editingTicket.updated_by
-                  ? ` (${editingTicket.updated_by})`
-                  : ""}
-              </div>
-            )}
-
-            <div className="mt-3.5 space-y-3">
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  onClick={() =>
-                    setSheetDraft((prev) => ({
-                      ...prev,
-                      reasonType: "KETERLAMBATAN",
-                      category: groupingOptions.includes(prev.category)
-                        ? prev.category
-                        : "",
-                    }))
-                  }
-                  className={`min-h-[44px] rounded-xl border text-sm font-bold ${
-                    sheetDraft.reasonType === "KETERLAMBATAN"
-                      ? "border-[#DB2777] bg-[#FDF2F8] text-[#9D174D]"
-                      : "border-slate-200 bg-slate-50 text-slate-600"
-                  }`}
-                >
-                  Keterlambatan
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setSheetDraft((prev) => ({
-                      ...prev,
-                      reasonType: "PEMBATALAN",
-                      category: pembatalanOptions.includes(prev.category)
-                        ? prev.category
-                        : "",
-                    }))
-                  }
-                  className={`min-h-[44px] rounded-xl border text-sm font-bold ${
-                    sheetDraft.reasonType === "PEMBATALAN"
-                      ? "border-[#B91C1C] bg-[#FEF2F2] text-[#991B1B]"
-                      : "border-slate-200 bg-slate-50 text-slate-600"
-                  }`}
-                >
-                  Pembatalan
-                </button>
-              </div>
-
-              <select
-                value={sheetDraft.category}
-                onChange={(e) =>
-                  setSheetDraft((prev) => ({ ...prev, category: e.target.value }))
-                }
-                className="min-h-[46px] w-full rounded-xl border border-slate-300 bg-white px-3 text-sm font-bold text-slate-900 focus:border-[#00529B] focus:outline-none"
-              >
-                <option value="">
-                  {sheetDraft.reasonType === "PEMBATALAN"
-                    ? "-- Pilih Alasan Pembatalan --"
-                    : "-- Pilih Alasan Keterlambatan --"}
-                </option>
-                {Boolean(sheetDraft.category) &&
-                  !sheetDropdownItems.includes(sheetDraft.category) && (
-                    <option value={sheetDraft.category}>
-                      {sheetDraft.category}
-                    </option>
-                  )}
-                {sheetDropdownItems.map((label) => (
-                  <option key={label} value={label}>
-                    {label}
-                  </option>
-                ))}
-              </select>
-
-              <input
-                type="text"
-                value={sheetDraft.note}
-                onChange={(e) =>
-                  setSheetDraft((prev) => ({ ...prev, note: e.target.value }))
-                }
-                placeholder="Catatan singkat (opsional)"
-                maxLength={300}
-                className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-sm text-slate-900 focus:border-[#00529B] focus:bg-white focus:outline-none"
-              />
-
-              <div className="flex gap-2 pt-1">
-                {customDrafts[editingTicket.id] && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const targetId = editingTicket.id;
-                      setCustomDrafts((prev) => {
-                        const next = { ...prev };
-                        delete next[targetId];
-                        return next;
-                      });
-                      setEditingTicket(null);
-                    }}
-                    className="min-h-[46px] rounded-xl border border-slate-200 px-3.5 text-xs font-bold text-slate-600"
-                  >
-                    Ikut Utama
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={saveSingleTicketSheet}
-                  className="min-h-[46px] flex-1 rounded-xl bg-[#00529B] px-4 text-sm font-extrabold text-white"
-                >
-                  Simpan Alasan Order Ini
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 }
