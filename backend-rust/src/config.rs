@@ -132,7 +132,7 @@ impl AppConfig {
         let pg_min_connections = env::var("PG_MIN_CONNECTIONS")
             .ok()
             .and_then(|v| v.parse::<u32>().ok())
-            .unwrap_or(0)
+            .unwrap_or(2)
             .min(pg_max_connections);
 
         // Default 0 agar aman untuk Supabase Transaction Pooler (PgBouncer port 6543)

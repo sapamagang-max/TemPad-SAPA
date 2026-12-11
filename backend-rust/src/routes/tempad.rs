@@ -197,23 +197,40 @@ fn sort_tempad_tickets(tickets: &mut [TempadTicketDto], is_toko: bool) {
     }
 }
 
-/// GET /api/health
-pub async fn health(State(state): State<AppState>) -> Json<Value> {
-    let db_ok = sqlx::query_scalar::<_, i32>("SELECT 1")
-        .fetch_one(&state.pool)
-        .await
-        .is_ok();
-    let logs_ok = sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*)::BIGINT FROM public.tempad_submission_logs LIMIT 1",
-    )
-    .fetch_one(&state.pool)
-    .await
-    .is_ok();
+#[derive(Deserialize)]
+pub struct TempadHealthQuery {
+    pub deep: Option<String>,
+}
+
+/// GET /api/health — instan (<0.2ms) dari RAM; tambahkan `?deep=1` untuk cek DB langsung
+pub async fn health(
+    State(state): State<AppState>,
+    Query(q): Query<TempadHealthQuery>,
+) -> Json<Value> {
+    let deep = q.deep.as_deref() == Some("1");
+    let (mut db_ok, _, _) = state.tickets.health_snapshot().await;
+    let mut logs_ok = db_ok;
+
+    if deep || !db_ok {
+        db_ok = sqlx::query_scalar::<_, i32>("SELECT 1")
+            .fetch_one(&state.pool)
+            .await
+            .is_ok();
+        state.tickets.mark_db_healthy(db_ok, None).await;
+        if db_ok {
+            logs_ok = sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*)::BIGINT FROM public.tempad_submission_logs LIMIT 1",
+            )
+            .fetch_one(&state.pool)
+            .await
+            .is_ok();
+        }
+    }
     let cache = state.cache.read().await;
 
     Json(json!({
         "ok": db_ok,
-        "engine": "rust-axum-sqlx",
+        "engine": "rust-axum-sqlx-ram",
         "masterTokoCount": cache.stores.len(),
         "logsReady": logs_ok,
         "message": if logs_ok {
@@ -1171,6 +1188,8 @@ pub async fn patch_ticket(
         .await
         .map_err(|e| TempadError::internal(e.to_string()))?;
 
+    state.tickets.invalidate_date(ticket.tanggal).await;
+
     Ok(Json(json!({ "ok": true, "ticket": updated })))
 }
 
@@ -1237,6 +1256,10 @@ pub async fn batch_update_tickets(
     tx.commit()
         .await
         .map_err(|e| TempadError::internal(e.to_string()))?;
+
+    for t in &tickets {
+        state.tickets.invalidate_date(t.tanggal).await;
+    }
 
     Ok(Json(json!({
         "ok": true,

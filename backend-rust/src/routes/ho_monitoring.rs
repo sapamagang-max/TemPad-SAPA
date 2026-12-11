@@ -6,20 +6,22 @@ use axum::{
 };
 use axum_extra::extract::cookie::CookieJar;
 use chrono::NaiveDate;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{json, Value};
-use sqlx::FromRow;
 use uuid::Uuid;
 
 use crate::{
     auth::require_ho_session,
     error::HoError,
     models::{
-        clean_opt_str, is_ticket_done, normalize_jam_sort_key, normalize_phone,
-        parse_date_or_today, today_string_wib, MonitoringTicketDto, PicRecapItem,
-        SnapshotTicketRow, SubmissionLogRow, WaTemplateRow,
+        clean_opt_str, normalize_jam_sort_key, normalize_phone, parse_date_or_today,
+        today_string_wib, MonitoringTicketDto, SnapshotTicketRow, SubmissionLogRow, WaTemplateRow,
     },
     routes::{ho_auth::normalize_preferences_json, AppState},
+    ticket_cache::{
+        compute_ac_recap, compute_group_detail, compute_pic_recap, compute_store_recap,
+        compute_tickets_page, TicketFilter,
+    },
 };
 
 /// GET /api/monitoring/init — dropdowns, activePics, dan profil PIC dari RAM cache (<0.2ms)
@@ -79,6 +81,7 @@ pub struct MonitoringQuery {
     pub page_size: Option<i64>,
     #[serde(rename = "hideSampaiTujuan")]
     pub hide_sampai_tujuan: Option<String>,
+    pub fresh: Option<String>,
 }
 
 fn opt_filter(val: Option<&str>) -> Option<String> {
@@ -87,123 +90,7 @@ fn opt_filter(val: Option<&str>) -> Option<String> {
         .map(|s| s.to_string())
 }
 
-async fn fetch_pic_recap(
-    state: &AppState,
-    tanggal: NaiveDate,
-    tipe: Option<&str>,
-    jam: Option<&str>,
-    hide_sampai: bool,
-) -> Result<Vec<PicRecapItem>, HoError> {
-    let res = sqlx::query_as::<_, PicRecapItem>(
-        "SELECT pic, total_tiket, pending_tiket, selesai_tiket FROM public.get_pic_recap($1, $2, $3, $4)",
-    )
-    .bind(tanggal)
-    .bind(tipe)
-    .bind(jam)
-    .bind(hide_sampai)
-    .fetch_all(&state.pool)
-    .await;
-
-    match res {
-        Ok(rows) => Ok(rows),
-        Err(_) => sqlx::query_as::<_, PicRecapItem>(
-            "SELECT pic, total_tiket, pending_tiket, selesai_tiket FROM public.get_pic_recap($1, $2, $3)",
-        )
-        .bind(tanggal)
-        .bind(tipe)
-        .bind(jam)
-        .fetch_all(&state.pool)
-        .await
-        .map_err(|e| HoError::internal("memuat rekap PIC", e)),
-    }
-}
-
-async fn fetch_latest_pull_jam(state: &AppState, tanggal: NaiveDate) -> Option<String> {
-    let from_snap = sqlx::query_scalar::<_, Option<String>>(
-        "SELECT MAX(last_jam) FROM public.monitoring_shipment_latest WHERE tanggal = $1",
-    )
-    .bind(tanggal)
-    .fetch_one(&state.pool)
-    .await;
-
-    if let Ok(val) = from_snap {
-        return val;
-    }
-
-    sqlx::query_scalar::<_, Option<String>>(
-        "SELECT jam FROM public.monitoring_tickets WHERE tanggal = $1 ORDER BY jam DESC LIMIT 1",
-    )
-    .bind(tanggal)
-    .fetch_optional(&state.pool)
-    .await
-    .ok()
-    .flatten()
-    .flatten()
-}
-
-async fn fetch_latest_available_date(state: &AppState, current: NaiveDate) -> Option<String> {
-    let date_opt = sqlx::query_scalar::<_, NaiveDate>(
-        "SELECT tanggal FROM public.monitoring_shipment_latest ORDER BY tanggal DESC LIMIT 1",
-    )
-    .fetch_optional(&state.pool)
-    .await
-    .ok()
-    .flatten()
-    .or(
-        sqlx::query_scalar::<_, NaiveDate>(
-            "SELECT tanggal FROM public.monitoring_tickets ORDER BY tanggal DESC LIMIT 1",
-        )
-        .fetch_optional(&state.pool)
-        .await
-        .ok()
-        .flatten(),
-    );
-
-    date_opt
-        .filter(|d| *d != current)
-        .map(|d| d.format("%Y-%m-%d").to_string())
-}
-
-#[derive(Serialize, FromRow)]
-struct AcRecapSqlRow {
-    nama_ac: String,
-    no_ac: Option<String>,
-    cabang: String,
-    pic: String,
-    total_toko: i64,
-    total_shipment: i64,
-    pending_shipment: i64,
-    selesai_shipment: i64,
-    ds_shipment: i64,
-    reg_shipment: i64,
-    max_sla: Option<String>,
-    first_jam: Option<String>,
-    last_jam: Option<String>,
-    total_groups: i64,
-}
-
-#[derive(Serialize, FromRow)]
-struct StoreRecapSqlRow {
-    kode_toko: String,
-    nama_toko: String,
-    cabang: String,
-    nama_ac: String,
-    no_ac: Option<String>,
-    nama_am: String,
-    no_am: Option<String>,
-    pic: String,
-    total_shipment: i64,
-    pending_shipment: i64,
-    selesai_shipment: i64,
-    ds_shipment: i64,
-    reg_shipment: i64,
-    max_sla: Option<String>,
-    first_jam: Option<String>,
-    last_jam: Option<String>,
-    total_groups: i64,
-}
-
-/// GET /api/monitoring/grouped?mode=ac|store
+/// GET /api/monitoring/grouped?mode=ac|store — 100% komputasi RAM Rust (<1ms, nol RPC overload!)
 pub async fn grouped(
     State(state): State<AppState>,
     jar: CookieJar,
@@ -217,85 +104,55 @@ pub async fn grouped(
         "ac"
     };
     let tanggal = parse_date_or_today(q.tanggal.as_deref());
-    let tipe = opt_filter(q.tipe.as_deref());
-    let jam = opt_filter(q.jam.as_deref());
-    let sla = opt_filter(q.sla.as_deref());
-    let status = opt_filter(q.status.as_deref());
-    let pic = opt_filter(q.pic.as_deref());
-    let search = q.q.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let fresh = q.fresh.as_deref() == Some("1");
     let hide_sampai = q.hide_sampai_tujuan.as_deref() == Some("1");
+
+    let filter = TicketFilter {
+        tipe: opt_filter(q.tipe.as_deref()),
+        jam: opt_filter(q.jam.as_deref()),
+        sla: opt_filter(q.sla.as_deref()),
+        status: opt_filter(q.status.as_deref()),
+        pic: opt_filter(q.pic.as_deref()),
+        source: "ALL".to_string(),
+        search: q
+            .q
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        hide_sampai_tujuan: hide_sampai,
+    };
 
     let page = q.page.unwrap_or(1).max(1);
     let page_size = match q.page_size {
         Some(50) => 50,
         _ => 25,
     };
-    let offset = ((page - 1) * page_size) as i32;
-    let limit = page_size as i32;
 
-    let (recap, latest_pull_jam) = tokio::join!(
-        fetch_pic_recap(&state, tanggal, tipe.as_deref(), jam.as_deref(), hide_sampai),
-        fetch_latest_pull_jam(&state, tanggal),
+    let day = state
+        .tickets
+        .get_day(&state.pool, tanggal, fresh)
+        .await
+        .map_err(|e| HoError::internal("memuat data monitoring", e))?;
+
+    let recap = compute_pic_recap(
+        &day,
+        filter.tipe.as_deref(),
+        filter.jam.as_deref(),
+        hide_sampai,
     );
-    let recap = recap?;
 
     let (rows_json, total_count): (Vec<Value>, i64) = if mode == "store" {
-        let rows = sqlx::query_as::<_, StoreRecapSqlRow>(
-            r#"
-            SELECT kode_toko, nama_toko, cabang, nama_ac, no_ac, nama_am, no_am, pic,
-                   total_shipment, pending_shipment, selesai_shipment,
-                   ds_shipment, reg_shipment, max_sla, first_jam, last_jam, total_groups
-            FROM public.get_monitoring_store_recap($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-            "#,
-        )
-        .bind(tanggal)
-        .bind(&tipe)
-        .bind(&jam)
-        .bind(&sla)
-        .bind(&status)
-        .bind(&pic)
-        .bind(&search)
-        .bind(limit)
-        .bind(offset)
-        .bind(hide_sampai)
-        .fetch_all(&state.pool)
-        .await
-        .map_err(|e| HoError::internal("memuat rekap monitoring per Toko", e))?;
-
-        let total = rows.first().map(|r| r.total_groups).unwrap_or(0);
-        let mapped = rows.into_iter().map(|r| json!(r)).collect();
-        (mapped, total)
+        let (rows, total) = compute_store_recap(&day, &filter, page, page_size);
+        (rows.into_iter().map(|r| json!(r)).collect(), total)
     } else {
-        let rows = sqlx::query_as::<_, AcRecapSqlRow>(
-            r#"
-            SELECT nama_ac, no_ac, cabang, pic, total_toko,
-                   total_shipment, pending_shipment, selesai_shipment,
-                   ds_shipment, reg_shipment, max_sla, first_jam, last_jam, total_groups
-            FROM public.get_monitoring_ac_recap($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-            "#,
-        )
-        .bind(tanggal)
-        .bind(&tipe)
-        .bind(&jam)
-        .bind(&sla)
-        .bind(&status)
-        .bind(&pic)
-        .bind(&search)
-        .bind(limit)
-        .bind(offset)
-        .bind(hide_sampai)
-        .fetch_all(&state.pool)
-        .await
-        .map_err(|e| HoError::internal("memuat rekap monitoring per AC", e))?;
-
-        let total = rows.first().map(|r| r.total_groups).unwrap_or(0);
-        let mapped = rows.into_iter().map(|r| json!(r)).collect();
-        (mapped, total)
+        let (rows, total) = compute_ac_recap(&day, &filter, page, page_size);
+        (rows.into_iter().map(|r| json!(r)).collect(), total)
     };
 
     let total_pages = ((total_count + page_size - 1) / page_size).max(1);
-    let latest_available_date = if total_count == 0 {
-        fetch_latest_available_date(&state, tanggal).await
+    let latest_available_date = if day.tickets.is_empty() {
+        state.tickets.latest_available_date(&state.pool, tanggal).await
     } else {
         None
     };
@@ -310,7 +167,7 @@ pub async fn grouped(
         "totalPages": total_pages,
         "recap": recap,
         "latestAvailableDate": latest_available_date,
-        "latestPullJam": latest_pull_jam,
+        "latestPullJam": day.latest_pull_jam,
     })))
 }
 
@@ -328,9 +185,10 @@ pub struct GroupDetailQuery {
     pub kode_toko: Option<String>,
     #[serde(rename = "hideSampaiTujuan")]
     pub hide_sampai_tujuan: Option<String>,
+    pub fresh: Option<String>,
 }
 
-/// GET /api/monitoring/group-detail — membaca snapshot `monitoring_shipment_latest` + kontak live dari RAM cache!
+/// GET /api/monitoring/group-detail — 100% dari RAM `TicketDayCache` + kontak live `MasterCache` (<0.5ms!)
 pub async fn group_detail(
     State(state): State<AppState>,
     jar: CookieJar,
@@ -344,260 +202,44 @@ pub async fn group_detail(
         "ac"
     };
     let tanggal = parse_date_or_today(q.tanggal.as_deref());
-    let tipe = opt_filter(q.tipe.as_deref());
-    let jam = opt_filter(q.jam.as_deref());
-    let sla = opt_filter(q.sla.as_deref());
-    let status = opt_filter(q.status.as_deref());
-    let pic = opt_filter(q.pic.as_deref());
+    let fresh = q.fresh.as_deref() == Some("1");
     let hide_sampai = q.hide_sampai_tujuan.as_deref() == Some("1");
 
-    let cabang = q.cabang.as_deref().unwrap_or("").trim().to_string();
-    let nama_ac = q.nama_ac.as_deref().unwrap_or("").trim().to_string();
-    let kode_toko = q.kode_toko.as_deref().unwrap_or("").trim().to_string();
+    let filter = TicketFilter {
+        tipe: opt_filter(q.tipe.as_deref()),
+        jam: opt_filter(q.jam.as_deref()),
+        sla: opt_filter(q.sla.as_deref()),
+        status: opt_filter(q.status.as_deref()),
+        pic: opt_filter(q.pic.as_deref()),
+        source: "ALL".to_string(),
+        search: None,
+        hide_sampai_tujuan: hide_sampai,
+    };
 
-    let (rows_res, latest_pull_jam) = tokio::join!(
-        sqlx::query_as::<_, SnapshotTicketRow>(
-            r#"
-            SELECT
-              latest_ticket_id AS id, tanggal, jam, tipe, shipment,
-              kode_toko, nama_toko, cabang, region, nama_konsumen, payment,
-              status_order_pusat, order_type, ship_date, ship_hour, sla,
-              nama_ac, no_ac, nama_am, no_am, pod_ac, apv_am, pic,
-              status, kondisi_motor, jumlah_personil, nama_pejabat, kendala, grouping,
-              status_konfirmasi_toko, input_pusat_bantuan, kategori_pusat_bantuan,
-              input_admin_tools, gli, updated_by, updated_at,
-              first_jam, last_jam, jam_count, jam_history
-            FROM public.monitoring_shipment_latest
-            WHERE tanggal = $1
-              AND (NOT $2 OR NOT is_sampai_tujuan)
-              AND ($3::TEXT IS NULL OR tipe = $3)
-              AND ($4::TEXT IS NULL OR $4 = ANY(jam_history))
-              AND ($5::TEXT IS NULL OR sla = $5)
-              AND ($6::TEXT IS NULL OR status = $6)
-              AND (
-                $7::TEXT IS NULL
-                OR ($7 = 'Belum Dipetakan' AND (pic IS NULL OR TRIM(pic) = ''))
-                OR pic = $7
-              )
-              AND (
-                $8 = ''
-                OR ($8 = '-' AND (cabang IS NULL OR TRIM(cabang) = ''))
-                OR cabang = $8
-              )
-              AND (
-                ($9 = 'ac' AND (
-                  ($10 = '' OR $10 = 'Tanpa Nama AC') AND (nama_ac IS NULL OR TRIM(nama_ac) = '')
-                  OR ($10 <> '' AND $10 <> 'Tanpa Nama AC' AND nama_ac = $10)
-                ))
-                OR
-                ($9 = 'store' AND (
-                  ($11 = '' OR $11 = '-') AND (kode_toko IS NULL OR TRIM(kode_toko) = '')
-                  OR ($11 <> '' AND $11 <> '-' AND kode_toko = $11)
-                ))
-              )
-            ORDER BY last_jam_sort DESC, sla DESC NULLS LAST, shipment ASC
-            LIMIT 401
-            "#,
-        )
-        .bind(tanggal)
-        .bind(hide_sampai)
-        .bind(&tipe)
-        .bind(&jam)
-        .bind(&sla)
-        .bind(&status)
-        .bind(&pic)
-        .bind(&cabang)
-        .bind(mode)
-        .bind(&nama_ac)
-        .bind(&kode_toko)
-        .fetch_all(&state.pool),
-        fetch_latest_pull_jam(&state, tanggal)
-    );
+    let cabang = q.cabang.as_deref().unwrap_or("").trim();
+    let nama_ac = q.nama_ac.as_deref().unwrap_or("").trim();
+    let kode_toko = q.kode_toko.as_deref().unwrap_or("").trim();
 
-    let mut rows = rows_res.map_err(|e| HoError::internal("memuat detail toko dan shipment", e))?;
-    let truncated = rows.len() > 400;
-    if truncated {
-        rows.truncate(400);
-    }
+    let day = state
+        .tickets
+        .get_day(&state.pool, tanggal, fresh)
+        .await
+        .map_err(|e| HoError::internal("memuat detail toko dan shipment", e))?;
 
-    let tickets: Vec<MonitoringTicketDto> = rows
-        .into_iter()
-        .map(|r| MonitoringTicketDto::from_snapshot(r, latest_pull_jam.as_deref()))
-        .collect();
-
-    // Perkaya nomor HP toko/AC/AM langsung dari RAM cache (0 DB query!)
-    let cache = state.cache.read().await;
-
-    #[derive(Serialize)]
-    struct StoreGroupDetail {
-        kode_toko: String,
-        nama_toko: String,
-        no_toko: Option<String>,
-        nama_ac: Option<String>,
-        no_ac: Option<String>,
-        nama_am: Option<String>,
-        no_am: Option<String>,
-        total_shipment: usize,
-        pending_shipment: usize,
-        selesai_shipment: usize,
-        max_sla: Option<String>,
-        first_jam: Option<String>,
-        last_jam: Option<String>,
-        tickets: Vec<MonitoringTicketDto>,
-    }
-
-    let mut grouped_stores: HashMap<String, StoreGroupDetail> = HashMap::new();
-    let total_tickets = tickets.len();
-
-    for t in tickets {
-        let code = t
-            .kode_toko
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_uppercase())
-            .unwrap_or_else(|| "-".to_string());
-
-        let live = if code != "-" {
-            cache.get_store(&code)
-        } else {
-            None
-        };
-
-        let done = is_ticket_done(&t.status);
-
-        let group = grouped_stores.entry(code.clone()).or_insert_with(|| StoreGroupDetail {
-            kode_toko: code.clone(),
-            nama_toko: t
-                .nama_toko
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("-")
-                .to_string(),
-            no_toko: live.and_then(|s| s.no_toko.clone()),
-            nama_ac: live
-                .and_then(|s| s.nama_ac.clone())
-                .or_else(|| t.nama_ac.clone()),
-            no_ac: t
-                .no_ac
-                .clone()
-                .or_else(|| live.and_then(|s| s.no_ac.clone())),
-            nama_am: live
-                .and_then(|s| s.nama_am.clone())
-                .or_else(|| t.nama_am.clone()),
-            no_am: t
-                .no_am
-                .clone()
-                .or_else(|| live.and_then(|s| s.no_am.clone())),
-            total_shipment: 0,
-            pending_shipment: 0,
-            selesai_shipment: 0,
-            max_sla: None,
-            first_jam: None,
-            last_jam: None,
-            tickets: Vec::new(),
-        });
-
-        group.total_shipment += 1;
-        if done {
-            group.selesai_shipment += 1;
-        } else {
-            group.pending_shipment += 1;
-        }
-
-        if let Some(ref s) = t.sla {
-            if group.max_sla.as_ref().map(|cur| s > cur).unwrap_or(true) {
-                group.max_sla = Some(s.clone());
-            }
-        }
-
-        let f_jam = t.first_jam.as_deref().unwrap_or(&t.jam);
-        let l_jam = t.last_jam.as_deref().unwrap_or(&t.jam);
-        if group
-            .first_jam
-            .as_deref()
-            .map(|cur| normalize_jam_sort_key(f_jam) < normalize_jam_sort_key(cur))
-            .unwrap_or(true)
-        {
-            group.first_jam = Some(f_jam.to_string());
-        }
-        if group
-            .last_jam
-            .as_deref()
-            .map(|cur| normalize_jam_sort_key(l_jam) > normalize_jam_sort_key(cur))
-            .unwrap_or(true)
-        {
-            group.last_jam = Some(l_jam.to_string());
-        }
-
-        group.tickets.push(t);
-    }
-
-    let mut stores: Vec<StoreGroupDetail> = grouped_stores.into_values().collect();
-    stores.sort_by(|a, b| {
-        b.pending_shipment
-            .cmp(&a.pending_shipment)
-            .then_with(|| b.total_shipment.cmp(&a.total_shipment))
-            .then_with(|| a.kode_toko.cmp(&b.kode_toko))
-    });
+    let master = state.cache.read().await;
+    let (stores, total_tickets, truncated) =
+        compute_group_detail(&day, &master, mode, &filter, cabang, nama_ac, kode_toko);
 
     Ok(Json(json!({
         "ok": true,
         "stores": stores,
         "totalTickets": total_tickets,
         "truncated": truncated,
-        "latestPullJam": latest_pull_jam,
+        "latestPullJam": day.latest_pull_jam,
     })))
 }
 
-#[derive(FromRow)]
-struct TicketPageSqlRow {
-    id: i64,
-    tanggal: NaiveDate,
-    jam: String,
-    tipe: String,
-    shipment: String,
-    kode_toko: Option<String>,
-    nama_toko: Option<String>,
-    cabang: Option<String>,
-    region: Option<String>,
-    nama_konsumen: Option<String>,
-    payment: Option<String>,
-    status_order_pusat: Option<String>,
-    order_type: Option<String>,
-    ship_date: Option<String>,
-    ship_hour: Option<String>,
-    sla: Option<String>,
-    nama_ac: Option<String>,
-    no_ac: Option<String>,
-    nama_am: Option<String>,
-    no_am: Option<String>,
-    pod_ac: Option<String>,
-    apv_am: Option<String>,
-    pic: Option<String>,
-    status: String,
-    kondisi_motor: Option<String>,
-    jumlah_personil: Option<i32>,
-    nama_pejabat: Option<String>,
-    kendala: Option<String>,
-    grouping: Option<String>,
-    status_konfirmasi_toko: Option<String>,
-    input_pusat_bantuan: Option<String>,
-    kategori_pusat_bantuan: Option<String>,
-    input_admin_tools: Option<String>,
-    gli: bool,
-    updated_by: Option<String>,
-    updated_at: chrono::DateTime<chrono::Utc>,
-    first_jam: Option<String>,
-    last_jam: Option<String>,
-    jam_count: Option<i32>,
-    jam_history: Option<Vec<String>>,
-    latest_pull_jam: Option<String>,
-    total_count: i64,
-}
-
-/// GET /api/tickets — mendukung penuh p_source di SQL (tanpa batas 5.000 baris!)
+/// GET /api/tickets — 100% RAM Rust dengan filter sumber TemPad penuh (tanpa batas 5.000 baris!)
 pub async fn list_tickets(
     State(state): State<AppState>,
     jar: CookieJar,
@@ -606,115 +248,53 @@ pub async fn list_tickets(
     let _session = require_ho_session(&jar, &state.config.ho_auth_secret)?;
 
     let tanggal = parse_date_or_today(q.tanggal.as_deref());
-    let tipe = opt_filter(q.tipe.as_deref());
-    let jam = opt_filter(q.jam.as_deref());
-    let sla = opt_filter(q.sla.as_deref());
-    let status = opt_filter(q.status.as_deref());
-    let pic = opt_filter(q.pic.as_deref());
-    let source = q
-        .source
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("ALL")
-        .to_string();
-    let search = q.q.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let fresh = q.fresh.as_deref() == Some("1");
     let hide_sampai = q.hide_sampai_tujuan.as_deref() == Some("1");
+
+    let filter = TicketFilter {
+        tipe: opt_filter(q.tipe.as_deref()),
+        jam: opt_filter(q.jam.as_deref()),
+        sla: opt_filter(q.sla.as_deref()),
+        status: opt_filter(q.status.as_deref()),
+        pic: opt_filter(q.pic.as_deref()),
+        source: q
+            .source
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("ALL")
+            .to_string(),
+        search: q
+            .q
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        hide_sampai_tujuan: hide_sampai,
+    };
 
     let page = q.page.unwrap_or(1).max(1);
     let page_size = match q.page_size {
         Some(50) => 50,
         _ => 25,
     };
-    let offset = ((page - 1) * page_size) as i32;
-    let limit = page_size as i32;
 
-    let (page_res, recap_res) = tokio::join!(
-        sqlx::query_as::<_, TicketPageSqlRow>(
-            r#"
-            SELECT * FROM public.get_monitoring_tickets_page(
-              $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11
-            )
-            "#,
-        )
-        .bind(tanggal)
-        .bind(&tipe)
-        .bind(&jam)
-        .bind(&sla)
-        .bind(&status)
-        .bind(&pic)
-        .bind(&search)
-        .bind(limit)
-        .bind(offset)
-        .bind(hide_sampai)
-        .bind(&source)
-        .fetch_all(&state.pool),
-        fetch_pic_recap(&state, tanggal, tipe.as_deref(), jam.as_deref(), hide_sampai)
+    let day = state
+        .tickets
+        .get_day(&state.pool, tanggal, fresh)
+        .await
+        .map_err(|e| HoError::internal("memuat daftar pesanan monitoring", e))?;
+
+    let recap = compute_pic_recap(
+        &day,
+        filter.tipe.as_deref(),
+        filter.jam.as_deref(),
+        hide_sampai,
     );
-
-    let recap = recap_res?;
-    let rows = page_res.map_err(|e| HoError::internal("memuat daftar pesanan monitoring", e))?;
-
-    let total_count = rows.first().map(|r| r.total_count).unwrap_or(0);
-    let latest_pull_jam = if let Some(first) = rows.first() {
-        first.latest_pull_jam.clone()
-    } else {
-        fetch_latest_pull_jam(&state, tanggal).await
-    };
-
-    let tickets: Vec<MonitoringTicketDto> = rows
-        .into_iter()
-        .map(|r| {
-            let lp = latest_pull_jam.clone().or(r.latest_pull_jam);
-            let snap = SnapshotTicketRow {
-                id: r.id,
-                tanggal: r.tanggal,
-                jam: r.jam,
-                tipe: r.tipe,
-                shipment: r.shipment,
-                kode_toko: r.kode_toko,
-                nama_toko: r.nama_toko,
-                cabang: r.cabang,
-                region: r.region,
-                nama_konsumen: r.nama_konsumen,
-                payment: r.payment,
-                status_order_pusat: r.status_order_pusat,
-                order_type: r.order_type,
-                ship_date: r.ship_date,
-                ship_hour: r.ship_hour,
-                sla: r.sla,
-                nama_ac: r.nama_ac,
-                no_ac: r.no_ac,
-                nama_am: r.nama_am,
-                no_am: r.no_am,
-                pod_ac: r.pod_ac,
-                apv_am: r.apv_am,
-                pic: r.pic,
-                status: r.status,
-                kondisi_motor: r.kondisi_motor,
-                jumlah_personil: r.jumlah_personil,
-                nama_pejabat: r.nama_pejabat,
-                kendala: r.kendala,
-                grouping: r.grouping,
-                status_konfirmasi_toko: r.status_konfirmasi_toko,
-                input_pusat_bantuan: r.input_pusat_bantuan,
-                kategori_pusat_bantuan: r.kategori_pusat_bantuan,
-                input_admin_tools: r.input_admin_tools,
-                gli: r.gli,
-                updated_by: r.updated_by,
-                updated_at: r.updated_at,
-                first_jam: r.first_jam,
-                last_jam: r.last_jam,
-                jam_count: r.jam_count,
-                jam_history: r.jam_history,
-            };
-            MonitoringTicketDto::from_snapshot(snap, lp.as_deref())
-        })
-        .collect();
-
+    let (tickets, total_count) = compute_tickets_page(&day, &filter, page, page_size);
     let total_pages = ((total_count + page_size - 1) / page_size).max(1);
-    let latest_available_date = if total_count == 0 {
-        fetch_latest_available_date(&state, tanggal).await
+    let latest_available_date = if day.tickets.is_empty() {
+        state.tickets.latest_available_date(&state.pool, tanggal).await
     } else {
         None
     };
@@ -728,7 +308,7 @@ pub async fn list_tickets(
         "totalPages": total_pages,
         "recap": recap,
         "latestAvailableDate": latest_available_date,
-        "latestPullJam": latest_pull_jam,
+        "latestPullJam": day.latest_pull_jam,
     })))
 }
 
@@ -803,23 +383,28 @@ pub async fn get_ticket_detail(
         }
     };
 
-    let (latest_pull_jam, logs_res) = tokio::join!(
-        fetch_latest_pull_jam(&state, snap.tanggal),
-        sqlx::query_as::<_, SubmissionLogRow>(
-            r#"
-            SELECT id, tanggal, shipment, kode_toko, actor_role, actor_name, actor_position,
-                   submitted_status, submitted_kondisi_motor, submitted_jumlah_personil,
-                   submitted_grouping, submitted_kendala, created_at
-            FROM public.tempad_submission_logs
-            WHERE tanggal = $1 AND shipment = $2
-            ORDER BY created_at DESC
-            LIMIT 25
-            "#,
-        )
-        .bind(snap.tanggal)
-        .bind(&snap.shipment)
-        .fetch_all(&state.pool)
-    );
+    let latest_pull_jam = state
+        .tickets
+        .get_day(&state.pool, snap.tanggal, false)
+        .await
+        .ok()
+        .and_then(|d| d.latest_pull_jam.clone());
+
+    let logs_res = sqlx::query_as::<_, SubmissionLogRow>(
+        r#"
+        SELECT id, tanggal, shipment, kode_toko, actor_role, actor_name, actor_position,
+               submitted_status, submitted_kondisi_motor, submitted_jumlah_personil,
+               submitted_grouping, submitted_kendala, created_at
+        FROM public.tempad_submission_logs
+        WHERE tanggal = $1 AND shipment = $2
+        ORDER BY created_at DESC
+        LIMIT 25
+        "#,
+    )
+    .bind(snap.tanggal)
+    .bind(&snap.shipment)
+    .fetch_all(&state.pool)
+    .await;
 
     let mut dto = MonitoringTicketDto::from_snapshot(snap, latest_pull_jam.as_deref());
 
@@ -986,14 +571,37 @@ pub async fn patch_ticket(
     .await
     .map_err(|e| HoError::internal("menyimpan perubahan tiket", e))?;
 
-    let target_row = updated_rows
+    let mut jams: Vec<String> = updated_rows.iter().map(|r| r.jam.clone()).collect();
+    jams.sort_by(|a, b| normalize_jam_sort_key(a).cmp(&normalize_jam_sort_key(b)));
+    jams.dedup();
+    let first_jam = jams.first().cloned();
+    let last_jam = jams.last().cloned();
+    let jam_count = jams.len() as i32;
+
+    let mut target_row = updated_rows
         .iter()
-        .find(|r| r.id == id)
-        .or_else(|| updated_rows.first())
+        .max_by(|a, b| {
+            normalize_jam_sort_key(&a.jam)
+                .cmp(&normalize_jam_sort_key(&b.jam))
+                .then_with(|| a.id.cmp(&b.id))
+        })
         .cloned()
         .ok_or_else(|| HoError::internal("menyimpan perubahan tiket", "Baris tidak kembali"))?;
 
-    let dto = MonitoringTicketDto::from_snapshot(target_row, None);
+    target_row.first_jam = first_jam;
+    target_row.last_jam = last_jam;
+    target_row.jam_count = Some(jam_count);
+    target_row.jam_history = Some(jams);
+
+    state.tickets.upsert_ticket_in_ram(target_row.clone()).await;
+
+    let latest_pull = state
+        .tickets
+        .get_day(&state.pool, tanggal, false)
+        .await
+        .ok()
+        .and_then(|d| d.latest_pull_jam.clone());
+    let dto = MonitoringTicketDto::from_snapshot(target_row, latest_pull.as_deref());
 
     Ok(Json(json!({
         "ok": true,

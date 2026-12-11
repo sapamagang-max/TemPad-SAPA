@@ -20,6 +20,7 @@ use crate::{
         SnapshotTicketRow,
     },
     routes::AppState,
+    ticket_cache::compute_branch_store_stats,
 };
 
 const NATIONAL_BRANCH_PRESET_2026: &[(&str, &str, &str, &str, &str)] = &[
@@ -54,16 +55,6 @@ const NATIONAL_BRANCH_PRESET_2026: &[(&str, &str, &str, &str, &str)] = &[
 ];
 
 #[derive(Serialize, FromRow)]
-struct BranchStoreStatRow {
-    cabang: String,
-    total_toko: i64,
-    ds_toko: i64,
-    reg_toko: i64,
-    total_tiket: i64,
-    pending_tiket: i64,
-}
-
-#[derive(Serialize, FromRow)]
 struct TicketBranchDiscoveredRow {
     cabang: String,
     region: Option<String>,
@@ -71,7 +62,7 @@ struct TicketBranchDiscoveredRow {
     unmapped_tiket: i64,
 }
 
-/// GET /api/admin/init — data awal halaman /admin (users, branches, dropdowns dari RAM + stats hari ini)
+/// GET /api/admin/init — data awal halaman /admin (100% dari RAM MasterCache + TicketDayCache!)
 pub async fn admin_init(
     State(state): State<AppState>,
     jar: CookieJar,
@@ -79,13 +70,12 @@ pub async fn admin_init(
     let session = require_ho_super_admin(&jar, &state.config.ho_auth_secret)?;
     let today = today_date_wib();
 
-    let stats = sqlx::query_as::<_, BranchStoreStatRow>(
-        "SELECT cabang, total_toko, ds_toko, reg_toko, total_tiket, pending_tiket FROM public.get_branch_store_stats($1)",
-    )
-    .bind(today)
-    .fetch_all(&state.pool)
-    .await
-    .unwrap_or_default();
+    let stats = state
+        .tickets
+        .get_day(&state.pool, today, false)
+        .await
+        .map(|d| compute_branch_store_stats(&d))
+        .unwrap_or_default();
 
     let cache = state.cache.read().await;
     let users: Vec<Value> = cache
@@ -123,6 +113,7 @@ pub async fn force_refresh_cache(
         .refresh_all(&state.pool)
         .await
         .map_err(|e| HoError::internal("menyegarkan cache RAM", e))?;
+    state.tickets.invalidate_all().await;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -332,15 +323,11 @@ pub async fn get_branches(
     let tanggal = parse_date_or_today(q.tanggal.as_deref());
     let discover = q.discover.as_deref() == Some("1");
 
-    let stats_res = sqlx::query_as::<_, BranchStoreStatRow>(
-        "SELECT cabang, total_toko, ds_toko, reg_toko, total_tiket, pending_tiket FROM public.get_branch_store_stats($1)",
-    )
-    .bind(tanggal)
-    .fetch_all(&state.pool)
-    .await;
-
-    let stats_available = stats_res.is_ok();
-    let store_stats = stats_res.unwrap_or_default();
+    let day_res = state.tickets.get_day(&state.pool, tanggal, false).await;
+    let stats_available = day_res.is_ok();
+    let store_stats = day_res
+        .map(|d| compute_branch_store_stats(&d))
+        .unwrap_or_default();
 
     let discovered: Vec<TicketBranchDiscoveredRow> = if discover {
         sqlx::query_as::<_, TicketBranchDiscoveredRow>(
@@ -425,6 +412,8 @@ pub async fn post_branches(
         .execute(&state.pool)
         .await
         .map_err(|e| HoError::internal("sinkronisasi PIC ke tiket", e))?;
+
+        state.tickets.invalidate_date(target_date).await;
 
         let cache = state.cache.read().await;
         let mapped_branches = cache
@@ -1068,6 +1057,8 @@ pub async fn run_cleanup(
             (del_t, del_l)
         }
     };
+
+    state.tickets.invalidate_all().await;
 
     Ok(Json(json!({
         "ok": true,

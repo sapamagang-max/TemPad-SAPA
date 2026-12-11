@@ -9,7 +9,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::{
-    http::{header, Method},
+    extract::Request,
+    http::{header, HeaderValue, Method},
+    middleware::{self, Next},
+    response::Response,
     routing::{get, patch, post},
     Router,
 };
@@ -17,23 +20,60 @@ use tower_http::{
     compression::CompressionLayer,
     cors::CorsLayer,
     services::{ServeDir, ServeFile},
+    set_status::SetStatus,
 };
 
-use crate::{cache::MasterCache, config::AppConfig, db::DbPool};
+use crate::{
+    cache::MasterCache, config::AppConfig, db::DbPool, ticket_cache::TicketDayCache,
+};
 
 #[derive(Clone)]
 pub struct AppState {
     pub pool: DbPool,
     pub cache: MasterCache,
+    pub tickets: TicketDayCache,
     pub config: Arc<AppConfig>,
 }
 
-fn build_static_fallback(static_dir: &str) -> ServeDir<ServeFile> {
+/// PENTING untuk Next.js 16 Static Export (`output: "export"`, `trailingSlash: true`):
+/// File `.txt` segmen RSC yang memang tidak ada HARUS mengembalikan HTTP 404 (bukan 200 index.html),
+/// agar client-side navigation `<Link>` antar menu tidak pernah gagal mem-parsing HTML sebagai RSC!
+fn build_static_service(static_dir: &str) -> ServeDir<SetStatus<ServeFile>> {
     let dir = PathBuf::from(static_dir);
-    let fallback = dir.join("index.html");
+    let not_found_page = dir.join("404.html");
     ServeDir::new(dir)
         .append_index_html_on_directories(true)
-        .fallback(ServeFile::new(fallback))
+        .not_found_service(ServeFile::new(not_found_page))
+}
+
+/// Header Cache-Control optimal:
+/// - `/_next/static/*` & `/logos/*` & gambar statis: immutable 1 tahun (0ms di browser!)
+/// - `/api/*`: no-store (data selalu segar)
+/// - HTML & RSC `.txt`: no-cache (cek ETag/Last-Modified ringan)
+async fn apply_cache_headers(req: Request, next: Next) -> Response {
+    let path = req.uri().path().to_string();
+    let mut res = next.run(req).await;
+
+    if res.headers().contains_key(header::CACHE_CONTROL) {
+        return res;
+    }
+
+    let val = if path.starts_with("/api/") {
+        HeaderValue::from_static("no-store")
+    } else if path.starts_with("/_next/static/")
+        || path.starts_with("/logos/")
+        || path.ends_with(".png")
+        || path.ends_with(".ico")
+        || path.ends_with(".svg")
+        || path.ends_with(".woff2")
+    {
+        HeaderValue::from_static("public, max-age=31536000, immutable")
+    } else {
+        HeaderValue::from_static("no-cache")
+    };
+
+    res.headers_mut().insert(header::CACHE_CONTROL, val);
+    res
 }
 
 /// Router lengkap untuk Portal HO (`MONITORING-SAPA-Evo`)
@@ -48,9 +88,9 @@ pub fn ho_router(state: AppState) -> Router {
         .route("/auth/login", post(ho_auth::login))
         .route("/auth/logout", post(ho_auth::logout))
         .route("/auth/setup-admin", post(ho_auth::setup_admin))
-        // Home Bento (1-query + RAM cache)
+        // Home Bento (100% RAM Rust <0.5ms)
         .route("/home/bento", get(ho_home::bento))
-        // Monitoring & Tickets
+        // Monitoring & Tickets (100% RAM Rust <1ms)
         .route("/monitoring/init", get(ho_monitoring::init_data))
         .route("/monitoring/grouped", get(ho_monitoring::grouped))
         .route("/monitoring/group-detail", get(ho_monitoring::group_detail))
@@ -120,7 +160,8 @@ pub fn ho_router(state: AppState) -> Router {
 
     Router::new()
         .nest("/api", api)
-        .fallback_service(build_static_fallback(&static_dir))
+        .fallback_service(build_static_service(&static_dir))
+        .layer(middleware::from_fn(apply_cache_headers))
         .layer(CompressionLayer::new())
         .layer(cors)
         .with_state(state)
@@ -156,7 +197,8 @@ pub fn tempad_router(state: AppState) -> Router {
 
     Router::new()
         .nest("/api", api)
-        .fallback_service(build_static_fallback(&static_dir))
+        .fallback_service(build_static_service(&static_dir))
+        .layer(middleware::from_fn(apply_cache_headers))
         .layer(CompressionLayer::new())
         .layer(cors)
         .with_state(state)

@@ -417,6 +417,16 @@ pub async fn upload_tickets(
         0
     };
 
+    // Segarkan RAM TicketDayCache untuk tanggal yang baru diupload agar langsung muncul di Monitoring & Bento
+    state.tickets.invalidate_date(tanggal_date).await;
+    {
+        let pool_bg = state.pool.clone();
+        let tickets_bg = state.tickets.clone();
+        tokio::spawn(async move {
+            let _ = tickets_bg.get_day(&pool_bg, tanggal_date, true).await;
+        });
+    }
+
     Ok(Json(json!({
         "ok": true,
         "insertedCount": inserted_count,

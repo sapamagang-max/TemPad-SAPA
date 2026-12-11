@@ -16,7 +16,14 @@ use crate::{
 /// GET /api/auth/users — daftar akun aktif untuk halaman /login (dari RAM cache <0.1ms)
 pub async fn list_login_users(State(state): State<AppState>) -> Result<Json<Value>, HoError> {
     if state.cache.read().await.users.is_empty() {
-        let _ = state.cache.refresh_users(&state.pool).await;
+        if let Err(err) = state.cache.refresh_users(&state.pool).await {
+            state
+                .tickets
+                .mark_db_healthy(false, Some(err.clone()))
+                .await;
+            return Err(HoError::internal("memuat daftar akun PIC dari database", err));
+        }
+        state.tickets.mark_db_healthy(true, None).await;
     }
     let cache = state.cache.read().await;
     let total_users_count = cache.users.len();

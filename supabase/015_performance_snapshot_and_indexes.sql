@@ -675,6 +675,9 @@ AS $$
 $$;
 
 -- 7. Percepat RPC Monitoring dengan membaca langsung dari monitoring_shipment_latest
+DROP FUNCTION IF EXISTS public.get_pic_recap(DATE, TEXT, TEXT);
+DROP FUNCTION IF EXISTS public.get_pic_recap(DATE, TEXT, TEXT, BOOLEAN);
+
 CREATE OR REPLACE FUNCTION public.get_pic_recap(
   p_tanggal DATE,
   p_tipe TEXT DEFAULT NULL,
@@ -730,6 +733,9 @@ AS $$
   GROUP BY UPPER(TRIM(m.cabang))
   ORDER BY cabang ASC;
 $$;
+
+DROP FUNCTION IF EXISTS public.get_monitoring_ac_recap(DATE, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, INTEGER, INTEGER);
+DROP FUNCTION IF EXISTS public.get_monitoring_ac_recap(DATE, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, INTEGER, INTEGER, BOOLEAN);
 
 CREATE OR REPLACE FUNCTION public.get_monitoring_ac_recap(
   p_tanggal DATE,
@@ -809,6 +815,9 @@ AS $$
   LIMIT GREATEST(1, LEAST(p_limit, 100))
   OFFSET GREATEST(0, p_offset);
 $$;
+
+DROP FUNCTION IF EXISTS public.get_monitoring_store_recap(DATE, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, INTEGER, INTEGER);
+DROP FUNCTION IF EXISTS public.get_monitoring_store_recap(DATE, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, INTEGER, INTEGER, BOOLEAN);
 
 CREATE OR REPLACE FUNCTION public.get_monitoring_store_recap(
   p_tanggal DATE,

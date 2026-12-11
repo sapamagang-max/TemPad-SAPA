@@ -78,7 +78,10 @@ impl HoError {
     pub fn internal(context: &str, err: impl std::fmt::Display) -> Self {
         let raw = err.to_string();
         let lower = raw.to_lowercase();
-        let (title, reason, action) = if lower.contains("duplicate key") || lower.contains("unique") {
+        let (title, reason, action) = if lower.contains("duplicate key")
+            || lower.contains("unique constraint")
+            || lower.contains("23505")
+        {
             (
                 "Data Sudah Terdaftar".to_string(),
                 format!("Gagal {context} karena data yang sama sudah ada di database."),

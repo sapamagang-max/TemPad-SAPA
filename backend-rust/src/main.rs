@@ -5,6 +5,7 @@ mod db;
 mod error;
 mod models;
 mod routes;
+mod ticket_cache;
 
 use std::future::poll_fn;
 use std::str::FromStr;
@@ -26,7 +27,9 @@ use crate::{
     cache::MasterCache,
     config::{AppConfig, AppMode},
     db::DbPool,
+    models::today_date_wib,
     routes::{ho_router, tempad_router, AppState},
+    ticket_cache::TicketDayCache,
 };
 
 #[derive(Clone)]
@@ -119,48 +122,62 @@ async fn main() {
         mode = config.mode.as_str(),
         cookie_secure = config.cookie_secure,
         max_connections = config.pg_max_connections,
+        min_connections = config.pg_min_connections,
         statement_cache = config.pg_statement_cache_capacity,
         "Menghubungkan ke PostgreSQL (Supabase)..."
     );
 
-    // Lazy pool agar startup tidak pernah nge-hang di network handshake
+    // test_before_acquire(false): hilangkan 1 full network RTT ping pada SETIAP query!
     let raw_pool = PgPoolOptions::new()
         .max_connections(config.pg_max_connections)
         .min_connections(config.pg_min_connections)
+        .test_before_acquire(false)
         .acquire_timeout(Duration::from_secs(12))
-        .idle_timeout(Duration::from_secs(300))
+        .idle_timeout(Duration::from_secs(600))
+        .max_lifetime(Duration::from_secs(1800))
         .connect_lazy_with(connect_options);
 
     let pool = DbPool::new(raw_pool);
     let cache = MasterCache::new();
+    let tickets = TicketDayCache::new();
 
-    // Warmup cepat tabel inti (maks 12s; jika belum selesai akan dilanjutkan penuh di background)
-    let core_ready = match tokio::time::timeout(Duration::from_secs(12), cache.refresh_core(&pool)).await {
-        Ok(Ok(())) => true,
-        Ok(Err(err)) => {
-            tracing::warn!("Warmup core cache awal belum sempurna: {err}");
-            false
-        }
-        Err(_) => {
-            tracing::warn!("Warmup core cache awal melebihi 12s; lanjutkan startup & coba ulang di background.");
-            false
-        }
-    };
+    // Warmup cepat tabel inti (maks 12s; non-blocking jika jaringan sedang lambat)
+    let core_ready =
+        match tokio::time::timeout(Duration::from_secs(12), cache.refresh_core(&pool)).await {
+            Ok(Ok(())) => {
+                tickets.mark_db_healthy(true, None).await;
+                true
+            }
+            Ok(Err(err)) => {
+                tracing::warn!("Warmup core cache awal belum sempurna: {err}");
+                tickets.mark_db_healthy(false, Some(err)).await;
+                false
+            }
+            Err(_) => {
+                tracing::warn!(
+                    "Warmup core cache awal melebihi 12s; lanjutkan startup & coba ulang di background."
+                );
+                false
+            }
+        };
 
-    // Load seluruh MasterCache (termasuk 21k+ master_toko) & refresh periodik di background
+    // Background task 1: Muat master_toko (21k+) & refresh periodik MasterCache
     {
         let pool_bg = pool.clone();
         let cache_bg = cache.clone();
+        let tickets_bg = tickets.clone();
         let interval_secs = config.cache_refresh_seconds;
         tokio::spawn(async move {
             let init_res = if core_ready {
-                tokio::time::timeout(Duration::from_secs(45), cache_bg.refresh_stores(&pool_bg)).await
+                tokio::time::timeout(Duration::from_secs(45), cache_bg.refresh_stores(&pool_bg))
+                    .await
             } else {
                 tokio::time::timeout(Duration::from_secs(45), cache_bg.refresh_all(&pool_bg)).await
             };
 
             match init_res {
                 Ok(Ok(())) => {
+                    tickets_bg.mark_db_healthy(true, None).await;
                     let g = cache_bg.read().await;
                     tracing::info!(
                         users = g.users.len(),
@@ -172,7 +189,9 @@ async fn main() {
                     );
                 }
                 Ok(Err(err)) => tracing::warn!("Gagal memuat MasterCache awal: {err}"),
-                Err(_) => tracing::warn!("Timeout memuat MasterCache awal (>45s), akan dicoba ulang di background"),
+                Err(_) => tracing::warn!(
+                    "Timeout memuat MasterCache awal (>45s), akan dicoba ulang di background"
+                ),
             }
 
             let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
@@ -186,9 +205,41 @@ async fn main() {
         });
     }
 
+    // Background task 2: Warmup + sinkronisasi delta 8-detik untuk TicketDayCache hari ini
+    {
+        let pool_t = pool.clone();
+        let tickets_t = tickets.clone();
+        tokio::spawn(async move {
+            let today = today_date_wib();
+            match tokio::time::timeout(Duration::from_secs(25), tickets_t.get_day(&pool_t, today, true))
+                .await
+            {
+                Ok(Ok(day)) => {
+                    tracing::info!(
+                        tanggal = %today,
+                        tickets = day.tickets.len(),
+                        "RAM TicketDayCache hari ini siap"
+                    );
+                }
+                Ok(Err(err)) => tracing::warn!("Gagal warmup TicketDayCache hari ini: {err}"),
+                Err(_) => tracing::warn!("Timeout warmup TicketDayCache hari ini"),
+            }
+
+            let mut ticker = tokio::time::interval(Duration::from_secs(8));
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                if let Err(err) = tickets_t.sync_today_delta(&pool_t).await {
+                    tracing::debug!("Delta sync TicketDayCache: {err}");
+                }
+            }
+        });
+    }
+
     let state = AppState {
         pool,
         cache,
+        tickets,
         config: config.clone(),
     };
 
