@@ -1774,42 +1774,17 @@ pub fn compute_multi_day_tickets_page(
 
     if sort_by.is_empty() {
         matched.sort_by(|(a, _), (b, _)| {
-            let a_lj = normalize_jam_sort_key(a.last_jam.as_deref().unwrap_or(&a.jam));
-            let b_lj = normalize_jam_sort_key(b.last_jam.as_deref().unwrap_or(&b.jam));
-            let a_fj = normalize_jam_sort_key(a.first_jam.as_deref().unwrap_or(&a.jam));
-            let b_fj = normalize_jam_sort_key(b.first_jam.as_deref().unwrap_or(&b.jam));
-            let a_ac = a
-                .nama_ac
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("~");
-            let b_ac = b
-                .nama_ac
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("~");
-            let a_kt = a
-                .kode_toko
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("~");
-            let b_kt = b
-                .kode_toko
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("~");
-
             b.tanggal
                 .cmp(&a.tanggal)
-                .then_with(|| b_lj.cmp(&a_lj))
-                .then_with(|| b_fj.cmp(&a_fj))
-                .then_with(|| a_ac.cmp(b_ac))
-                .then_with(|| a_kt.cmp(b_kt))
-                .then_with(|| a.shipment.cmp(&b.shipment))
+                .then_with(|| {
+                    a.shipment
+                        .trim()
+                        .to_lowercase()
+                        .cmp(&b.shipment.trim().to_lowercase())
+                })
+                .then_with(|| cmp_opt_str_ci(a.kode_toko.as_deref(), b.kode_toko.as_deref()))
+                .then_with(|| cmp_opt_str_ci(a.nama_ac.as_deref(), b.nama_ac.as_deref()))
+                .then_with(|| cmp_opt_str_ci(a.pic.as_deref(), b.pic.as_deref()))
                 .then_with(|| a.id.cmp(&b.id))
         });
     } else {
