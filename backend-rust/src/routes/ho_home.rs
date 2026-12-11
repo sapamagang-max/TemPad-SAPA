@@ -52,6 +52,8 @@ pub async fn health(
         "ok": db_ok,
         "engine": "rust-axum-sqlx-ram",
         "googleDriveReady": state.gdrive.is_some(),
+        "diskCacheActive": state.tickets.has_disk_cache(),
+        "sseSubscribers": state.tickets.sse_subscriber_count(),
         "cache": {
             "users": cache.users.len(),
             "branches": cache.branches.len(),

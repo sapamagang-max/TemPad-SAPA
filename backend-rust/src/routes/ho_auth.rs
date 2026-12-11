@@ -105,6 +105,7 @@ pub fn normalize_preferences_json(raw: &Value) -> Value {
         .and_then(|o| o.get("default_page_size"))
         .and_then(|v| v.as_i64())
     {
+        Some(100) => 100,
         Some(50) => 50,
         _ => 25,
     };
@@ -127,14 +128,27 @@ pub fn normalize_preferences_json(raw: &Value) -> Value {
         })
         .unwrap_or_default();
 
-    json!({
+    // Simpan preferensi tata letak Spreadsheet Monitoring per PIC/Anak Magang
+    let monitoring_sheet_layout = obj
+        .and_then(|o| o.get("monitoring_sheet_layout"))
+        .filter(|v| v.is_object())
+        .cloned()
+        .unwrap_or(Value::Null);
+
+    let mut out = json!({
         "wa_signature": wa_signature,
         "wa_auto_send": wa_auto_send,
         "default_monitoring_view": default_monitoring_view,
         "default_page_size": default_page_size,
         "auto_filter_my_pic": auto_filter_my_pic,
         "custom_settings": custom_settings,
-    })
+    });
+    if monitoring_sheet_layout.is_object() {
+        if let Some(m) = out.as_object_mut() {
+            m.insert("monitoring_sheet_layout".to_string(), monitoring_sheet_layout);
+        }
+    }
+    out
 }
 
 #[derive(Deserialize)]

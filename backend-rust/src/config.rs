@@ -44,6 +44,8 @@ pub struct AppConfig {
     pub google_drive_folder_id: Option<String>,
     pub google_service_account_json: Option<String>,
     pub google_workspace_impersonate_email: Option<String>,
+    /// Direktori disk persisten (Railway Volume, mis. /data) untuk warm cache data historis
+    pub cache_dir: Option<String>,
 }
 
 impl AppConfig {
@@ -247,6 +249,12 @@ impl AppConfig {
             from_b64.or(from_raw).or(from_file)
         };
 
+        let cache_dir = env::var("RAILWAY_CACHE_DIR")
+            .or_else(|_| env::var("SAPA_DATA_DIR"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
         Ok(Self {
             mode,
             database_url,
@@ -266,6 +274,7 @@ impl AppConfig {
             google_drive_folder_id,
             google_service_account_json,
             google_workspace_impersonate_email,
+            cache_dir,
         })
     }
 }

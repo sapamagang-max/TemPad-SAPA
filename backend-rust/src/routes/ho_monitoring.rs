@@ -1,15 +1,22 @@
 use std::collections::{BTreeSet, HashMap};
+use std::convert::Infallible;
+use std::time::Duration;
 
 use axum::{
     extract::{Path, Query, State},
     http::{header, HeaderValue, StatusCode},
-    response::{IntoResponse, Response},
+    response::{
+        sse::{Event, KeepAlive, Sse},
+        IntoResponse, Response,
+    },
     Json,
 };
 use axum_extra::extract::cookie::CookieJar;
 use chrono::NaiveDate;
+use futures_core::Stream;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use tokio_stream::wrappers::BroadcastStream;
 use uuid::Uuid;
 
 use crate::{
@@ -22,8 +29,9 @@ use crate::{
     },
     routes::{ho_auth::normalize_preferences_json, AppState},
     ticket_cache::{
-        compute_ac_recap, compute_group_detail, compute_pic_recap, compute_special_requests,
-        compute_store_recap, compute_tickets_page, SpecialRequestKind, TicketFilter,
+        compute_group_detail, compute_monitoring_facets, compute_multi_day_ac_recap,
+        compute_multi_day_pic_recap, compute_multi_day_store_recap, compute_multi_day_tickets_page,
+        compute_special_requests, SpecialRequestKind, TicketFilter,
     },
 };
 
@@ -72,13 +80,35 @@ pub async fn init_data(
 pub struct MonitoringQuery {
     pub mode: Option<String>,
     pub tanggal: Option<String>,
+    #[serde(rename = "includeYesterday")]
+    pub include_yesterday: Option<String>,
+    #[serde(rename = "dateFrom")]
+    pub date_from: Option<String>,
+    #[serde(rename = "dateTo")]
+    pub date_to: Option<String>,
     pub tipe: Option<String>,
     pub jam: Option<String>,
     pub sla: Option<String>,
     pub status: Option<String>,
     pub pic: Option<String>,
+    pub region: Option<String>,
+    pub cabang: Option<String>,
+    #[serde(rename = "namaAm")]
+    pub nama_am: Option<String>,
+    #[serde(rename = "namaAc")]
+    pub nama_ac: Option<String>,
+    #[serde(rename = "shipDate")]
+    pub ship_date: Option<String>,
+    #[serde(rename = "orderType")]
+    pub order_type: Option<String>,
+    #[serde(rename = "statusPusat")]
+    pub status_pusat: Option<String>,
     pub source: Option<String>,
     pub q: Option<String>,
+    #[serde(rename = "sortBy")]
+    pub sort_by: Option<String>,
+    #[serde(rename = "sortDir")]
+    pub sort_dir: Option<String>,
     pub page: Option<i64>,
     #[serde(rename = "pageSize")]
     pub page_size: Option<i64>,
@@ -93,7 +123,83 @@ fn opt_filter(val: Option<&str>) -> Option<String> {
         .map(|s| s.to_string())
 }
 
-/// GET /api/monitoring/grouped?mode=ac|store — 100% komputasi RAM Rust (<1ms, nol RPC overload!)
+fn build_ticket_filter_from_query(q: &MonitoringQuery, hide_sampai: bool) -> TicketFilter {
+    TicketFilter {
+        tipe: opt_filter(q.tipe.as_deref()),
+        jam: opt_filter(q.jam.as_deref()),
+        sla: opt_filter(q.sla.as_deref()),
+        status: opt_filter(q.status.as_deref()),
+        pic: opt_filter(q.pic.as_deref()),
+        region: opt_filter(q.region.as_deref()),
+        cabang: opt_filter(q.cabang.as_deref()),
+        nama_am: opt_filter(q.nama_am.as_deref()),
+        nama_ac: opt_filter(q.nama_ac.as_deref()),
+        ship_date: opt_filter(q.ship_date.as_deref()),
+        order_type: opt_filter(q.order_type.as_deref()),
+        status_pusat: opt_filter(q.status_pusat.as_deref()),
+        source: q
+            .source
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("ALL")
+            .to_string(),
+        search: q
+            .q
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        hide_sampai_tujuan: hide_sampai,
+        sort_by: q
+            .sort_by
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        sort_dir: q
+            .sort_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+    }
+}
+
+/// Menentukan daftar tanggal (maks 14 hari) berdasarkan `tanggal`, `includeYesterday`, atau rentang `dateFrom..dateTo`.
+fn resolve_query_dates(q: &MonitoringQuery) -> (NaiveDate, Vec<NaiveDate>) {
+    let base = parse_date_or_today(q.tanggal.as_deref());
+    let from_opt = q
+        .date_from
+        .as_deref()
+        .and_then(|s| NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok());
+    let to_opt = q
+        .date_to
+        .as_deref()
+        .and_then(|s| NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok());
+
+    if let (Some(mut start), Some(mut end)) = (from_opt, to_opt) {
+        if start > end {
+            std::mem::swap(&mut start, &mut end);
+        }
+        let mut dates = Vec::new();
+        let mut cur = end;
+        while cur >= start && dates.len() < 14 {
+            dates.push(cur);
+            cur = shift_date(cur, -1);
+        }
+        return (end, dates);
+    }
+
+    if q.include_yesterday.as_deref() == Some("1") {
+        let yesterday = shift_date(base, -1);
+        return (base, vec![base, yesterday]);
+    }
+
+    (base, vec![base])
+}
+
+/// GET /api/monitoring/grouped?mode=ac|store — 100% komputasi RAM Rust (<1ms, mendukung multi-hari & filter lengkap!)
 pub async fn grouped(
     State(state): State<AppState>,
     jar: CookieJar,
@@ -106,59 +212,57 @@ pub async fn grouped(
     } else {
         "ac"
     };
-    let tanggal = parse_date_or_today(q.tanggal.as_deref());
+    let (primary_date, dates) = resolve_query_dates(&q);
     let fresh = q.fresh.as_deref() == Some("1");
     let hide_sampai = q.hide_sampai_tujuan.as_deref() == Some("1");
-
-    let filter = TicketFilter {
-        tipe: opt_filter(q.tipe.as_deref()),
-        jam: opt_filter(q.jam.as_deref()),
-        sla: opt_filter(q.sla.as_deref()),
-        status: opt_filter(q.status.as_deref()),
-        pic: opt_filter(q.pic.as_deref()),
-        source: "ALL".to_string(),
-        search: q
-            .q
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string),
-        hide_sampai_tujuan: hide_sampai,
-    };
+    let filter = build_ticket_filter_from_query(&q, hide_sampai);
 
     let page = q.page.unwrap_or(1).max(1);
     let page_size = match q.page_size {
+        Some(100) => 100,
         Some(50) => 50,
         _ => 25,
     };
 
-    let day = state
+    let days = state
         .tickets
-        .get_day(&state.pool, tanggal, fresh)
+        .get_days(&state.pool, &dates, fresh)
         .await
         .map_err(|e| HoError::internal("memuat data monitoring", e))?;
 
-    let recap = compute_pic_recap(
-        &day,
+    let recap = compute_multi_day_pic_recap(
+        &days,
         filter.tipe.as_deref(),
         filter.jam.as_deref(),
         hide_sampai,
     );
+    let facets = compute_monitoring_facets(&days, &filter);
+    let available_dates = state.tickets.available_dates(&state.pool).await;
 
     let (rows_json, total_count): (Vec<Value>, i64) = if mode == "store" {
-        let (rows, total) = compute_store_recap(&day, &filter, page, page_size);
+        let (rows, total) = compute_multi_day_store_recap(&days, &filter, page, page_size);
         (rows.into_iter().map(|r| json!(r)).collect(), total)
     } else {
-        let (rows, total) = compute_ac_recap(&day, &filter, page, page_size);
+        let (rows, total) = compute_multi_day_ac_recap(&days, &filter, page, page_size);
         (rows.into_iter().map(|r| json!(r)).collect(), total)
     };
 
     let total_pages = ((total_count + page_size - 1) / page_size).max(1);
-    let latest_available_date = if day.tickets.is_empty() {
-        state.tickets.latest_available_date(&state.pool, tanggal).await
+    let all_empty = days.iter().all(|d| d.tickets.is_empty());
+    let latest_available_date = if all_empty {
+        state
+            .tickets
+            .latest_available_date(&state.pool, primary_date)
+            .await
     } else {
         None
     };
+    let latest_pull_jam = days.first().and_then(|d| d.latest_pull_jam.clone());
+    let last_updated_at = days
+        .iter()
+        .filter_map(|d| d.max_updated_at)
+        .max()
+        .map(|ts| ts.to_rfc3339());
 
     Ok(Json(json!({
         "ok": true,
@@ -169,8 +273,11 @@ pub async fn grouped(
         "pageSize": page_size,
         "totalPages": total_pages,
         "recap": recap,
+        "facets": facets,
+        "availableDates": available_dates,
         "latestAvailableDate": latest_available_date,
-        "latestPullJam": day.latest_pull_jam,
+        "latestPullJam": latest_pull_jam,
+        "lastUpdatedAt": last_updated_at,
     })))
 }
 
@@ -217,6 +324,7 @@ pub async fn group_detail(
         source: "ALL".to_string(),
         search: None,
         hide_sampai_tujuan: hide_sampai,
+        ..Default::default()
     };
 
     let cabang = q.cabang.as_deref().unwrap_or("").trim();
@@ -242,7 +350,7 @@ pub async fn group_detail(
     })))
 }
 
-/// GET /api/tickets — 100% RAM Rust dengan filter sumber TemPad penuh (tanpa batas 5.000 baris!)
+/// GET /api/tickets — 100% RAM Rust dengan filter Spreadsheet penuh, multi-hari, sort A–Z, & cascading facets!
 pub async fn list_tickets(
     State(state): State<AppState>,
     jar: CookieJar,
@@ -250,57 +358,49 @@ pub async fn list_tickets(
 ) -> Result<Json<Value>, HoError> {
     let _session = require_ho_session(&jar, &state.config.ho_auth_secret)?;
 
-    let tanggal = parse_date_or_today(q.tanggal.as_deref());
+    let (primary_date, dates) = resolve_query_dates(&q);
     let fresh = q.fresh.as_deref() == Some("1");
     let hide_sampai = q.hide_sampai_tujuan.as_deref() == Some("1");
-
-    let filter = TicketFilter {
-        tipe: opt_filter(q.tipe.as_deref()),
-        jam: opt_filter(q.jam.as_deref()),
-        sla: opt_filter(q.sla.as_deref()),
-        status: opt_filter(q.status.as_deref()),
-        pic: opt_filter(q.pic.as_deref()),
-        source: q
-            .source
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("ALL")
-            .to_string(),
-        search: q
-            .q
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string),
-        hide_sampai_tujuan: hide_sampai,
-    };
+    let filter = build_ticket_filter_from_query(&q, hide_sampai);
 
     let page = q.page.unwrap_or(1).max(1);
     let page_size = match q.page_size {
+        Some(100) => 100,
         Some(50) => 50,
         _ => 25,
     };
 
-    let day = state
+    let days = state
         .tickets
-        .get_day(&state.pool, tanggal, fresh)
+        .get_days(&state.pool, &dates, fresh)
         .await
         .map_err(|e| HoError::internal("memuat daftar pesanan monitoring", e))?;
 
-    let recap = compute_pic_recap(
-        &day,
+    let recap = compute_multi_day_pic_recap(
+        &days,
         filter.tipe.as_deref(),
         filter.jam.as_deref(),
         hide_sampai,
     );
-    let (tickets, total_count) = compute_tickets_page(&day, &filter, page, page_size);
+    let facets = compute_monitoring_facets(&days, &filter);
+    let available_dates = state.tickets.available_dates(&state.pool).await;
+    let (tickets, total_count) = compute_multi_day_tickets_page(&days, &filter, page, page_size);
     let total_pages = ((total_count + page_size - 1) / page_size).max(1);
-    let latest_available_date = if day.tickets.is_empty() {
-        state.tickets.latest_available_date(&state.pool, tanggal).await
+    let all_empty = days.iter().all(|d| d.tickets.is_empty());
+    let latest_available_date = if all_empty {
+        state
+            .tickets
+            .latest_available_date(&state.pool, primary_date)
+            .await
     } else {
         None
     };
+    let latest_pull_jam = days.first().and_then(|d| d.latest_pull_jam.clone());
+    let last_updated_at = days
+        .iter()
+        .filter_map(|d| d.max_updated_at)
+        .max()
+        .map(|ts| ts.to_rfc3339());
 
     Ok(Json(json!({
         "ok": true,
@@ -310,9 +410,45 @@ pub async fn list_tickets(
         "pageSize": page_size,
         "totalPages": total_pages,
         "recap": recap,
+        "facets": facets,
+        "availableDates": available_dates,
+        "dates": dates.iter().map(|d| d.format("%Y-%m-%d").to_string()).collect::<Vec<_>>(),
         "latestAvailableDate": latest_available_date,
-        "latestPullJam": day.latest_pull_jam,
+        "latestPullJam": latest_pull_jam,
+        "lastUpdatedAt": last_updated_at,
     })))
+}
+
+/// GET /api/monitoring/dates — daftar 30 tanggal terakhir yang memiliki data (untuk navigasi data lama)
+pub async fn list_available_dates(
+    State(state): State<AppState>,
+    jar: CookieJar,
+) -> Result<Json<Value>, HoError> {
+    let _session = require_ho_session(&jar, &state.config.ho_auth_secret)?;
+    let dates = state.tickets.available_dates(&state.pool).await;
+    Ok(Json(json!({ "ok": true, "dates": dates })))
+}
+
+/// GET /api/events/stream — Server-Sent Events (SSE) real-time push antar semua PIC (zero polling ke Supabase!)
+pub async fn events_stream(
+    State(state): State<AppState>,
+    jar: CookieJar,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, HoError> {
+    let _session = require_ho_session(&jar, &state.config.ho_auth_secret)?;
+    let rx = state.tickets.subscribe_events();
+
+    let stream = tokio_stream::StreamExt::filter_map(BroadcastStream::new(rx), |msg| match msg {
+        Ok(payload) => Some(Ok(Event::default().event("update").data(payload))),
+        Err(_) => Some(Ok(Event::default()
+            .event("update")
+            .data(r#"{"type":"resync","tanggal":"ALL"}"#))),
+    });
+
+    Ok(Sse::new(stream).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(20))
+            .text("ping"),
+    ))
 }
 
 /// GET /api/tickets/{id} — detail tiket + kontak live RAM + riwayat audit `tempad_submission_logs`!

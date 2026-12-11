@@ -140,7 +140,7 @@ async fn main() {
 
     let pool = DbPool::new(raw_pool);
     let cache = MasterCache::new();
-    let tickets = TicketDayCache::new();
+    let tickets = TicketDayCache::with_cache_dir(config.cache_dir.as_deref());
     let gdrive_client = gdrive::GoogleDriveClient::from_config(&config);
 
     // Pastikan tabel bukti otorisasi siap di background tanpa memblokir startup

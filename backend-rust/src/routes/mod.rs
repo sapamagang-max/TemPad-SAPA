@@ -101,7 +101,9 @@ pub fn ho_router(state: AppState) -> Router {
         // Proxy aman pratinjau foto bukti Google Drive
         .route("/proofs/image/{file_id}", get(ho_monitoring::get_proof_image))
         // Monitoring & Tickets (100% RAM Rust <1ms)
+        .route("/events/stream", get(ho_monitoring::events_stream))
         .route("/monitoring/init", get(ho_monitoring::init_data))
+        .route("/monitoring/dates", get(ho_monitoring::list_available_dates))
         .route("/monitoring/grouped", get(ho_monitoring::grouped))
         .route("/monitoring/group-detail", get(ho_monitoring::group_detail))
         .route("/tickets", get(ho_monitoring::list_tickets))
