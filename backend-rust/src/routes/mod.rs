@@ -197,6 +197,10 @@ pub fn tempad_router(state: AppState) -> Router {
 
     Router::new()
         .nest("/api", api)
+        .route("/toko/{kode}", get(tempad::direct_toko_link))
+        .route("/toko/{kode}/", get(tempad::direct_toko_link))
+        .route("/ac-am/{slug}", get(tempad::direct_ac_am_link))
+        .route("/ac-am/{slug}/", get(tempad::direct_ac_am_link))
         .fallback_service(build_static_service(&static_dir))
         .layer(middleware::from_fn(apply_cache_headers))
         .layer(CompressionLayer::new())

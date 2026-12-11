@@ -34,42 +34,62 @@ export function AcStoreSummaryList({
 }: AcStoreSummaryListProps) {
   if (viewMode === "TABLE") {
     return (
-      <div className="max-h-[70vh] overflow-auto border-b border-slate-300 bg-white">
-        <table className="w-full min-w-[860px] border-collapse text-left text-[13px]">
+      <div
+        tabIndex={0}
+        role="region"
+        aria-label="Rekap Toko dan WhatsApp"
+        className="sheet-grid-container max-h-[68vh] overflow-auto bg-white focus:outline-none"
+      >
+        <table className="w-full min-w-[840px] border-separate border-spacing-0 text-left text-[13px]">
+          <caption className="sr-only">Rekap Pendingan Per Toko</caption>
           <thead className="sticky top-0 z-10">
-            <tr className="border-b border-slate-300 bg-[#F1F5F9] text-center text-[11px] font-semibold text-slate-500 select-none">
-              <th className="w-10 border-r border-slate-300 py-1" />
-              <th className="border-r border-slate-300 py-1">A</th>
-              <th className="border-r border-slate-300 py-1">B</th>
-              <th className="border-r border-slate-300 py-1">C</th>
-              <th className="border-r border-slate-300 py-1">D</th>
-              <th className="border-r border-slate-300 py-1">E</th>
-              <th className="border-r border-slate-300 py-1">F</th>
-              <th className="py-1">G</th>
+            <tr className="bg-[#F1F5F9] text-center text-[11px] font-semibold text-slate-500 select-none">
+              <th scope="col" className="w-11 border-b border-r border-slate-300 py-1" />
+              <th scope="col" className="border-b border-r border-slate-300 py-1">A</th>
+              <th scope="col" className="border-b border-r border-slate-300 py-1">B</th>
+              <th scope="col" className="border-b border-r border-slate-300 py-1">C</th>
+              <th scope="col" className="border-b border-r border-slate-300 py-1">D</th>
+              <th scope="col" className="border-b border-r border-slate-300 py-1">E</th>
+              <th scope="col" className="border-b border-r border-slate-300 py-1">F</th>
+              <th scope="col" className="border-b border-slate-300 py-1">G</th>
             </tr>
-            <tr className="border-b border-slate-400 bg-slate-900 text-xs font-bold uppercase text-white">
-              <th className="w-10 border-r border-slate-300 bg-[#F1F5F9] p-2 text-center text-slate-500">
+            <tr className="bg-slate-900 text-[11px] font-bold uppercase tracking-wide text-white">
+              <th
+                scope="col"
+                className="w-11 border-b border-r border-slate-300 bg-[#F1F5F9] py-2 text-center text-slate-500"
+              >
                 1
               </th>
-              <th className="border-r border-slate-700 px-3 py-2">
+              <th scope="col" className="border-b border-r border-slate-700 px-3 py-2">
                 Kode &amp; Nama Toko
               </th>
-              <th className="w-28 border-r border-slate-700 px-3 py-2 text-center">
-                Belum Diisi
+              <th
+                scope="col"
+                className="w-24 border-b border-r border-slate-700 px-2.5 py-2 text-center"
+              >
+                Belum
               </th>
-              <th className="w-28 border-r border-slate-700 px-3 py-2 text-center">
-                Sudah Diisi
+              <th
+                scope="col"
+                className="w-24 border-b border-r border-slate-700 px-2.5 py-2 text-center"
+              >
+                Diisi
               </th>
-              <th className="w-24 border-r border-slate-700 px-3 py-2 text-center">
+              <th
+                scope="col"
+                className="w-20 border-b border-r border-slate-700 px-2.5 py-2 text-center"
+              >
                 Total
               </th>
-              <th className="w-40 border-r border-slate-700 px-3 py-2">
-                Tertunda Terlama
+              <th scope="col" className="w-36 border-b border-r border-slate-700 px-3 py-2">
+                SLA Terlama
               </th>
-              <th className="min-w-[160px] border-r border-slate-700 px-3 py-2">
+              <th scope="col" className="min-w-[150px] border-b border-r border-slate-700 px-3 py-2">
                 Update Terakhir
               </th>
-              <th className="w-56 px-3 py-2 text-center">Aksi</th>
+              <th scope="col" className="w-48 border-b border-slate-700 px-3 py-2 text-center">
+                Aksi
+              </th>
             </tr>
           </thead>
           <tbody>
@@ -79,18 +99,23 @@ export function AcStoreSummaryList({
                 <tr
                   key={store.kode_toko}
                   onClick={() => onOpenStoreOrders(store.kode_toko)}
-                  className="cursor-pointer border-b border-slate-200 bg-white hover:bg-emerald-50/50"
+                  className={`cursor-pointer transition-colors hover:bg-emerald-50/50 ${
+                    idx % 2 === 1 ? "bg-slate-50/45" : "bg-white"
+                  }`}
                 >
-                  <td className="border-r border-slate-300 bg-[#F8FAFC] p-2 text-center text-xs font-semibold text-slate-500 select-none">
+                  <th
+                    scope="row"
+                    className="border-b border-r border-slate-300 bg-[#F8FAFC] py-2 text-center text-xs font-semibold text-slate-500 select-none"
+                  >
                     {idx + 2}
-                  </td>
-                  <td className="border-r border-slate-200 px-3 py-2">
+                  </th>
+                  <td className="border-b border-r border-slate-200 px-3 py-2">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="font-mono font-bold text-[#107C41]">
                         {store.kode_toko}
                       </span>
                       {store.tipe_toko && (
-                        <span className="rounded border border-slate-300 bg-slate-100 px-1.5 py-0.5 text-[10px] font-bold text-slate-700">
+                        <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-bold text-slate-700">
                           {store.tipe_toko}
                         </span>
                       )}
@@ -99,27 +124,27 @@ export function AcStoreSummaryList({
                       </span>
                     </div>
                   </td>
-                  <td className="border-r border-slate-200 px-3 py-2 text-center">
+                  <td className="border-b border-r border-slate-200 px-2.5 py-2 text-center">
                     <span
                       className={`inline-flex min-w-[2rem] justify-center rounded-full px-2 py-0.5 text-xs font-bold ${
                         store.belum_diisi > 0
                           ? "bg-red-100 text-red-800"
-                          : "bg-slate-100 text-slate-600"
+                          : "bg-slate-100 text-slate-500"
                       }`}
                     >
                       {store.belum_diisi}
                     </span>
                   </td>
-                  <td className="border-r border-slate-200 px-3 py-2 text-center font-bold text-[#107C41]">
+                  <td className="border-b border-r border-slate-200 px-2.5 py-2 text-center font-bold text-[#107C41]">
                     {store.dalam_proses + store.selesai}
                   </td>
-                  <td className="border-r border-slate-200 px-3 py-2 text-center font-bold text-slate-900">
+                  <td className="border-b border-r border-slate-200 px-2.5 py-2 text-center font-bold text-slate-900">
                     {store.total_active}
                   </td>
-                  <td className="border-r border-slate-200 px-3 py-2">
-                    {store.max_sla ? <SlaBadge sla={store.max_sla} /> : "-"}
+                  <td className="border-b border-r border-slate-200 px-3 py-2">
+                    {store.max_sla ? <SlaBadge sla={store.max_sla} /> : "—"}
                   </td>
-                  <td className="border-r border-slate-200 px-3 py-2 text-xs text-slate-600">
+                  <td className="border-b border-r border-slate-200 px-3 py-2 text-xs text-slate-600">
                     {store.last_updated_by ? (
                       <span className="font-semibold text-slate-800">
                         {store.last_updated_by}
@@ -127,21 +152,21 @@ export function AcStoreSummaryList({
                     ) : store.latest_jam ? (
                       <span>Tarikan {store.latest_jam}</span>
                     ) : (
-                      "-"
+                      "—"
                     )}
                   </td>
                   <td
-                    className="p-2"
+                    className="border-b border-slate-200 p-1.5"
                     onClick={(e) => e.stopPropagation()}
                   >
-                    <div className="flex items-center justify-center gap-2">
+                    <div className="flex items-center justify-center gap-1.5">
                       <button
                         type="button"
                         onClick={() => onOpenStoreOrders(store.kode_toko)}
-                        className="inline-flex items-center gap-1 rounded bg-[#107C41] px-2.5 py-1 text-xs font-bold text-white hover:bg-[#0B5A30]"
+                        className="inline-flex h-7 items-center gap-1 rounded-md bg-[#107C41] px-2.5 text-xs font-bold text-white hover:bg-[#0B5A30]"
                       >
-                        <span>Lihat ({store.total_active})</span>
-                        <ArrowRight className="h-3.5 w-3.5" />
+                        <span>Sheet ({store.total_active})</span>
+                        <ArrowRight className="h-3 w-3" aria-hidden="true" />
                       </button>
 
                       {waUrl && (
@@ -149,9 +174,9 @@ export function AcStoreSummaryList({
                           href={waUrl}
                           target="_blank"
                           rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 rounded border border-emerald-600 bg-emerald-50 px-2.5 py-1 text-xs font-bold text-[#107C41] hover:bg-emerald-100"
+                          className="inline-flex h-7 items-center gap-1 rounded-md border border-emerald-600 bg-emerald-50 px-2.5 text-xs font-bold text-[#107C41] hover:bg-emerald-100"
                         >
-                          <MessageCircle className="h-3.5 w-3.5" />
+                          <MessageCircle className="h-3 w-3" aria-hidden="true" />
                           <span>WA</span>
                         </a>
                       )}
@@ -173,22 +198,22 @@ export function AcStoreSummaryList({
         return (
           <article
             key={store.kode_toko}
-            className="rounded-lg border border-slate-300 bg-white p-4 shadow-xs"
+            className="rounded-xl border border-slate-200 bg-white p-3.5 shadow-2xs"
           >
             <div className="flex items-start justify-between gap-3">
               <div>
-                <div className="flex flex-wrap items-center gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
                   <span className="inline-flex items-center gap-1 rounded bg-[#107C41] px-2 py-0.5 font-mono text-xs font-bold text-white">
-                    <Store className="h-3 w-3" />
+                    <Store className="h-3 w-3" aria-hidden="true" />
                     {store.kode_toko}
                   </span>
                   {store.tipe_toko && (
-                    <span className="rounded border border-slate-300 bg-slate-100 px-2 py-0.5 text-xs font-bold text-slate-700">
+                    <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-bold text-slate-700">
                       {store.tipe_toko}
                     </span>
                   )}
                 </div>
-                <h3 className="mt-1.5 text-base font-bold text-slate-900">
+                <h3 className="mt-1 text-sm font-bold text-slate-900">
                   {store.nama_toko}
                 </h3>
               </div>
@@ -196,45 +221,14 @@ export function AcStoreSummaryList({
               {store.max_sla && <SlaBadge sla={store.max_sla} />}
             </div>
 
-            <div className="mt-3 grid grid-cols-3 gap-2 text-center">
-              <div className="rounded border border-slate-200 bg-slate-50 p-2">
-                <p className="text-[11px] font-semibold uppercase text-slate-500">
-                  Belum Diisi
-                </p>
-                <p
-                  className={`text-lg font-bold ${
-                    store.belum_diisi > 0 ? "text-red-600" : "text-slate-900"
-                  }`}
-                >
-                  {store.belum_diisi}
-                </p>
-              </div>
-              <div className="rounded border border-slate-200 bg-slate-50 p-2">
-                <p className="text-[11px] font-semibold uppercase text-slate-500">
-                  Sudah Diisi
-                </p>
-                <p className="text-lg font-bold text-[#107C41]">
-                  {store.dalam_proses + store.selesai}
-                </p>
-              </div>
-              <div className="rounded border border-slate-200 bg-slate-50 p-2">
-                <p className="text-[11px] font-semibold uppercase text-slate-500">
-                  Total Order
-                </p>
-                <p className="text-lg font-bold text-[#1A73E8]">
-                  {store.total_active}
-                </p>
-              </div>
-            </div>
-
             <div className="mt-3 flex flex-wrap gap-2">
               <button
                 type="button"
                 onClick={() => onOpenStoreOrders(store.kode_toko)}
-                className="flex flex-1 items-center justify-center gap-2 rounded-lg bg-[#107C41] px-4 py-2 text-sm font-bold text-white hover:bg-[#0B5A30]"
+                className="flex min-h-[42px] flex-1 items-center justify-center gap-1.5 rounded-xl bg-[#107C41] px-4 text-xs font-bold text-white"
               >
-                <span>Lihat &amp; Isi Order ({store.total_active})</span>
-                <ArrowRight className="h-4 w-4" />
+                <span>Lihat Order ({store.total_active})</span>
+                <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
               </button>
 
               {waUrl && (
@@ -242,9 +236,9 @@ export function AcStoreSummaryList({
                   href={waUrl}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-emerald-600 bg-emerald-50 px-4 py-2 text-sm font-bold text-[#107C41] hover:bg-emerald-100"
+                  className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl border border-emerald-600 bg-emerald-50 px-4 text-xs font-bold text-[#107C41]"
                 >
-                  <MessageCircle className="h-4 w-4" />
+                  <MessageCircle className="h-3.5 w-3.5" aria-hidden="true" />
                   <span>WA Toko</span>
                 </a>
               )}

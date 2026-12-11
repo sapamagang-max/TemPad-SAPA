@@ -1,7 +1,6 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { useRouter } from "next/navigation";
 import { AcAmWorkspace } from "@/components/AcAmWorkspace";
 import { AppShell } from "@/components/AppShell";
 import { getWibTodayDate } from "@/lib/date";
@@ -10,6 +9,7 @@ import {
   readDeviceCache,
   writeDeviceCache,
 } from "@/lib/device-cache";
+import { saveRecentSelection } from "@/lib/direct-link";
 import type { BranchPicInfo, SupervisorSession } from "@/types/database";
 
 interface CachedSupervisorMe {
@@ -22,33 +22,39 @@ const ME_CACHE_KEY = "tempad:me:acam";
 const ME_CACHE_TTL_MS = 10 * 60 * 1000;
 
 export default function AcAmPage() {
-  const router = useRouter();
   const [payload, setPayload] = useState<CachedSupervisorMe | null>(null);
 
   useEffect(() => {
     let cancelled = false;
+    const viaLink =
+      typeof window !== "undefined" &&
+      new URLSearchParams(window.location.search).get("via") === "link";
 
     void Promise.resolve().then(() => {
       if (cancelled) return;
-      const cached = readDeviceCache<CachedSupervisorMe>(
-        ME_CACHE_KEY,
-        ME_CACHE_TTL_MS
-      );
-      if (
-        cached?.session &&
-        (cached.session.role === "AC" || cached.session.role === "AM")
-      ) {
-        setPayload({
-          ...cached,
-          todayWib: getWibTodayDate(),
-        });
+      if (!viaLink) {
+        const cached = readDeviceCache<CachedSupervisorMe>(
+          ME_CACHE_KEY,
+          ME_CACHE_TTL_MS
+        );
+        if (
+          cached?.session &&
+          (cached.session.role === "AC" || cached.session.role === "AM")
+        ) {
+          setPayload({
+            ...cached,
+            todayWib: getWibTodayDate(),
+          });
+        }
+      } else {
+        clearDeviceCacheByPrefix("tempad:me");
       }
 
       fetch("/api/auth/me", { cache: "no-store" })
         .then(async (res) => {
           if (res.status === 401) {
             clearDeviceCacheByPrefix("tempad:me");
-            router.replace("/");
+            window.location.replace("/");
             return null;
           }
           return res.json();
@@ -57,20 +63,34 @@ export default function AcAmPage() {
           if (cancelled || !data) return;
           if (!data.ok || !data.session) {
             clearDeviceCacheByPrefix("tempad:me");
-            router.replace("/");
+            window.location.replace("/");
             return;
           }
           if (data.session.role === "TOKO") {
-            router.replace("/toko");
+            window.location.replace("/toko/");
             return;
           }
+          const supSession = data.session as SupervisorSession;
           const nextPayload: CachedSupervisorMe = {
-            session: data.session as SupervisorSession,
+            session: supSession,
             branchInfo: (data.branchInfo ?? null) as BranchPicInfo | null,
             todayWib: data.todayWib || getWibTodayDate(),
           };
           setPayload(nextPayload);
           writeDeviceCache<CachedSupervisorMe>(ME_CACHE_KEY, nextPayload);
+
+          // Catat otomatis ke Riwayat Terakhir Dibuka (termasuk saat masuk lewat link WA)
+          saveRecentSelection({
+            type: supSession.role,
+            label: `${supSession.role} • ${supSession.supervisor_name}`,
+            sublabel: `Cabang ${supSession.cabang}`,
+            cabang: supSession.cabang,
+            supervisor_name: supSession.supervisor_name,
+          });
+
+          if (viaLink && typeof window !== "undefined") {
+            window.history.replaceState({}, "", "/ac-am/");
+          }
         })
         .catch(() => {
           // Gunakan cache jika sedang offline sebentar
@@ -80,13 +100,13 @@ export default function AcAmPage() {
     return () => {
       cancelled = true;
     };
-  }, [router]);
+  }, []);
 
   if (!payload) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-[#F3F4F6] p-6">
+      <div className="flex min-h-dvh items-center justify-center bg-[#F1F5F9] p-6">
         <div className="rounded-2xl border border-slate-200 bg-white px-6 py-4 text-sm font-bold text-slate-700 shadow-xs">
-          Memuat data supervisi AC/AM...
+          Memuat spreadsheet supervisi AC/AM...
         </div>
       </div>
     );

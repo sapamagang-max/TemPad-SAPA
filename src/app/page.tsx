@@ -1,41 +1,47 @@
 import { Suspense } from "react";
-import { ClipboardCheck } from "lucide-react";
+import { Layers } from "lucide-react";
 import { RoleEntrySelector } from "@/components/RoleEntrySelector";
 
 export default function HomePage() {
   return (
-    <div className="flex min-h-screen flex-col bg-[#F1F5F9] text-slate-900">
-      <header className="border-b border-slate-200 bg-white">
-        <div className="mx-auto flex w-full max-w-2xl items-center gap-3 px-4 py-3.5">
-          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#00529B] text-white shadow-xs">
-            <ClipboardCheck className="h-5 w-5" />
+    <div className="relative flex min-h-dvh flex-col bg-gradient-to-b from-slate-50 via-[#F8FAFC] to-blue-50/50 text-slate-900">
+      {/* Subtle Top Brand Accent */}
+      <div className="h-1 w-full bg-gradient-to-r from-[#00529B] via-[#107C41] to-[#FFD100]" />
+
+      <header className="sticky top-0 z-20 border-b border-slate-200/70 bg-white/85 backdrop-blur-md">
+        <div className="mx-auto flex w-full max-w-xl items-center justify-between gap-3 px-4 py-3">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-[#00529B] to-[#0B63B8] text-white shadow-sm shadow-blue-900/15">
+              <Layers className="h-4.5 w-4.5" aria-hidden="true" />
+            </div>
+            <div className="min-w-0">
+              <h1 className="text-sm font-extrabold tracking-tight text-slate-900 sm:text-base">
+                TemPad-SAPA
+              </h1>
+              <p className="text-[11px] font-medium text-slate-500">
+                Portal Laporan Lapangan
+              </p>
+            </div>
           </div>
-          <div className="min-w-0">
-            <h1 className="text-base font-extrabold tracking-tight text-slate-900 sm:text-lg">
-              TemPad-SAPA
-            </h1>
-            <p className="truncate text-xs text-slate-500">
-              Laporan Pendingan Toko &amp; AC/AM • Sinkron SistemSAPA HO
-            </p>
-          </div>
+
+          <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-emerald-200/80 bg-emerald-50/90 px-2.5 py-1 text-[11px] font-bold text-emerald-700">
+            <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+            Live HO
+          </span>
         </div>
       </header>
 
-      <main className="mx-auto w-full max-w-2xl flex-1 px-3.5 py-4 sm:px-4 sm:py-6">
+      <main className="mx-auto flex w-full max-w-xl flex-1 flex-col px-4 pt-5 pb-10 sm:pt-8">
         <Suspense
           fallback={
-            <div className="rounded-2xl border border-slate-200 bg-white p-6 text-center text-sm font-semibold text-slate-600">
-              Menyiapkan halaman...
+            <div className="rounded-2xl border border-slate-200/80 bg-white p-6 text-center text-sm font-semibold text-slate-500 shadow-xs">
+              Menyiapkan portal...
             </div>
           }
         >
           <RoleEntrySelector />
         </Suspense>
       </main>
-
-      <footer className="border-t border-slate-200 bg-white px-4 py-2.5 text-center text-[11px] text-slate-500">
-        Terhubung langsung dengan database SistemSAPA Pusat
-      </footer>
     </div>
   );
 }

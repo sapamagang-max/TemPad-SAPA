@@ -3,15 +3,23 @@
 import { useState, type ReactNode } from "react";
 import { useRouter } from "next/navigation";
 import {
-  FileSpreadsheet,
   ArrowLeftRight,
-  Phone,
+  Check,
   Clock,
-  ShieldCheck,
+  FileSpreadsheet,
+  Link2,
   Loader2,
+  Phone,
+  ShieldCheck,
   Store,
+  X,
 } from "lucide-react";
 import { clearDeviceCacheByPrefix } from "@/lib/device-cache";
+import {
+  buildFullDirectUrl,
+  buildSupervisorDirectPath,
+  buildTokoDirectPath,
+} from "@/lib/direct-link";
 import type { BranchPicInfo, TempadSession } from "@/types/database";
 
 interface AppShellProps {
@@ -23,6 +31,8 @@ interface AppShellProps {
 export function AppShell({ session, branchInfo, children }: AppShellProps) {
   const router = useRouter();
   const [switching, setSwitching] = useState(false);
+  const [showPicInfo, setShowPicInfo] = useState(false);
+  const [copiedDirectLink, setCopiedDirectLink] = useState(false);
 
   async function handleSwitchRole() {
     setSwitching(true);
@@ -34,131 +44,180 @@ export function AppShell({ session, branchInfo, children }: AppShellProps) {
     }
   }
 
+  const directPath =
+    session.role === "TOKO"
+      ? buildTokoDirectPath(session.kode_toko)
+      : buildSupervisorDirectPath(session.role, session.supervisor_name);
+
+  function handleCopyDirectLink() {
+    const fullUrl = buildFullDirectUrl(directPath);
+    navigator.clipboard?.writeText(fullUrl).catch(() => {});
+    setCopiedDirectLink(true);
+    setTimeout(() => setCopiedDirectLink(false), 1600);
+  }
+
   const picDisplayName =
     branchInfo?.pic_contact?.nama_panggilan ||
     branchInfo?.pic_contact?.nama ||
     branchInfo?.pic_name ||
     null;
 
-  const isToko = session.role === "TOKO";
-
-  if (isToko) {
+  if (session.role === "TOKO") {
     return (
-      <div className="flex min-h-screen flex-col bg-[#F1F5F9] text-slate-900">
-        {/* Compact Sticky Mobile App Bar Khusus Anak Toko */}
-        <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur-sm">
-          <div className="mx-auto flex w-full max-w-lg items-center justify-between gap-2.5 px-3.5 py-2.5">
+      <div className="flex min-h-dvh flex-col bg-[#F4F6F9] text-slate-900">
+        {/* Compact Single-Row Mobile Header */}
+        <header className="sticky top-0 z-30 border-b border-slate-200/90 bg-white/95 backdrop-blur-md">
+          <div className="mx-auto flex w-full max-w-lg items-center justify-between gap-2 px-3.5 py-2.5">
             <div className="flex min-w-0 items-center gap-2.5">
-              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#00529B] text-white">
-                <Store className="h-4.5 w-4.5" />
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#00529B] text-white shadow-2xs">
+                <Store className="h-4.5 w-4.5" aria-hidden="true" />
               </div>
               <div className="min-w-0">
                 <div className="flex items-center gap-1.5">
-                  <span className="rounded-md bg-[#00529B]/10 px-1.5 py-0.5 font-mono text-xs font-extrabold text-[#00529B]">
+                  <span className="rounded bg-[#00529B]/10 px-1.5 py-0.5 font-mono text-[11px] font-extrabold text-[#00529B]">
                     {session.kode_toko}
                   </span>
-                  <span className="truncate text-xs font-medium text-slate-400">
+                  <span className="truncate text-[11px] font-medium text-slate-400">
                     {session.cabang}
                   </span>
                 </div>
-                <p className="truncate text-sm font-bold text-slate-900">
+                <p className="truncate text-sm font-bold leading-tight text-slate-900">
                   {session.nama_toko}
                 </p>
               </div>
             </div>
 
-            <button
-              type="button"
-              onClick={handleSwitchRole}
-              disabled={switching}
-              className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs font-bold text-slate-700 transition hover:bg-slate-100 active:scale-95 disabled:opacity-60"
-            >
-              {switching ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <ArrowLeftRight className="h-3.5 w-3.5" />
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                onClick={handleCopyDirectLink}
+                title={`Salin link khusus toko (${directPath})`}
+                aria-label="Salin link khusus toko"
+                className={`inline-flex h-9 w-9 items-center justify-center rounded-xl border transition active:scale-95 ${
+                  copiedDirectLink
+                    ? "border-emerald-300 bg-emerald-50 text-emerald-700"
+                    : "border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100"
+                }`}
+              >
+                {copiedDirectLink ? (
+                  <Check className="h-4 w-4" aria-hidden="true" />
+                ) : (
+                  <Link2 className="h-4 w-4" aria-hidden="true" />
+                )}
+              </button>
+
+              {picDisplayName && (
+                <button
+                  type="button"
+                  onClick={() => setShowPicInfo((v) => !v)}
+                  aria-expanded={showPicInfo}
+                  aria-label="Info PIC HO"
+                  className={`inline-flex h-9 items-center gap-1 rounded-xl border px-2 text-xs font-bold transition active:scale-95 ${
+                    showPicInfo
+                      ? "border-emerald-300 bg-emerald-50 text-emerald-800"
+                      : "border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100"
+                  }`}
+                >
+                  <ShieldCheck className="h-3.5 w-3.5 text-[#107C41]" aria-hidden="true" />
+                  <span className="max-w-[58px] truncate">{picDisplayName}</span>
+                </button>
               )}
-              <span>Ganti</span>
-            </button>
+
+              <button
+                type="button"
+                onClick={handleSwitchRole}
+                disabled={switching}
+                aria-label="Ganti Toko atau Akun"
+                className="inline-flex h-9 items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 text-xs font-bold text-slate-700 transition hover:bg-slate-50 active:scale-95 disabled:opacity-60"
+              >
+                {switching ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                ) : (
+                  <ArrowLeftRight className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+                <span>Ganti</span>
+              </button>
+            </div>
           </div>
 
-          {picDisplayName && (
-            <div className="border-t border-slate-100 bg-slate-50/90 px-3.5 py-1.5">
-              <div className="mx-auto flex w-full max-w-lg flex-wrap items-center justify-between gap-x-3 gap-y-0.5 text-[11px] text-slate-600">
-                <span className="inline-flex items-center gap-1 font-semibold text-slate-700">
-                  <ShieldCheck className="h-3.5 w-3.5 text-[#107C41]" />
-                  PIC HO: {picDisplayName}
-                </span>
-                <div className="flex items-center gap-2.5 text-slate-500">
+          {showPicInfo && picDisplayName && (
+            <div className="border-t border-slate-100 bg-emerald-50/70 px-3.5 py-2">
+              <div className="mx-auto flex w-full max-w-lg items-center justify-between gap-2 text-xs text-slate-700">
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                  <span className="font-bold text-emerald-900">
+                    PIC HO: {picDisplayName}
+                  </span>
                   {branchInfo?.pic_contact?.no_kantor && (
-                    <span className="inline-flex items-center gap-1 font-mono">
-                      <Phone className="h-3 w-3" />
+                    <a
+                      href={`tel:${branchInfo.pic_contact.no_kantor}`}
+                      className="inline-flex items-center gap-1 font-mono font-semibold text-[#00529B] underline-offset-2 hover:underline"
+                    >
+                      <Phone className="h-3 w-3" aria-hidden="true" />
                       {branchInfo.pic_contact.no_kantor}
-                    </span>
+                    </a>
                   )}
                   {branchInfo?.pic_contact?.jam_shift && (
-                    <span className="inline-flex items-center gap-1">
-                      <Clock className="h-3 w-3" />
+                    <span className="inline-flex items-center gap-1 text-slate-500">
+                      <Clock className="h-3 w-3" aria-hidden="true" />
                       {branchInfo.pic_contact.jam_shift}
                     </span>
                   )}
                 </div>
+                <button
+                  type="button"
+                  onClick={() => setShowPicInfo(false)}
+                  aria-label="Tutup info PIC"
+                  className="rounded-lg p-1 text-slate-400 hover:bg-white/80 hover:text-slate-700"
+                >
+                  <X className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
               </div>
             </div>
           )}
         </header>
 
-        <main className="mx-auto w-full max-w-lg flex-1 px-3.5 pt-3 pb-24">
+        <main className="mx-auto w-full max-w-lg flex-1 px-3.5 pt-3 pb-28">
           {children}
         </main>
       </div>
     );
   }
 
-  const containerWidth = "max-w-[1480px]";
   const workbookTitle = `${session.role}_${session.supervisor_name.replace(/\s+/g, "_")}.xlsx`;
 
   return (
-    <div className="flex min-h-screen flex-col bg-[#F3F4F6] text-slate-900">
-      {/* Top Application Bar (AC/AM Spreadsheet) */}
-      <header className="border-b border-[#0B5A30] bg-[#107C41] text-white">
-        <div
-          className={`mx-auto flex w-full ${containerWidth} items-center justify-between gap-3 px-4 py-2.5 sm:px-5`}
-        >
+    <div className="flex min-h-dvh flex-col bg-[#F1F5F9] text-slate-900">
+      {/* Slim Spreadsheet Application Bar */}
+      <header className="sticky top-0 z-30 border-b border-[#0B5A30] bg-[#107C41] text-white">
+        <div className="mx-auto flex w-full max-w-[1680px] items-center justify-between gap-3 px-3 py-2 sm:px-4">
           <div className="flex min-w-0 items-center gap-2.5">
-            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-white/15 ring-1 ring-white/25 sm:h-9 sm:w-9">
-              <FileSpreadsheet className="h-4 w-4 text-white sm:h-5 sm:w-5" />
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-white/15 ring-1 ring-white/25">
+              <FileSpreadsheet className="h-4.5 w-4.5 text-white" aria-hidden="true" />
             </div>
             <div className="min-w-0">
               <div className="flex items-center gap-2">
-                <span className="text-sm font-bold tracking-tight sm:text-base">
-                  TemPad-SAPA
+                <span className="text-sm font-bold tracking-tight">
+                  TemPad Sheet
                 </span>
-                <span className="hidden rounded bg-white/20 px-2 py-0.5 font-mono text-xs font-medium text-emerald-50 sm:inline-block">
+                <span className="hidden rounded bg-black/15 px-2 py-0.5 font-mono text-[11px] font-medium text-emerald-50 sm:inline-block">
                   {workbookTitle}
                 </span>
               </div>
-              <p className="truncate text-xs text-emerald-100">
-                {`${session.role}: ${session.supervisor_name} • Cabang ${session.cabang}`}
+              <p className="truncate text-[11px] text-emerald-100">
+                {session.role} {session.supervisor_name} • Cabang {session.cabang}
               </p>
             </div>
           </div>
 
           <div className="flex shrink-0 items-center gap-2">
             {picDisplayName && (
-              <div className="hidden items-center gap-2 rounded-lg bg-white/15 px-3 py-1.5 text-xs text-white ring-1 ring-white/20 md:flex">
-                <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-200" />
-                <span className="font-semibold">PIC HO: {picDisplayName}</span>
+              <div className="hidden items-center gap-2 rounded-lg bg-white/12 px-2.5 py-1 text-xs text-white ring-1 ring-white/20 md:flex">
+                <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-emerald-200" aria-hidden="true" />
+                <span className="font-semibold">PIC: {picDisplayName}</span>
                 {branchInfo?.pic_contact?.no_kantor && (
-                  <span className="inline-flex items-center gap-1 text-emerald-100">
-                    <Phone className="h-3 w-3" />
+                  <span className="inline-flex items-center gap-1 font-mono text-[11px] text-emerald-100">
+                    <Phone className="h-3 w-3" aria-hidden="true" />
                     {branchInfo.pic_contact.no_kantor}
-                  </span>
-                )}
-                {branchInfo?.pic_contact?.jam_shift && (
-                  <span className="inline-flex items-center gap-1 text-emerald-100">
-                    <Clock className="h-3 w-3" />
-                    {branchInfo.pic_contact.jam_shift}
                   </span>
                 )}
               </div>
@@ -166,59 +225,44 @@ export function AppShell({ session, branchInfo, children }: AppShellProps) {
 
             <button
               type="button"
+              onClick={handleCopyDirectLink}
+              title={`Salin link khusus (${directPath})`}
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-white/15 px-2.5 text-xs font-bold text-white ring-1 ring-white/25 transition hover:bg-white/25 active:scale-95"
+            >
+              {copiedDirectLink ? (
+                <>
+                  <Check className="h-3.5 w-3.5 text-emerald-200" aria-hidden="true" />
+                  <span>Tersalin</span>
+                </>
+              ) : (
+                <>
+                  <Link2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span className="hidden sm:inline">Salin Link</span>
+                </>
+              )}
+            </button>
+
+            <button
+              type="button"
               onClick={handleSwitchRole}
               disabled={switching}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-white px-3 py-1.5 text-xs font-semibold text-[#107C41] shadow-sm transition hover:bg-emerald-50 disabled:opacity-60 sm:text-sm"
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-white px-2.5 text-xs font-bold text-[#107C41] shadow-2xs transition hover:bg-emerald-50 active:scale-95 disabled:opacity-60"
             >
               {switching ? (
-                <Loader2 className="h-4 w-4 animate-spin" />
+                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
               ) : (
-                <ArrowLeftRight className="h-4 w-4" />
+                <ArrowLeftRight className="h-3.5 w-3.5" aria-hidden="true" />
               )}
               <span className="sm:hidden">Ganti</span>
-              <span className="hidden sm:inline">Ganti Toko / Akun</span>
+              <span className="hidden sm:inline">Ganti Akun</span>
             </button>
           </div>
         </div>
       </header>
 
-      {/* Formula Bar (fx) Info Strip — Khusus Spreadsheet AC/AM */}
-      <div className="border-b border-slate-300 bg-white">
-        <div
-          className={`mx-auto flex w-full ${containerWidth} items-center gap-2.5 px-3 py-1.5 text-xs text-slate-600 sm:px-5`}
-        >
-          <span className="rounded border border-slate-300 bg-slate-100 px-2 py-0.5 font-mono font-bold italic text-slate-700">
-            fx
-          </span>
-          <span className="truncate">
-            Sheet Supervisi {session.role} • Klik kolom Status Pesanan &amp; Kategori seperti di Excel / Google Sheets
-          </span>
-          {picDisplayName && (
-            <span className="ml-auto shrink-0 font-medium text-[#107C41] md:hidden">
-              PIC HO: {picDisplayName}
-            </span>
-          )}
-        </div>
-      </div>
-
-      {/* Main Content Area */}
-      <main
-        className={`mx-auto w-full ${containerWidth} flex-1 px-2.5 py-3 sm:px-5 sm:py-4`}
-      >
+      <main className="mx-auto flex w-full max-w-[1680px] flex-1 flex-col px-2 py-2.5 sm:px-4 sm:py-3">
         {children}
       </main>
-
-      {/* Bottom Status Bar */}
-      <footer className="border-t border-slate-300 bg-[#E2E8F0] px-4 py-1.5 text-[11px] font-medium text-slate-600">
-        <div
-          className={`mx-auto flex w-full ${containerWidth} items-center justify-between`}
-        >
-          <span>Siap • Terhubung ke Database SistemSAPA</span>
-          <span className="hidden sm:inline">
-            Mode: Spreadsheet Laptop AC/AM
-          </span>
-        </div>
-      </footer>
     </div>
   );
 }

@@ -3,14 +3,24 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
+  ArrowDown,
+  ArrowUp,
   Calendar,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Columns3,
+  Download,
+  Eye,
+  EyeOff,
+  Lock,
   RefreshCw,
+  RotateCcw,
   Search,
   Store,
   Table2,
+  WrapText,
+  X,
 } from "lucide-react";
 import {
   AcAmSpreadsheet,
@@ -20,6 +30,15 @@ import { AcStoreSummaryList } from "@/components/AcStoreSummaryList";
 import { parseTicketToAcSpreadsheet } from "@/lib/ac-am-status";
 import { getWibTimeTag } from "@/lib/date";
 import { readDeviceCache, writeDeviceCache } from "@/lib/device-cache";
+import {
+  DEFAULT_SHEET_LAYOUT,
+  readSheetLayoutPrefs,
+  saveSheetLayoutPrefs,
+  SHEET_COLUMN_MAP,
+  type SheetColumnId,
+  type SheetDensity,
+  type SheetLayoutPrefs,
+} from "@/lib/sheet-layout";
 import { isTicketDone } from "@/lib/utils";
 import type {
   AcStoreSummaryItem,
@@ -65,6 +84,13 @@ interface AcAmWorkspaceProps {
   initialDate: string;
 }
 
+function escapeCsvCell(val: string): string {
+  if (/[",\n\r]/.test(val)) {
+    return `"${val.replace(/"/g, '""')}"`;
+  }
+  return val;
+}
+
 export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
   const [tanggal, setTanggal] = useState(initialDate);
   const showSampaiTujuan = true;
@@ -76,6 +102,11 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
   const [selectedStoreCode, setSelectedStoreCode] = useState("");
   const [quickFilter, setQuickFilter] = useState<QuickStatusFilter>("ALL");
   const [searchQuery, setSearchQuery] = useState("");
+
+  // Customizable spreadsheet cell layout state (persisted in localStorage)
+  const [layoutPrefs, setLayoutPrefs] =
+    useState<SheetLayoutPrefs>(DEFAULT_SHEET_LAYOUT);
+  const [showLayoutPanel, setShowLayoutPanel] = useState(false);
 
   const [stores, setStores] = useState<AcStoreSummaryItem[]>([]);
   const [tickets, setTickets] = useState<MonitoringTicket[]>([]);
@@ -92,6 +123,35 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
   const [toastMsg, setToastMsg] = useState<string | null>(null);
 
   const lastFocusRefreshRef = useRef<number>(0);
+
+  // Hydrate saved spreadsheet column/cell layout from device storage
+  useEffect(() => {
+    const id = setTimeout(() => {
+      setLayoutPrefs(readSheetLayoutPrefs());
+    }, 0);
+    return () => clearTimeout(id);
+  }, []);
+
+  const updateLayoutPrefs = useCallback(
+    (updater: (prev: SheetLayoutPrefs) => SheetLayoutPrefs) => {
+      setLayoutPrefs((prev) => {
+        const next = updater(prev);
+        saveSheetLayoutPrefs(next);
+        return next;
+      });
+    },
+    []
+  );
+
+  // Close layout drawer on Escape
+  useEffect(() => {
+    if (!showLayoutPanel) return;
+    function handleEsc(e: KeyboardEvent) {
+      if (e.key === "Escape") setShowLayoutPanel(false);
+    }
+    document.addEventListener("keydown", handleEsc);
+    return () => document.removeEventListener("keydown", handleEsc);
+  }, [showLayoutPanel]);
 
   useEffect(() => {
     let active = true;
@@ -132,13 +192,7 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
       if (!res.ok || !data.ok) {
         throw new Error(data.error || "Gagal memuat data supervisi.");
       }
-      return data as {
-        stores?: AcStoreSummaryItem[];
-        tickets?: MonitoringTicket[];
-        totalSupervisedStores?: number;
-        latestAvailableDate?: string | null;
-        hiddenSampaiTujuanCount?: number;
-      };
+      return data as AcSummaryCachePayload;
     },
     []
   );
@@ -412,7 +466,8 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
       }
 
       if (q) {
-        const hay = `${t.kode_toko ?? ""} ${t.nama_toko ?? ""} ${t.shipment} ${t.nama_konsumen ?? ""} ${t.kendala ?? ""}`.toLowerCase();
+        const hay =
+          `${t.kode_toko ?? ""} ${t.nama_toko ?? ""} ${t.shipment} ${t.nama_konsumen ?? ""} ${t.kendala ?? ""}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -462,23 +517,123 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
       ? session.cabang
       : tickets.find((t) => t.cabang?.trim())?.cabang?.trim() || "-";
 
+  // Column customization actions
+  function toggleColumnVisible(colId: SheetColumnId) {
+    updateLayoutPrefs((prev) => {
+      const hidden = new Set(prev.hidden);
+      if (hidden.has(colId)) {
+        hidden.delete(colId);
+      } else {
+        const visibleCount = prev.order.length - hidden.size;
+        if (visibleCount <= 2) return prev; // sisakan minimal 2 kolom
+        hidden.add(colId);
+      }
+      return { ...prev, hidden: Array.from(hidden) };
+    });
+  }
+
+  function moveColumn(colId: SheetColumnId, direction: -1 | 1) {
+    updateLayoutPrefs((prev) => {
+      const next = [...prev.order];
+      const idx = next.indexOf(colId);
+      const target = idx + direction;
+      if (idx < 0 || target < 0 || target >= next.length) return prev;
+      [next[idx], next[target]] = [next[target], next[idx]];
+      return { ...prev, order: next };
+    });
+  }
+
+  function handleExportCsv() {
+    const hiddenSet = new Set(layoutPrefs.hidden);
+    const cols = layoutPrefs.order.filter(
+      (id) => !hiddenSet.has(id) && id !== "aksi"
+    );
+    const headers = cols.map((id) => SHEET_COLUMN_MAP[id].label);
+    const rows = filteredTickets.map((t) => {
+      const parsed = parseTicketToAcSpreadsheet(t);
+      return cols.map((colId) => {
+        switch (colId) {
+          case "kode_toko":
+            return t.kode_toko ?? "";
+          case "nama_toko":
+            return t.nama_toko ?? "";
+          case "shipment":
+            return t.shipment;
+          case "nama_konsumen":
+            return t.nama_konsumen ?? "";
+          case "sla":
+            return t.sla ?? "";
+          case "status_pesanan":
+            return parsed.statusPesanan;
+          case "kategori_alasan":
+            return parsed.kategoriAlasan;
+          case "deskripsi":
+            return parsed.deskripsi;
+          case "jam":
+            return (t.last_jam ?? t.jam).replace(/\./g, ":");
+          case "tipe":
+            return t.tipe;
+          case "info_toko":
+            return [
+              t.kondisi_motor ?? "",
+              typeof t.jumlah_personil === "number"
+                ? `${t.jumlah_personil} org`
+                : "",
+            ]
+              .filter(Boolean)
+              .join(" • ");
+          case "status_order_pusat":
+            return t.status_order_pusat ?? "";
+          case "updated_by":
+            return t.updated_by ?? t.status;
+          default:
+            return "";
+        }
+      });
+    });
+
+    const csvLines = [
+      headers.map(escapeCsvCell).join(","),
+      ...rows.map((r) => r.map(escapeCsvCell).join(",")),
+    ];
+    const blob = new Blob(["\uFEFF" + csvLines.join("\r\n")], {
+      type: "text/csv;charset=utf-8;",
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `TemPad_${session.role}_${session.supervisor_name.replace(/\s+/g, "_")}_${tanggal}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast("CSV berhasil diunduh sesuai tata letak kolom Anda.");
+  }
+
+  const visibleColCount = layoutPrefs.order.length - layoutPrefs.hidden.length;
+
   return (
-    <div className="space-y-3">
+    <div className="flex flex-1 flex-col space-y-2.5">
       {toastMsg && (
-        <div className="fixed bottom-5 right-5 z-50 flex items-center gap-2 rounded-lg bg-[#107C41] px-4 py-2.5 text-sm font-bold text-white shadow-lg">
-          <CheckCircle2 className="h-4 w-4 shrink-0" />
+        <div
+          role="status"
+          className="fixed bottom-5 right-5 z-50 flex items-center gap-2 rounded-xl bg-[#107C41] px-4 py-2.5 text-xs font-bold text-white shadow-lg sm:text-sm"
+        >
+          <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
           <span>{toastMsg}</span>
         </div>
       )}
 
-      {/* Workbook Frame */}
-      <div className="overflow-hidden rounded-lg border border-slate-300 bg-white shadow-xs">
-        {/* Ribbon Toolbar Excel / Sheets */}
-        <div className="border-b border-slate-300 bg-[#F8FAFC] px-3.5 py-2.5">
-          <div className="flex flex-wrap items-center justify-between gap-2.5">
-            <div className="flex flex-wrap items-center gap-2">
-              <label className="inline-flex items-center gap-1.5 rounded border border-slate-300 bg-white px-2.5 py-1 text-xs font-semibold text-slate-800">
-                <Calendar className="h-3.5 w-3.5 text-[#107C41]" />
+      {/* Workbook Container */}
+      <div className="flex flex-1 flex-col overflow-hidden rounded-xl border border-slate-300 bg-white shadow-xs">
+        {/* Toolbar Spreadsheet 1 Baris Ringkas */}
+        <div className="border-b border-slate-300 bg-[#F8FAFC] px-3 py-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            {/* Kiri: Tanggal, Cari, Filter Toko & Status */}
+            <div className="flex flex-wrap items-center gap-1.5">
+              <label className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-semibold text-slate-800">
+                <Calendar
+                  className="h-3.5 w-3.5 text-[#107C41]"
+                  aria-hidden="true"
+                />
                 <input
                   type="date"
                   value={tanggal}
@@ -487,14 +642,18 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
                 />
               </label>
 
-              <div className="relative w-60">
-                <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+              <div className="relative w-48 sm:w-56">
+                <Search
+                  className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400"
+                  aria-hidden="true"
+                />
                 <input
                   type="text"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Cari Toko / Shipment / Konsumen..."
-                  className="w-full rounded border border-slate-300 bg-white py-1 pl-8 pr-2.5 text-xs font-medium text-slate-900 placeholder:text-slate-400 focus:border-[#1A73E8] focus:outline-none"
+                  placeholder="Cari toko / shipment..."
+                  aria-label="Cari toko, shipment, atau konsumen"
+                  className="h-8 w-full rounded-lg border border-slate-300 bg-white pl-8 pr-2.5 text-xs font-medium text-slate-900 placeholder:text-slate-400 focus:border-[#1A73E8] focus:outline-none"
                 />
               </div>
 
@@ -503,11 +662,9 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
                   value={selectedStoreCode}
                   onChange={(e) => setSelectedStoreCode(e.target.value)}
                   aria-label="Filter Toko"
-                  className="rounded border border-slate-300 bg-white px-2.5 py-1 text-xs font-semibold text-slate-800 focus:border-[#1A73E8] focus:outline-none"
+                  className="h-8 max-w-[190px] rounded-lg border border-slate-300 bg-white px-2 text-xs font-semibold text-slate-800 focus:border-[#1A73E8] focus:outline-none"
                 >
-                  <option value="">
-                    Semua Toko ({pendingStoreCount} toko)
-                  </option>
+                  <option value="">Semua Toko ({pendingStoreCount})</option>
                   {stores
                     .filter((s) => s.total_active > 0)
                     .map((s) => (
@@ -522,17 +679,17 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
                 <div className="flex flex-wrap items-center gap-1">
                   {(
                     [
-                      { id: "ALL", label: `Semua (${counts.total})` },
-                      { id: "BELUM", label: `Belum (${counts.belum})` },
-                      { id: "REQ_BATAL", label: `Req Batal (${counts.reqBatal})` },
-                      { id: "KIRIM", label: `Kirim (${counts.kirim})` },
+                      { id: "ALL", label: `Semua ${counts.total}` },
+                      { id: "BELUM", label: `Belum ${counts.belum}` },
+                      { id: "REQ_BATAL", label: `Batal ${counts.reqBatal}` },
+                      { id: "KIRIM", label: `Kirim ${counts.kirim}` },
                     ] as const
                   ).map((chip) => (
                     <button
                       key={chip.id}
                       type="button"
                       onClick={() => setQuickFilter(chip.id)}
-                      className={`rounded border px-2 py-1 text-xs font-semibold transition-colors ${
+                      className={`h-8 rounded-lg border px-2.5 text-xs font-bold transition-colors ${
                         quickFilter === chip.id
                           ? "border-[#107C41] bg-[#107C41] text-white"
                           : "border-slate-300 bg-white text-slate-700 hover:bg-slate-100"
@@ -545,196 +702,489 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
               )}
             </div>
 
-            <div className="flex flex-wrap items-center gap-2.5">
+            {/* Kanan: Atur Kolom & Sel, Wrap, Export CSV, Muat Ulang */}
+            <div className="flex flex-wrap items-center gap-1.5">
+              {activeTab === "SPREADSHEET" && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateLayoutPrefs((prev) => ({
+                        ...prev,
+                        wrapText: !prev.wrapText,
+                      }))
+                    }
+                    title="Bungkus atau potong teks dalam sel"
+                    aria-pressed={layoutPrefs.wrapText}
+                    className={`inline-flex h-8 items-center gap-1 rounded-lg border px-2.5 text-xs font-bold transition-colors ${
+                      layoutPrefs.wrapText
+                        ? "border-[#1A73E8] bg-blue-50 text-[#1A73E8]"
+                        : "border-slate-300 bg-white text-slate-700 hover:bg-slate-100"
+                    }`}
+                  >
+                    <WrapText className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span className="hidden xl:inline">Wrap</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setShowLayoutPanel(true)}
+                    className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#107C41]/40 bg-emerald-50 px-2.5 text-xs font-bold text-[#107C41] transition hover:bg-emerald-100"
+                  >
+                    <Columns3 className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Atur Sel ({visibleColCount})</span>
+                  </button>
+
+                  {filteredTickets.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleExportCsv}
+                      title="Unduh CSV sesuai urutan kolom saat ini"
+                      className="inline-flex h-8 items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-bold text-slate-700 hover:bg-slate-100"
+                    >
+                      <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span className="hidden lg:inline">CSV</span>
+                    </button>
+                  )}
+                </>
+              )}
+
               <button
                 type="button"
                 onClick={() => loadSummary(tanggal, showSampaiTujuan)}
                 disabled={loading || refreshing}
-                className="inline-flex items-center gap-1.5 rounded border border-slate-300 bg-white px-2.5 py-1 text-xs font-bold text-slate-800 hover:bg-slate-100 disabled:opacity-60"
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-bold text-slate-800 hover:bg-slate-100 disabled:opacity-60"
               >
                 <RefreshCw
                   className={`h-3.5 w-3.5 text-[#107C41] ${loading || refreshing ? "animate-spin" : ""}`}
+                  aria-hidden="true"
                 />
-                <span>Muat Ulang</span>
+                <span className="hidden sm:inline">Refresh</span>
               </button>
             </div>
           </div>
-
-          <p className="mt-1.5 text-[11px] text-slate-500">
-            Cabang <strong>{resolvedCabang}</strong> • Memegang{" "}
-            <strong>{totalSupervisedStores} toko</strong> ({pendingStoreCount}{" "}
-            toko ada pendingan)
-            {lastLoadedLabel && ` • Terakhir dimuat ${lastLoadedLabel}`}
-          </p>
         </div>
 
         {errorMsg && (
-          <div className="flex items-center gap-2 border-b border-red-200 bg-red-50 px-4 py-2.5 text-xs font-bold text-red-700">
-            <AlertCircle className="h-4 w-4 shrink-0" />
+          <div
+            role="alert"
+            className="flex items-center gap-2 border-b border-red-200 bg-red-50 px-4 py-2 text-xs font-bold text-red-700"
+          >
+            <AlertCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
             <span>{errorMsg}</span>
           </div>
         )}
 
         {/* Area Sheet Utama */}
-        {loading ? (
-          <div className="p-10 text-center text-sm font-semibold text-slate-600">
-            Memuat spreadsheet pendingan {session.supervisor_name}...
-          </div>
-        ) : tickets.length === 0 ? (
-          <div className="p-10 text-center">
-            <p className="text-base font-bold text-slate-900">
-              Belum ada pendingan di wilayah Anda untuk tanggal {tanggal}
-            </p>
-            <p className="mt-1 text-xs text-slate-500">
-              Pilih tanggal lain atau klik tombol di bawah untuk melihat tanggal
-              data terakhir.
-            </p>
-            {latestAvailableDate && (
-              <button
-                type="button"
-                onClick={() => handleDateChange(latestAvailableDate)}
-                className="mt-4 inline-flex items-center gap-2 rounded-lg bg-[#107C41] px-4 py-2 text-xs font-bold text-white hover:bg-[#0B5A30]"
-              >
-                <Calendar className="h-4 w-4" />
-                <span>Lihat Data Terakhir ({latestAvailableDate})</span>
-              </button>
-            )}
-          </div>
-        ) : activeTab === "STORES" ? (
-          <div>
-            {activePendingStores.length > 0 ? (
-              <AcStoreSummaryList
-                stores={activePendingStores}
-                viewMode="TABLE"
-                onOpenStoreOrders={(kodeToko) => {
-                  setSelectedStoreCode(kodeToko);
-                  setQuickFilter("ALL");
-                  setActiveTab("SPREADSHEET");
-                }}
-              />
-            ) : (
-              <div className="p-8 text-center text-sm font-semibold text-emerald-800 bg-emerald-50/40 border-b border-slate-200">
-                Semua toko pada filter ini sudah selesai ditindaklanjuti.
-              </div>
-            )}
-
-            {completedPendingStores.length > 0 && (
-              <div className="border-t border-slate-200 bg-emerald-50/40">
+        <div className="flex-1">
+          {loading ? (
+            <div className="p-12 text-center text-sm font-semibold text-slate-500">
+              Memuat spreadsheet pendingan {session.supervisor_name}...
+            </div>
+          ) : tickets.length === 0 ? (
+            <div className="p-12 text-center">
+              <p className="text-base font-bold text-slate-900">
+                Belum ada pendingan untuk tanggal {tanggal}
+              </p>
+              <p className="mt-1 text-xs text-slate-500">
+                Pilih tanggal lain atau buka tanggal data terakhir di bawah.
+              </p>
+              {latestAvailableDate && (
                 <button
                   type="button"
-                  onClick={() => setShowCompletedStores((v) => !v)}
-                  className="flex w-full items-center justify-between gap-2 px-4 py-2.5 text-left text-xs font-bold text-emerald-900 hover:bg-emerald-50/80"
+                  onClick={() => handleDateChange(latestAvailableDate)}
+                  className="mt-4 inline-flex items-center gap-2 rounded-lg bg-[#107C41] px-4 py-2 text-xs font-bold text-white hover:bg-[#0B5A30]"
                 >
-                  <span className="inline-flex items-center gap-1.5">
-                    {showCompletedStores ? (
-                      <ChevronDown className="h-4 w-4" />
-                    ) : (
-                      <ChevronRight className="h-4 w-4" />
-                    )}
-                    Toko Sudah Selesai Semua ({completedPendingStores.length}{" "}
-                    toko)
-                  </span>
-                  <span className="text-[11px] font-semibold text-emerald-700">
-                    {showCompletedStores ? "Minimize" : "Klik untuk lihat"}
-                  </span>
+                  <Calendar className="h-4 w-4" aria-hidden="true" />
+                  <span>Lihat Data Terakhir ({latestAvailableDate})</span>
                 </button>
-                {showCompletedStores && (
-                  <AcStoreSummaryList
-                    stores={completedPendingStores}
-                    viewMode="TABLE"
-                    onOpenStoreOrders={(kodeToko) => {
-                      setSelectedStoreCode(kodeToko);
-                      setQuickFilter("ALL");
-                      setActiveTab("SPREADSHEET");
-                    }}
-                  />
-                )}
-              </div>
-            )}
-          </div>
-        ) : filteredTickets.length === 0 ? (
-          <div className="p-10 text-center text-sm font-semibold text-slate-600">
-            Tidak ada baris yang cocok dengan filter ini.
-          </div>
-        ) : (
-          <div>
-            {activeFilteredTickets.length > 0 ? (
-              <AcAmSpreadsheet
-                tickets={activeFilteredTickets}
-                groupingOptions={options.grouping}
-                reqBatalOptions={options.alasan_req_batal}
-                onAddReqBatalOption={handleAddReqBatalOption}
-                onSaveRow={handleSaveRow}
-              />
-            ) : (
-              <div className="border-b border-slate-200 bg-emerald-50/40 p-8 text-center text-sm font-semibold text-emerald-800">
-                Semua pesanan pada filter ini sudah diselesaikan.
-              </div>
-            )}
+              )}
+            </div>
+          ) : activeTab === "STORES" ? (
+            <div>
+              {activePendingStores.length > 0 ? (
+                <AcStoreSummaryList
+                  stores={activePendingStores}
+                  viewMode="TABLE"
+                  onOpenStoreOrders={(kodeToko) => {
+                    setSelectedStoreCode(kodeToko);
+                    setQuickFilter("ALL");
+                    setActiveTab("SPREADSHEET");
+                  }}
+                />
+              ) : (
+                <div className="border-b border-slate-200 bg-emerald-50/40 p-8 text-center text-sm font-semibold text-emerald-800">
+                  Semua toko pada filter ini sudah selesai ditindaklanjuti.
+                </div>
+              )}
 
-            {completedFilteredTickets.length > 0 && (
-              <div className="border-t border-slate-200 bg-emerald-50/40">
-                <button
-                  type="button"
-                  onClick={() => setShowCompletedOrders((v) => !v)}
-                  className="flex w-full items-center justify-between gap-2 px-4 py-2.5 text-left text-xs font-bold text-emerald-900 hover:bg-emerald-50/80"
-                >
-                  <span className="inline-flex items-center gap-1.5">
-                    {showCompletedOrders ? (
-                      <ChevronDown className="h-4 w-4" />
-                    ) : (
-                      <ChevronRight className="h-4 w-4" />
-                    )}
-                    Pesanan Sudah Diselesaikan (
-                    {completedFilteredTickets.length} Order)
-                  </span>
-                  <span className="text-[11px] font-semibold text-emerald-700">
-                    {showCompletedOrders ? "Minimize" : "Klik untuk lihat"}
-                  </span>
-                </button>
-                {showCompletedOrders && (
-                  <AcAmSpreadsheet
-                    tickets={completedFilteredTickets}
-                    groupingOptions={options.grouping}
-                    reqBatalOptions={options.alasan_req_batal}
-                    onAddReqBatalOption={handleAddReqBatalOption}
-                    onSaveRow={handleSaveRow}
-                  />
-                )}
-              </div>
-            )}
+              {completedPendingStores.length > 0 && (
+                <div className="border-t border-slate-200 bg-emerald-50/40">
+                  <button
+                    type="button"
+                    onClick={() => setShowCompletedStores((v) => !v)}
+                    className="flex w-full items-center justify-between gap-2 px-4 py-2.5 text-left text-xs font-bold text-emerald-900 hover:bg-emerald-50/80"
+                  >
+                    <span className="inline-flex items-center gap-1.5">
+                      {showCompletedStores ? (
+                        <ChevronDown className="h-4 w-4" aria-hidden="true" />
+                      ) : (
+                        <ChevronRight className="h-4 w-4" aria-hidden="true" />
+                      )}
+                      Toko Sudah Selesai Semua ({completedPendingStores.length}{" "}
+                      toko)
+                    </span>
+                    <span className="text-[11px] font-semibold text-emerald-700">
+                      {showCompletedStores ? "Sembunyikan" : "Lihat"}
+                    </span>
+                  </button>
+                  {showCompletedStores && (
+                    <AcStoreSummaryList
+                      stores={completedPendingStores}
+                      viewMode="TABLE"
+                      onOpenStoreOrders={(kodeToko) => {
+                        setSelectedStoreCode(kodeToko);
+                        setQuickFilter("ALL");
+                        setActiveTab("SPREADSHEET");
+                      }}
+                    />
+                  )}
+                </div>
+              )}
+            </div>
+          ) : filteredTickets.length === 0 ? (
+            <div className="p-10 text-center text-sm font-semibold text-slate-600">
+              Tidak ada baris yang cocok dengan filter ini.
+            </div>
+          ) : (
+            <div>
+              {activeFilteredTickets.length > 0 ? (
+                <AcAmSpreadsheet
+                  tickets={activeFilteredTickets}
+                  groupingOptions={options.grouping}
+                  reqBatalOptions={options.alasan_req_batal}
+                  layoutPrefs={layoutPrefs}
+                  onChangeLayoutPrefs={updateLayoutPrefs}
+                  onAddReqBatalOption={handleAddReqBatalOption}
+                  onSaveRow={handleSaveRow}
+                />
+              ) : (
+                <div className="border-b border-slate-200 bg-emerald-50/40 p-8 text-center text-sm font-semibold text-emerald-800">
+                  Semua pesanan pada filter ini sudah diselesaikan.
+                </div>
+              )}
+
+              {completedFilteredTickets.length > 0 && (
+                <div className="border-t border-slate-200 bg-emerald-50/40">
+                  <button
+                    type="button"
+                    onClick={() => setShowCompletedOrders((v) => !v)}
+                    className="flex w-full items-center justify-between gap-2 px-4 py-2.5 text-left text-xs font-bold text-emerald-900 hover:bg-emerald-50/80"
+                  >
+                    <span className="inline-flex items-center gap-1.5">
+                      {showCompletedOrders ? (
+                        <ChevronDown className="h-4 w-4" aria-hidden="true" />
+                      ) : (
+                        <ChevronRight className="h-4 w-4" aria-hidden="true" />
+                      )}
+                      Pesanan Sudah Diselesaikan (
+                      {completedFilteredTickets.length} Order)
+                    </span>
+                    <span className="text-[11px] font-semibold text-emerald-700">
+                      {showCompletedOrders ? "Sembunyikan" : "Lihat"}
+                    </span>
+                  </button>
+                  {showCompletedOrders && (
+                    <AcAmSpreadsheet
+                      tickets={completedFilteredTickets}
+                      groupingOptions={options.grouping}
+                      reqBatalOptions={options.alasan_req_batal}
+                      layoutPrefs={layoutPrefs}
+                      onChangeLayoutPrefs={updateLayoutPrefs}
+                      onAddReqBatalOption={handleAddReqBatalOption}
+                      onSaveRow={handleSaveRow}
+                      caption="Pesanan Sudah Diselesaikan"
+                      showFormulaBar={false}
+                    />
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Bottom Excel Sheet Tabs + Status Strip */}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-300 bg-[#F1F5F9] px-3 py-1.5">
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => setActiveTab("SPREADSHEET")}
+              className={`inline-flex items-center gap-1.5 rounded-md border px-3 py-1 text-xs font-bold transition-colors ${
+                activeTab === "SPREADSHEET"
+                  ? "border-slate-300 border-b-2 border-b-[#107C41] bg-white text-[#107C41] shadow-2xs"
+                  : "border-transparent text-slate-600 hover:bg-slate-200/70"
+              }`}
+            >
+              <Table2 className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Sheet1: Pendingan ({tickets.length})</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab("STORES")}
+              className={`inline-flex items-center gap-1.5 rounded-md border px-3 py-1 text-xs font-bold transition-colors ${
+                activeTab === "STORES"
+                  ? "border-slate-300 border-b-2 border-b-[#107C41] bg-white text-[#107C41] shadow-2xs"
+                  : "border-transparent text-slate-600 hover:bg-slate-200/70"
+              }`}
+            >
+              <Store className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Sheet2: Rekap Toko ({pendingStoreCount})</span>
+            </button>
           </div>
-        )}
 
-        {/* Bottom Excel Sheet Tabs Bar */}
-        <div className="flex flex-wrap items-center gap-1 border-t border-slate-300 bg-[#F1F5F9] px-3 pt-1.5">
-          <button
-            type="button"
-            onClick={() => setActiveTab("SPREADSHEET")}
-            className={`inline-flex items-center gap-1.5 rounded-t-md border-x border-t px-3.5 py-1.5 text-xs font-bold transition-colors ${
-              activeTab === "SPREADSHEET"
-                ? "border-slate-300 border-b-2 border-b-[#107C41] bg-white text-[#107C41]"
-                : "border-transparent text-slate-600 hover:bg-slate-200/70"
-            }`}
-          >
-            <Table2 className="h-3.5 w-3.5" />
-            <span>Sheet1: Pendingan ({tickets.length})</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setActiveTab("STORES")}
-            className={`inline-flex items-center gap-1.5 rounded-t-md border-x border-t px-3.5 py-1.5 text-xs font-bold transition-colors ${
-              activeTab === "STORES"
-                ? "border-slate-300 border-b-2 border-b-[#107C41] bg-white text-[#107C41]"
-                : "border-transparent text-slate-600 hover:bg-slate-200/70"
-            }`}
-          >
-            <Store className="h-3.5 w-3.5" />
-            <span>Sheet2: Rekap Toko &amp; WA ({pendingStoreCount})</span>
-          </button>
+          <p className="text-[11px] font-medium text-slate-500">
+            Cabang <strong>{resolvedCabang}</strong> • {totalSupervisedStores}{" "}
+            toko binaan
+            {lastLoadedLabel ? ` • Sync ${lastLoadedLabel}` : ""}
+          </p>
         </div>
       </div>
+
+      {/* Drawer "Atur Kolom & Sel" — Tersimpan Otomatis di Perangkat */}
+      {showLayoutPanel && (
+        <div
+          className="fixed inset-0 z-50 flex justify-end bg-slate-950/35 backdrop-blur-[1px]"
+          onClick={() => setShowLayoutPanel(false)}
+          role="dialog"
+          aria-modal="true"
+          aria-label="Atur Tata Letak Kolom dan Sel"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="flex h-full w-full max-w-md flex-col bg-white shadow-2xl"
+          >
+            {/* Header Drawer */}
+            <div className="flex items-center justify-between border-b border-slate-200 px-4 py-3">
+              <div>
+                <h2 className="text-sm font-extrabold text-slate-900">
+                  Atur Tata Letak Sel &amp; Kolom
+                </h2>
+                <p className="text-[11px] text-slate-500">
+                  Pengaturan tersimpan otomatis di browser Anda.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowLayoutPanel(false)}
+                aria-label="Tutup pengaturan sel"
+                className="flex h-8 w-8 items-center justify-center rounded-lg bg-slate-100 text-slate-600 hover:bg-slate-200"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
+
+            {/* Isi Pengaturan */}
+            <div className="flex-1 space-y-5 overflow-y-auto p-4">
+              {/* 1. Tinggi Baris / Kepadatan */}
+              <div>
+                <p className="text-xs font-bold uppercase tracking-wide text-slate-500">
+                  Kepadatan Baris Sel
+                </p>
+                <div className="mt-2 grid grid-cols-3 gap-1.5">
+                  {(
+                    [
+                      { id: "compact", label: "Rapat" },
+                      { id: "normal", label: "Normal" },
+                      { id: "comfortable", label: "Lega" },
+                    ] as Array<{ id: SheetDensity; label: string }>
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() =>
+                        updateLayoutPrefs((prev) => ({
+                          ...prev,
+                          density: opt.id,
+                        }))
+                      }
+                      className={`h-9 rounded-lg border text-xs font-bold transition ${
+                        layoutPrefs.density === opt.id
+                          ? "border-[#107C41] bg-[#107C41] text-white"
+                          : "border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100"
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* 2. Freeze Kolom Kiri */}
+              <div>
+                <p className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wide text-slate-500">
+                  <Lock className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Bekukan Kolom Kiri (Freeze)</span>
+                </p>
+                <div className="mt-2 grid grid-cols-4 gap-1.5">
+                  {([0, 1, 2, 3] as const).map((cnt) => (
+                    <button
+                      key={cnt}
+                      type="button"
+                      onClick={() =>
+                        updateLayoutPrefs((prev) => ({
+                          ...prev,
+                          freezeCount: cnt,
+                        }))
+                      }
+                      className={`h-9 rounded-lg border text-xs font-bold transition ${
+                        layoutPrefs.freezeCount === cnt
+                          ? "border-[#107C41] bg-[#107C41] text-white"
+                          : "border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100"
+                      }`}
+                    >
+                      {cnt === 0 ? "Off" : `${cnt} Kolom`}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* 3. Wrap Text */}
+              <div className="flex items-center justify-between rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5">
+                <div>
+                  <p className="text-xs font-bold text-slate-800">
+                    Bungkus Teks (Wrap Text)
+                  </p>
+                  <p className="text-[11px] text-slate-500">
+                    Tampilkan teks panjang ke baris baru di dalam sel.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={layoutPrefs.wrapText}
+                  onClick={() =>
+                    updateLayoutPrefs((prev) => ({
+                      ...prev,
+                      wrapText: !prev.wrapText,
+                    }))
+                  }
+                  className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${
+                    layoutPrefs.wrapText ? "bg-[#107C41]" : "bg-slate-300"
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-4 w-4 rounded-full bg-white shadow transition-transform ${
+                      layoutPrefs.wrapText ? "translate-x-6" : "translate-x-1"
+                    }`}
+                  />
+                </button>
+              </div>
+
+              {/* 4. Urutan & Tampilkan/Sembunyikan Kolom */}
+              <div>
+                <div className="flex items-center justify-between">
+                  <p className="text-xs font-bold uppercase tracking-wide text-slate-500">
+                    Urutan &amp; Pilihan Kolom
+                  </p>
+                  <span className="text-[11px] text-slate-400">
+                    Atau seret huruf A, B, C di tabel
+                  </span>
+                </div>
+
+                <div className="mt-2 space-y-1.5">
+                  {layoutPrefs.order.map((colId, idx) => {
+                    const colDef = SHEET_COLUMN_MAP[colId];
+                    const isVisible = !layoutPrefs.hidden.includes(colId);
+                    const customWidth = layoutPrefs.widths[colId];
+                    return (
+                      <div
+                        key={colId}
+                        className={`flex items-center justify-between gap-2 rounded-xl border px-3 py-2 ${
+                          isVisible
+                            ? "border-slate-200 bg-white"
+                            : "border-dashed border-slate-200 bg-slate-50/70 opacity-75"
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => toggleColumnVisible(colId)}
+                          className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                        >
+                          {isVisible ? (
+                            <Eye
+                              className="h-4 w-4 shrink-0 text-[#107C41]"
+                              aria-hidden="true"
+                            />
+                          ) : (
+                            <EyeOff
+                              className="h-4 w-4 shrink-0 text-slate-400"
+                              aria-hidden="true"
+                            />
+                          )}
+                          <div className="min-w-0">
+                            <p className="truncate text-xs font-bold text-slate-800">
+                              {colDef.label}
+                            </p>
+                            <p className="text-[10px] text-slate-400">
+                              Lebar: {customWidth ?? colDef.defaultWidth}px
+                              {colDef.editable ? " • Input" : ""}
+                            </p>
+                          </div>
+                        </button>
+
+                        <div className="flex shrink-0 items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => moveColumn(colId, -1)}
+                            disabled={idx === 0}
+                            aria-label={`Geser ${colDef.label} ke kiri`}
+                            className="flex h-7 w-7 items-center justify-center rounded-md border border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 disabled:opacity-30"
+                          >
+                            <ArrowUp className="h-3.5 w-3.5" aria-hidden="true" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => moveColumn(colId, 1)}
+                            disabled={idx === layoutPrefs.order.length - 1}
+                            aria-label={`Geser ${colDef.label} ke kanan`}
+                            className="flex h-7 w-7 items-center justify-center rounded-md border border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 disabled:opacity-30"
+                          >
+                            <ArrowDown className="h-3.5 w-3.5" aria-hidden="true" />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+
+            {/* Footer Drawer */}
+            <div className="flex items-center justify-between gap-2 border-t border-slate-200 bg-slate-50 px-4 py-3">
+              <button
+                type="button"
+                onClick={() => {
+                  updateLayoutPrefs(() => DEFAULT_SHEET_LAYOUT);
+                  showToast("Tata letak sel dikembalikan ke default.");
+                }}
+                className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 text-xs font-bold text-slate-700 hover:bg-slate-100"
+              >
+                <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Reset Default</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowLayoutPanel(false)}
+                className="inline-flex h-9 items-center rounded-lg bg-[#107C41] px-4 text-xs font-bold text-white hover:bg-[#0B5A30]"
+              >
+                Selesai
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

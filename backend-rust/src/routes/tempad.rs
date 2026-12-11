@@ -1,7 +1,10 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use axum::{
     extract::{Path, Query, State},
+    http::{header, HeaderValue, StatusCode},
+    response::{IntoResponse, Redirect, Response},
     Json,
 };
 use axum_extra::extract::cookie::CookieJar;
@@ -18,7 +21,7 @@ use crate::{
     error::TempadError,
     models::{
         clean_opt_str, get_sla_priority_score, is_sampai_tujuan, is_ticket_done,
-        parse_date_or_today, parse_jam_to_minutes, shift_date, today_string_wib,
+        parse_date_or_today, parse_jam_to_minutes, shift_date, today_string_wib, MasterTokoRow,
         DEFAULT_PEMBATALAN_CATEGORIES, DEFAULT_REQ_BATAL_CATEGORIES,
     },
     routes::AppState,
@@ -258,14 +261,206 @@ pub enum SelectSessionBody {
     },
     #[serde(rename = "AC")]
     Ac {
+        #[serde(default)]
         cabang: String,
         supervisor_name: String,
     },
     #[serde(rename = "AM")]
     Am {
+        #[serde(default)]
         cabang: String,
         supervisor_name: String,
     },
+}
+
+fn normalize_alnum_upper(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .collect()
+}
+
+fn encode_query_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+async fn resolve_store(
+    state: &AppState,
+    raw_code: &str,
+) -> Result<Option<MasterTokoRow>, TempadError> {
+    let code = normalize_alnum_upper(raw_code);
+    if code.len() < 2 {
+        return Ok(None);
+    }
+
+    {
+        let cache = state.cache.read().await;
+        if let Some(store) = cache.get_store(&code) {
+            return Ok(Some(store.clone()));
+        }
+    }
+
+    // Fallback ke SQL langsung jika RAM MasterCache belum selesai warmup atau kode baru ditambahkan
+    let row = sqlx::query_as::<_, MasterTokoRow>(
+        r#"
+        SELECT kode_toko, nama_toko, no_toko, cabang, tipe_toko,
+               nama_ac, no_ac, nama_am, no_am, updated_at
+        FROM public.master_toko
+        WHERE UPPER(TRIM(kode_toko)) = $1
+        LIMIT 1
+        "#,
+    )
+    .bind(&code)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|e| TempadError::internal(e.to_string()))?;
+
+    Ok(row)
+}
+
+#[derive(FromRow)]
+struct SqlSupervisorMatch {
+    nama: String,
+    cabang: Option<String>,
+}
+
+async fn resolve_supervisor(
+    state: &AppState,
+    role_hint: Option<&str>,
+    raw_name: &str,
+    cabang_hint: Option<&str>,
+) -> Result<Option<(String, String, String)>, TempadError> {
+    let clean_name = raw_name.trim();
+    let target_alnum = normalize_alnum_upper(clean_name);
+    if target_alnum.len() < 2 {
+        return Ok(None);
+    }
+    let cab_clean = cabang_hint
+        .map(str::trim)
+        .filter(|c| !c.is_empty() && *c != "-");
+
+    // 1. Cari di RAM MasterCache (<0.05ms)
+    {
+        let cache = state.cache.read().await;
+        if !cache.supervisors.is_empty() {
+            let role_ok = |r: &str| role_hint.map(|rh| r == rh).unwrap_or(true);
+            let cab_ok = |c: &str| {
+                cab_clean
+                    .map(|ch| c.eq_ignore_ascii_case(ch))
+                    .unwrap_or(true)
+            };
+
+            // Prioritas 1: exact name (case-insensitive) + cabang cocok
+            if let Some(m) = cache.supervisors.iter().find(|s| {
+                role_ok(&s.role) && cab_ok(&s.cabang) && s.nama.eq_ignore_ascii_case(clean_name)
+            }) {
+                return Ok(Some((m.role.clone(), m.nama.clone(), m.cabang.clone())));
+            }
+
+            // Prioritas 2: alphanumeric-normalized exact (mis. "ABDULSALIM" == "ABDUL SALIM") + cabang cocok
+            if let Some(m) = cache.supervisors.iter().find(|s| {
+                role_ok(&s.role)
+                    && cab_ok(&s.cabang)
+                    && normalize_alnum_upper(&s.nama) == target_alnum
+            }) {
+                return Ok(Some((m.role.clone(), m.nama.clone(), m.cabang.clone())));
+            }
+
+            // Prioritas 3: tanpa filter cabang jika cabang di riwayat lama tidak cocok
+            if cab_clean.is_some() {
+                if let Some(m) = cache.supervisors.iter().find(|s| {
+                    role_ok(&s.role) && normalize_alnum_upper(&s.nama) == target_alnum
+                }) {
+                    return Ok(Some((m.role.clone(), m.nama.clone(), m.cabang.clone())));
+                }
+            }
+
+            // Prioritas 4: starts_with alnum jika slug minimal 4 karakter
+            if target_alnum.len() >= 4 {
+                if let Some(m) = cache.supervisors.iter().find(|s| {
+                    role_ok(&s.role)
+                        && cab_ok(&s.cabang)
+                        && normalize_alnum_upper(&s.nama).starts_with(&target_alnum)
+                }) {
+                    return Ok(Some((m.role.clone(), m.nama.clone(), m.cabang.clone())));
+                }
+            }
+        }
+    }
+
+    // 2. Fallback SQL langsung ke master_toko (aman saat cold-start sebelum MasterCache selesai)
+    let roles_to_check: Vec<&str> = match role_hint {
+        Some("AC") => vec!["AC"],
+        Some("AM") => vec!["AM"],
+        _ => vec!["AC", "AM"],
+    };
+
+    for r in roles_to_check {
+        let sql = if r == "AC" {
+            r#"
+            SELECT TRIM(nama_ac) AS nama, COALESCE(NULLIF(TRIM(cabang), ''), '-') AS cabang
+            FROM public.master_toko
+            WHERE nama_ac IS NOT NULL
+              AND REGEXP_REPLACE(UPPER(nama_ac), '[^A-Z0-9]', '', 'g') = $1
+            LIMIT 1
+            "#
+        } else {
+            r#"
+            SELECT TRIM(nama_am) AS nama, COALESCE(NULLIF(TRIM(cabang), ''), '-') AS cabang
+            FROM public.master_toko
+            WHERE nama_am IS NOT NULL
+              AND REGEXP_REPLACE(UPPER(nama_am), '[^A-Z0-9]', '', 'g') = $1
+            LIMIT 1
+            "#
+        };
+        let found = sqlx::query_as::<_, SqlSupervisorMatch>(sql)
+            .bind(&target_alnum)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(|e| TempadError::internal(e.to_string()))?;
+
+        if let Some(m) = found {
+            return Ok(Some((
+                r.to_string(),
+                m.nama,
+                m.cabang.unwrap_or_else(|| "-".to_string()),
+            )));
+        }
+    }
+
+    Ok(None)
+}
+
+fn build_toko_session(store: &MasterTokoRow, actor_name: &str, actor_position: &str) -> TempadSession {
+    let tipe_toko = match store.tipe_toko.as_deref() {
+        Some("DS") => Some("DS".to_string()),
+        Some("REG") => Some("REG".to_string()),
+        _ => None,
+    };
+
+    TempadSession::Toko {
+        kode_toko: store.kode_toko.clone(),
+        nama_toko: store.nama_toko.clone(),
+        cabang: store
+            .cabang
+            .clone()
+            .filter(|c| !c.trim().is_empty())
+            .unwrap_or_else(|| "-".to_string()),
+        tipe_toko,
+        nama_ac: store.nama_ac.clone(),
+        nama_am: store.nama_am.clone(),
+        actor_name: actor_name.trim().chars().take(60).collect(),
+        actor_position: actor_position.trim().chars().take(30).collect(),
+    }
 }
 
 /// POST /api/auth/select
@@ -274,8 +469,6 @@ pub async fn select_session(
     jar: CookieJar,
     Json(body): Json<SelectSessionBody>,
 ) -> Result<(CookieJar, Json<Value>), TempadError> {
-    let cache = state.cache.read().await;
-
     let (session, redirect_to) = match body {
         SelectSessionBody::Toko {
             kode_toko,
@@ -286,100 +479,65 @@ pub async fn select_session(
             if code.len() < 2 {
                 return Err(TempadError::bad_request("Kode toko minimal 2 karakter."));
             }
-            let store = cache.get_store(&code).ok_or_else(|| {
+            let store = resolve_store(&state, &code).await?.ok_or_else(|| {
                 TempadError::not_found(format!(
                     "Kode toko \"{code}\" tidak ditemukan di master toko."
                 ))
             })?;
 
-            let tipe_toko = match store.tipe_toko.as_deref() {
-                Some("DS") => Some("DS".to_string()),
-                Some("REG") => Some("REG".to_string()),
-                _ => None,
-            };
-
-            (
-                TempadSession::Toko {
-                    kode_toko: store.kode_toko.clone(),
-                    nama_toko: store.nama_toko.clone(),
-                    cabang: store
-                        .cabang
-                        .clone()
-                        .unwrap_or_else(|| "-".to_string()),
-                    tipe_toko,
-                    nama_ac: store.nama_ac.clone(),
-                    nama_am: store.nama_am.clone(),
-                    actor_name: actor_name.trim().chars().take(60).collect(),
-                    actor_position: actor_position.trim().chars().take(30).collect(),
-                },
-                "/toko",
-            )
+            (build_toko_session(&store, &actor_name, &actor_position), "/toko/")
         }
         SelectSessionBody::Ac {
             cabang,
             supervisor_name,
         } => {
-            let cab = cabang.trim();
             let sup = supervisor_name.trim();
-            if cab.is_empty() || sup.len() < 2 {
-                return Err(TempadError::bad_request("Cabang dan Nama AC wajib dipilih."));
+            if sup.len() < 2 {
+                return Err(TempadError::bad_request("Nama AC wajib dipilih."));
             }
-            let matched = cache
-                .supervisors
-                .iter()
-                .find(|s| {
-                    s.role == "AC"
-                        && s.nama.eq_ignore_ascii_case(sup)
-                        && (cab == "-" || s.cabang.eq_ignore_ascii_case(cab))
-                })
-                .ok_or_else(|| {
-                    TempadError::not_found(format!(
-                        "Nama AC \"{sup}\" tidak ditemukan di cabang {cab}."
-                    ))
-                })?;
+            let (_, nama, matched_cabang) =
+                resolve_supervisor(&state, Some("AC"), sup, Some(&cabang))
+                    .await?
+                    .ok_or_else(|| {
+                        TempadError::not_found(format!(
+                            "Nama AC \"{sup}\" tidak ditemukan di master toko."
+                        ))
+                    })?;
 
             (
                 TempadSession::Ac {
-                    cabang: matched.cabang.clone(),
-                    supervisor_name: matched.nama.clone(),
+                    cabang: matched_cabang,
+                    supervisor_name: nama,
                 },
-                "/ac-am",
+                "/ac-am/",
             )
         }
         SelectSessionBody::Am {
             cabang,
             supervisor_name,
         } => {
-            let cab = cabang.trim();
             let sup = supervisor_name.trim();
-            if cab.is_empty() || sup.len() < 2 {
-                return Err(TempadError::bad_request("Cabang dan Nama AM wajib dipilih."));
+            if sup.len() < 2 {
+                return Err(TempadError::bad_request("Nama AM wajib dipilih."));
             }
-            let matched = cache
-                .supervisors
-                .iter()
-                .find(|s| {
-                    s.role == "AM"
-                        && s.nama.eq_ignore_ascii_case(sup)
-                        && (cab == "-" || s.cabang.eq_ignore_ascii_case(cab))
-                })
-                .ok_or_else(|| {
-                    TempadError::not_found(format!(
-                        "Nama AM \"{sup}\" tidak ditemukan di cabang {cab}."
-                    ))
-                })?;
+            let (_, nama, matched_cabang) =
+                resolve_supervisor(&state, Some("AM"), sup, Some(&cabang))
+                    .await?
+                    .ok_or_else(|| {
+                        TempadError::not_found(format!(
+                            "Nama AM \"{sup}\" tidak ditemukan di master toko."
+                        ))
+                    })?;
 
             (
                 TempadSession::Am {
-                    cabang: matched.cabang.clone(),
-                    supervisor_name: matched.nama.clone(),
+                    cabang: matched_cabang,
+                    supervisor_name: nama,
                 },
-                "/ac-am",
+                "/ac-am/",
             )
         }
     };
-
-    drop(cache);
 
     let token = create_tempad_token(&session, &state.config.tempad_auth_secret)
         .map_err(TempadError::internal)?;
@@ -393,6 +551,123 @@ pub async fn select_session(
             "session": session,
         })),
     ))
+}
+
+async fn serve_static_subfile(static_dir: &str, subdir: &str, filename: &str) -> Response {
+    if filename.contains('/') || filename.contains('\\') || filename.contains("..") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let path = PathBuf::from(static_dir).join(subdir).join(filename);
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => {
+            let ct = if filename.ends_with(".html") {
+                "text/html; charset=utf-8"
+            } else if filename.ends_with(".txt") {
+                "text/plain; charset=utf-8"
+            } else if filename.ends_with(".js") {
+                "text/javascript; charset=utf-8"
+            } else if filename.ends_with(".css") {
+                "text/css; charset=utf-8"
+            } else {
+                "application/octet-stream"
+            };
+            let mut res = (StatusCode::OK, bytes).into_response();
+            res.headers_mut()
+                .insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
+            res
+        }
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// GET /toko/{kode} — Link khusus Anak Toko (contoh: /toko/2S77)
+pub async fn direct_toko_link(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path(raw_kode): Path<String>,
+) -> Response {
+    if raw_kode.starts_with("__next") || raw_kode.contains('.') {
+        return serve_static_subfile(&state.config.tempad_static_dir, "toko", &raw_kode).await;
+    }
+
+    let code = normalize_alnum_upper(&raw_kode);
+    if let Ok(Some(store)) = resolve_store(&state, &code).await {
+        let session = build_toko_session(&store, "", "");
+        if let Ok(token) = create_tempad_token(&session, &state.config.tempad_auth_secret) {
+            let jar = jar.add(build_tempad_cookie(token, state.config.cookie_secure));
+            return (jar, Redirect::temporary("/toko/?via=link")).into_response();
+        }
+    }
+
+    let fallback = format!("/?toko={}", encode_query_component(&code));
+    Redirect::temporary(&fallback).into_response()
+}
+
+#[derive(Deserialize, Default)]
+pub struct DirectAcAmQuery {
+    pub cabang: Option<String>,
+}
+
+/// GET /ac-am/{slug} — Link khusus AC / AM (contoh: /ac-am/acABDULSALIM atau /ac-am/amBUDISANTOSO)
+pub async fn direct_ac_am_link(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path(raw_slug): Path<String>,
+    Query(query): Query<DirectAcAmQuery>,
+) -> Response {
+    if raw_slug.starts_with("__next") || raw_slug.contains('.') {
+        return serve_static_subfile(&state.config.tempad_static_dir, "ac-am", &raw_slug).await;
+    }
+
+    let trimmed = raw_slug.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let cabang_hint = query.cabang.as_deref();
+
+    // Cek prefix "ac" atau "am" di depan slug (contoh: acABDULSALIM, amBUDISANTOSO)
+    let mut matched: Option<(String, String, String)> = None;
+    if (lower.starts_with("ac") || lower.starts_with("am")) && trimmed.len() >= 4 {
+        let role_prefix = if lower.starts_with("ac") { "AC" } else { "AM" };
+        let stripped_name = &trimmed[2..];
+        if let Ok(Some(found)) =
+            resolve_supervisor(&state, Some(role_prefix), stripped_name, cabang_hint).await
+        {
+            matched = Some(found);
+        }
+    }
+
+    // Fallback: coba cocokkan seluruh slug (untuk nama seperti ACHMAD / AMIN tanpa prefix)
+    if matched.is_none() {
+        if let Ok(Some(found)) = resolve_supervisor(&state, None, trimmed, cabang_hint).await {
+            matched = Some(found);
+        }
+    }
+
+    if let Some((role, nama, cabang)) = matched {
+        let session = if role == "AM" {
+            TempadSession::Am {
+                cabang,
+                supervisor_name: nama,
+            }
+        } else {
+            TempadSession::Ac {
+                cabang,
+                supervisor_name: nama,
+            }
+        };
+        if let Ok(token) = create_tempad_token(&session, &state.config.tempad_auth_secret) {
+            let jar = jar.add(build_tempad_cookie(token, state.config.cookie_secure));
+            return (jar, Redirect::temporary("/ac-am/?via=link")).into_response();
+        }
+    }
+
+    let search_seed = if (lower.starts_with("ac") || lower.starts_with("am")) && trimmed.len() >= 4
+    {
+        &trimmed[2..]
+    } else {
+        trimmed
+    };
+    let fallback = format!("/?mode=ac-am&q={}", encode_query_component(search_seed));
+    Redirect::temporary(&fallback).into_response()
 }
 
 /// POST /api/auth/logout

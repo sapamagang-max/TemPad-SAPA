@@ -1,10 +1,14 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
   Check,
   ChevronDown,
   Copy,
+  GripVertical,
   Loader2,
   Plus,
   Save,
@@ -17,9 +21,16 @@ import {
   parseTicketToAcSpreadsheet,
   type AcOrderStatus,
 } from "@/lib/ac-am-status";
-import type { DropdownOptionItem } from "@/types/database";
+import {
+  columnIndexToLetter,
+  getColumnWidth,
+  SHEET_COLUMN_MAP,
+  type SheetColumnId,
+  type SheetLayoutPrefs,
+} from "@/lib/sheet-layout";
+import { SlaBadge } from "@/components/SlaBadge";
 import { SyncSourceBadge } from "@/components/SyncSourceBadge";
-import type { MonitoringTicket } from "@/types/database";
+import type { DropdownOptionItem, MonitoringTicket } from "@/types/database";
 
 interface SheetRowDraft {
   statusPesanan: AcOrderStatus;
@@ -35,6 +46,13 @@ interface ActivePopoverState {
   openUp: boolean;
 }
 
+interface ActiveCellState {
+  ticketId: number;
+  colId: SheetColumnId;
+  rowNumber: number;
+  colLetter: string;
+}
+
 export interface AcSpreadsheetSavePayload {
   status: string;
   grouping: string | null;
@@ -45,19 +63,49 @@ interface AcAmSpreadsheetProps {
   tickets: MonitoringTicket[];
   groupingOptions: DropdownOptionItem[];
   reqBatalOptions: DropdownOptionItem[];
+  layoutPrefs: SheetLayoutPrefs;
+  onChangeLayoutPrefs: (
+    updater: (prev: SheetLayoutPrefs) => SheetLayoutPrefs
+  ) => void;
   onAddReqBatalOption: (label: string) => Promise<DropdownOptionItem>;
   onSaveRow: (
     ticket: MonitoringTicket,
     payload: AcSpreadsheetSavePayload
   ) => Promise<void>;
+  caption?: string;
+  showFormulaBar?: boolean;
+}
+
+const ROW_NUM_COL_WIDTH = 44;
+
+const collator = new Intl.Collator("id", {
+  numeric: true,
+  sensitivity: "base",
+});
+
+function getSlaScore(sla: string | null | undefined): number {
+  const raw = (sla ?? "").trim();
+  const match = raw.match(/^(\d+)\./);
+  return match ? Number(match[1]) : 0;
+}
+
+function getJamMinutes(jam: string | null | undefined): number {
+  const raw = (jam ?? "").trim().replace(".", ":");
+  const [h, m] = raw.split(":").map((n) => Number(n));
+  if (Number.isNaN(h)) return -1;
+  return h * 60 + (Number.isNaN(m) ? 0 : m);
 }
 
 export function AcAmSpreadsheet({
   tickets,
   groupingOptions,
   reqBatalOptions,
+  layoutPrefs,
+  onChangeLayoutPrefs,
   onAddReqBatalOption,
   onSaveRow,
+  caption = "Spreadsheet Pendingan AC/AM",
+  showFormulaBar = true,
 }: AcAmSpreadsheetProps) {
   const [drafts, setDrafts] = useState<Record<number, SheetRowDraft>>({});
   const [savingIds, setSavingIds] = useState<Record<number, boolean>>({});
@@ -65,6 +113,19 @@ export function AcAmSpreadsheet({
   const [savingAll, setSavingAll] = useState(false);
   const [copiedId, setCopiedId] = useState<number | null>(null);
 
+  const [activeCell, setActiveCell] = useState<ActiveCellState | null>(null);
+  const [sortState, setSortState] = useState<{
+    colId: SheetColumnId;
+    direction: "ascending" | "descending";
+  } | null>(null);
+  const [sortAnnouncement, setSortAnnouncement] = useState("");
+
+  // Column drag-reorder & resize states
+  const [draggingCol, setDraggingCol] = useState<SheetColumnId | null>(null);
+  const [dragOverCol, setDragOverCol] = useState<SheetColumnId | null>(null);
+  const [resizingCol, setResizingCol] = useState<SheetColumnId | null>(null);
+
+  // Dropdown popover states
   const [popover, setPopover] = useState<ActivePopoverState | null>(null);
   const [popoverSearch, setPopoverSearch] = useState("");
   const [showAddNew, setShowAddNew] = useState(false);
@@ -95,8 +156,111 @@ export function AcAmSpreadsheet({
     };
   }, [popover]);
 
+  const visibleColumns = useMemo(() => {
+    const hiddenSet = new Set(layoutPrefs.hidden);
+    const cols = layoutPrefs.order.filter((id) => !hiddenSet.has(id));
+    return cols.length > 0 ? cols : (["kode_toko", "shipment", "status_pesanan", "aksi"] as SheetColumnId[]);
+  }, [layoutPrefs.order, layoutPrefs.hidden]);
+
+  // Sticky left pixel offsets for frozen columns
+  const stickyOffsets = useMemo(() => {
+    const offsets: Partial<Record<SheetColumnId, number>> = {};
+    let left = ROW_NUM_COL_WIDTH;
+    const maxFreeze = Math.min(layoutPrefs.freezeCount, Math.max(0, visibleColumns.length - 1));
+    for (let i = 0; i < maxFreeze; i++) {
+      const colId = visibleColumns[i];
+      offsets[colId] = left;
+      left += getColumnWidth(colId, layoutPrefs);
+    }
+    return offsets;
+  }, [visibleColumns, layoutPrefs]);
+
+  const lastFrozenColId = useMemo(() => {
+    const maxFreeze = Math.min(layoutPrefs.freezeCount, Math.max(0, visibleColumns.length - 1));
+    return maxFreeze > 0 ? visibleColumns[maxFreeze - 1] : null;
+  }, [visibleColumns, layoutPrefs.freezeCount]);
+
+  const totalTableWidth = useMemo(() => {
+    return (
+      ROW_NUM_COL_WIDTH +
+      visibleColumns.reduce(
+        (sum, colId) => sum + getColumnWidth(colId, layoutPrefs),
+        0
+      )
+    );
+  }, [visibleColumns, layoutPrefs]);
+
   function getRowValues(ticket: MonitoringTicket): SheetRowDraft {
     return drafts[ticket.id] ?? parseTicketToAcSpreadsheet(ticket);
+  }
+
+  const sortedTickets = useMemo(() => {
+    if (!sortState) return tickets;
+    const factor = sortState.direction === "ascending" ? 1 : -1;
+    const copy = [...tickets];
+    copy.sort((a, b) => {
+      switch (sortState.colId) {
+        case "kode_toko":
+          return factor * collator.compare(a.kode_toko ?? "", b.kode_toko ?? "");
+        case "nama_toko":
+          return factor * collator.compare(a.nama_toko ?? "", b.nama_toko ?? "");
+        case "shipment":
+          return factor * collator.compare(a.shipment, b.shipment);
+        case "nama_konsumen":
+          return factor * collator.compare(a.nama_konsumen ?? "", b.nama_konsumen ?? "");
+        case "sla":
+          return factor * (getSlaScore(a.sla) - getSlaScore(b.sla));
+        case "jam":
+          return (
+            factor *
+            (getJamMinutes(a.last_jam ?? a.jam) -
+              getJamMinutes(b.last_jam ?? b.jam))
+          );
+        case "tipe":
+          return factor * collator.compare(a.tipe, b.tipe);
+        case "status_order_pusat":
+          return (
+            factor *
+            collator.compare(
+              a.status_order_pusat ?? "",
+              b.status_order_pusat ?? ""
+            )
+          );
+        case "updated_by":
+          return (
+            factor *
+            collator.compare(a.updated_by ?? "", b.updated_by ?? "")
+          );
+        case "status_pesanan": {
+          const av = (drafts[a.id] ?? parseTicketToAcSpreadsheet(a)).statusPesanan;
+          const bv = (drafts[b.id] ?? parseTicketToAcSpreadsheet(b)).statusPesanan;
+          return factor * collator.compare(av, bv);
+        }
+        case "kategori_alasan": {
+          const av = (drafts[a.id] ?? parseTicketToAcSpreadsheet(a)).kategoriAlasan;
+          const bv = (drafts[b.id] ?? parseTicketToAcSpreadsheet(b)).kategoriAlasan;
+          return factor * collator.compare(av, bv);
+        }
+        default:
+          return 0;
+      }
+    });
+    return copy;
+  }, [tickets, sortState, drafts]);
+
+  function handleSort(colId: SheetColumnId) {
+    const colDef = SHEET_COLUMN_MAP[colId];
+    if (!colDef.sortable) return;
+    setSortState((prev) => {
+      const nextDir =
+        prev && prev.colId === colId && prev.direction === "ascending"
+          ? "descending"
+          : "ascending";
+      setSortAnnouncement(
+        `Diurutkan berdasarkan ${colDef.label}, ${nextDir === "ascending" ? "naik" : "turun"}, ${tickets.length} baris`
+      );
+      return { colId, direction: nextDir };
+    });
   }
 
   function updateRowDraft(
@@ -116,16 +280,84 @@ export function AcAmSpreadsheet({
     });
   }
 
+  function startColumnResize(
+    e: React.PointerEvent<HTMLDivElement>,
+    colId: SheetColumnId
+  ) {
+    e.preventDefault();
+    e.stopPropagation();
+    const startX = e.clientX;
+    const startWidth = getColumnWidth(colId, layoutPrefs);
+    const colDef = SHEET_COLUMN_MAP[colId];
+    setResizingCol(colId);
+
+    const onMove = (moveEvent: PointerEvent) => {
+      const delta = moveEvent.clientX - startX;
+      const nextWidth = Math.max(
+        colDef.minWidth,
+        Math.min(colDef.maxWidth, Math.round(startWidth + delta))
+      );
+      onChangeLayoutPrefs((prev) => ({
+        ...prev,
+        widths: { ...prev.widths, [colId]: nextWidth },
+      }));
+    };
+
+    const onUp = () => {
+      setResizingCol(null);
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  }
+
+  function resetColumnWidth(colId: SheetColumnId) {
+    onChangeLayoutPrefs((prev) => {
+      const nextWidths = { ...prev.widths };
+      delete nextWidths[colId];
+      return { ...prev, widths: nextWidths };
+    });
+  }
+
+  function handleDropColumn(targetColId: SheetColumnId) {
+    if (!draggingCol || draggingCol === targetColId) {
+      setDraggingCol(null);
+      setDragOverCol(null);
+      return;
+    }
+    onChangeLayoutPrefs((prev) => {
+      const nextOrder = [...prev.order];
+      const fromIdx = nextOrder.indexOf(draggingCol);
+      const toIdx = nextOrder.indexOf(targetColId);
+      if (fromIdx < 0 || toIdx < 0) return prev;
+      nextOrder.splice(fromIdx, 1);
+      nextOrder.splice(toIdx, 0, draggingCol);
+      return { ...prev, order: nextOrder };
+    });
+    setDraggingCol(null);
+    setDragOverCol(null);
+  }
+
   function openCellPopover(
     e: React.MouseEvent<HTMLButtonElement>,
     ticketId: number,
-    column: "STATUS" | "CATEGORY"
+    column: "STATUS" | "CATEGORY",
+    rowNumber: number,
+    colLetter: string
   ) {
     const rect = e.currentTarget.getBoundingClientRect();
     const spaceBelow = window.innerHeight - rect.bottom;
     const openUp = spaceBelow < 320 && rect.top > 300;
     const width = 310;
     const left = Math.min(rect.left, window.innerWidth - width - 16);
+    setActiveCell({
+      ticketId,
+      colId: column === "STATUS" ? "status_pesanan" : "kategori_alasan",
+      rowNumber,
+      colLetter,
+    });
     setPopoverSearch("");
     setShowAddNew(false);
     setNewCategoryInput("");
@@ -141,9 +373,7 @@ export function AcAmSpreadsheet({
 
   async function saveSingleRow(ticket: MonitoringTicket) {
     const row = getRowValues(ticket);
-    if (!row.statusPesanan) {
-      return;
-    }
+    if (!row.statusPesanan) return;
 
     setSavingIds((prev) => ({ ...prev, [ticket.id]: true }));
     try {
@@ -160,7 +390,7 @@ export function AcAmSpreadsheet({
     }
   }
 
-  const dirtyTickets = tickets.filter((t) => {
+  const dirtyTickets = sortedTickets.filter((t) => {
     const d = drafts[t.id];
     return Boolean(d && d.statusPesanan);
   });
@@ -186,7 +416,7 @@ export function AcAmSpreadsheet({
   }
 
   const activePopoverTicket = popover
-    ? tickets.find((t) => t.id === popover.ticketId) ?? null
+    ? sortedTickets.find((t) => t.id === popover.ticketId) ?? null
     : null;
   const activePopoverRow = activePopoverTicket
     ? getRowValues(activePopoverTicket)
@@ -220,252 +450,690 @@ export function AcAmSpreadsheet({
     }
   }
 
+  // Formula bar display value for active cell
+  const activeTicketForFormula = activeCell
+    ? sortedTickets.find((t) => t.id === activeCell.ticketId) ?? null
+    : null;
+
+  const formulaBarValue = useMemo(() => {
+    if (!activeCell || !activeTicketForFormula) return "";
+    const row = drafts[activeTicketForFormula.id] ?? parseTicketToAcSpreadsheet(activeTicketForFormula);
+    switch (activeCell.colId) {
+      case "kode_toko":
+        return activeTicketForFormula.kode_toko ?? "";
+      case "nama_toko":
+        return activeTicketForFormula.nama_toko ?? "";
+      case "shipment":
+        return activeTicketForFormula.shipment;
+      case "nama_konsumen":
+        return activeTicketForFormula.nama_konsumen ?? "";
+      case "sla":
+        return activeTicketForFormula.sla ?? "";
+      case "status_pesanan":
+        return row.statusPesanan || "(Belum dipilih)";
+      case "kategori_alasan":
+        return row.kategoriAlasan || "";
+      case "deskripsi":
+        return row.deskripsi;
+      case "jam":
+        return activeTicketForFormula.last_jam ?? activeTicketForFormula.jam;
+      case "tipe":
+        return activeTicketForFormula.tipe;
+      case "info_toko":
+        return [
+          activeTicketForFormula.kondisi_motor
+            ? `Motor: ${activeTicketForFormula.kondisi_motor}`
+            : null,
+          typeof activeTicketForFormula.jumlah_personil === "number"
+            ? `Personil: ${activeTicketForFormula.jumlah_personil}`
+            : null,
+        ]
+          .filter(Boolean)
+          .join(" • ");
+      case "status_order_pusat":
+        return activeTicketForFormula.status_order_pusat ?? "";
+      case "updated_by":
+        return activeTicketForFormula.updated_by ?? activeTicketForFormula.status;
+      default:
+        return "";
+    }
+  }, [activeCell, activeTicketForFormula, drafts]);
+
+  const cellPaddingClass =
+    layoutPrefs.density === "compact"
+      ? "px-2 py-1 text-[12px]"
+      : layoutPrefs.density === "comfortable"
+        ? "px-3 py-2.5 text-[13.5px]"
+        : "px-2.5 py-1.5 text-[13px]";
+
+  const textWrapClass = layoutPrefs.wrapText
+    ? "whitespace-normal break-words"
+    : "whitespace-nowrap truncate";
+
+  function renderCellContent(
+    colId: SheetColumnId,
+    ticket: MonitoringTicket,
+    row: SheetRowDraft,
+    rowNumber: number,
+    colLetter: string,
+    isDirty: boolean,
+    isSaving: boolean,
+    isSaved: boolean
+  ) {
+    const statusMeta = getAcStatusMeta(row.statusPesanan);
+    const needsCategory = statusMeta?.needsCategory ?? "NONE";
+
+    switch (colId) {
+      case "kode_toko":
+        return (
+          <div className={cellPaddingClass}>
+            <div className={`font-mono font-bold text-slate-900 ${textWrapClass}`}>
+              {ticket.kode_toko || "-"}
+            </div>
+            {layoutPrefs.density !== "compact" &&
+              (ticket.updated_by || ticket.status !== "Belum") && (
+                <div className="mt-0.5 font-sans">
+                  <SyncSourceBadge
+                    status={ticket.status}
+                    updatedBy={ticket.updated_by}
+                  />
+                </div>
+              )}
+          </div>
+        );
+
+      case "nama_toko":
+        return (
+          <div
+            className={`${cellPaddingClass} font-medium text-slate-800 ${textWrapClass}`}
+            title={ticket.nama_toko ?? undefined}
+          >
+            {ticket.nama_toko || "-"}
+          </div>
+        );
+
+      case "shipment":
+        return (
+          <div className={`${cellPaddingClass} flex items-center justify-between gap-1`}>
+            <span
+              className={`min-w-0 font-mono font-semibold text-slate-900 ${textWrapClass}`}
+              title={ticket.shipment}
+            >
+              {ticket.shipment}
+            </span>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                copyShipment(ticket);
+              }}
+              aria-label={`Salin ${ticket.shipment}`}
+              title="Salin No. Shipment"
+              className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-slate-400 hover:bg-slate-200/80 hover:text-slate-700"
+            >
+              {copiedId === ticket.id ? (
+                <Check className="h-3.5 w-3.5 text-[#107C41]" aria-hidden="true" />
+              ) : (
+                <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+            </button>
+          </div>
+        );
+
+      case "nama_konsumen":
+        return (
+          <div
+            className={`${cellPaddingClass} font-medium text-slate-800 ${textWrapClass}`}
+            title={ticket.nama_konsumen ?? undefined}
+          >
+            {ticket.nama_konsumen || "-"}
+          </div>
+        );
+
+      case "sla":
+        return (
+          <div className={cellPaddingClass}>
+            {ticket.sla ? <SlaBadge sla={ticket.sla} /> : <span className="text-slate-400">—</span>}
+          </div>
+        );
+
+      case "jam":
+        return (
+          <div className={`${cellPaddingClass} text-center font-mono font-semibold tabular-nums text-slate-700`}>
+            {(ticket.last_jam ?? ticket.jam).replace(/\./g, ":")}
+          </div>
+        );
+
+      case "tipe":
+        return (
+          <div className={`${cellPaddingClass} text-center`}>
+            <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-bold text-slate-700">
+              {ticket.tipe}
+            </span>
+          </div>
+        );
+
+      case "info_toko": {
+        const parts = [
+          ticket.kondisi_motor ? ticket.kondisi_motor : null,
+          typeof ticket.jumlah_personil === "number"
+            ? `${ticket.jumlah_personil} org`
+            : null,
+        ].filter(Boolean);
+        return (
+          <div
+            className={`${cellPaddingClass} text-xs text-slate-600 ${textWrapClass}`}
+            title={parts.join(" • ") || undefined}
+          >
+            {parts.length > 0 ? parts.join(" • ") : <span className="text-slate-400">—</span>}
+          </div>
+        );
+      }
+
+      case "status_order_pusat":
+        return (
+          <div
+            className={`${cellPaddingClass} text-xs text-slate-700 ${textWrapClass}`}
+            title={ticket.status_order_pusat ?? undefined}
+          >
+            {ticket.status_order_pusat || "—"}
+          </div>
+        );
+
+      case "updated_by":
+        return (
+          <div className={cellPaddingClass}>
+            <SyncSourceBadge status={ticket.status} updatedBy={ticket.updated_by} />
+          </div>
+        );
+
+      case "status_pesanan":
+        return (
+          <div className="p-0.5">
+            <button
+              type="button"
+              onClick={(e) =>
+                openCellPopover(e, ticket.id, "STATUS", rowNumber, colLetter)
+              }
+              className="flex min-h-[30px] w-full items-center justify-between gap-1.5 rounded px-2 py-1 text-left hover:bg-slate-100/80 focus:outline-none"
+            >
+              {statusMeta ? (
+                <span
+                  className={`inline-flex max-w-[calc(100%-20px)] items-center truncate rounded-full border px-2 py-0.5 text-[11px] font-bold leading-tight ${statusMeta.pillClass}`}
+                  title={statusMeta.label}
+                >
+                  <span className="truncate">{statusMeta.label}</span>
+                </span>
+              ) : (
+                <span className="truncate text-xs text-slate-400">
+                  Pilih status...
+                </span>
+              )}
+              <ChevronDown
+                className="h-3.5 w-3.5 shrink-0 text-slate-400"
+                aria-hidden="true"
+              />
+            </button>
+          </div>
+        );
+
+      case "kategori_alasan":
+        return (
+          <div className="p-0.5">
+            {needsCategory === "NONE" ? (
+              <div className="px-2 py-1.5 text-xs text-slate-400">
+                {row.statusPesanan ? "Tidak perlu" : "—"}
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={(e) =>
+                  openCellPopover(e, ticket.id, "CATEGORY", rowNumber, colLetter)
+                }
+                className="flex min-h-[30px] w-full items-center justify-between gap-1.5 rounded px-2 py-1 text-left hover:bg-slate-100/80 focus:outline-none"
+              >
+                {row.kategoriAlasan ? (
+                  <span
+                    className="inline-flex max-w-[calc(100%-20px)] items-center rounded-full border border-slate-300 bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-800"
+                    title={row.kategoriAlasan}
+                  >
+                    <span className="truncate">{row.kategoriAlasan}</span>
+                  </span>
+                ) : (
+                  <span className="truncate text-xs font-semibold text-[#1A73E8]">
+                    {needsCategory === "REQ_BATAL"
+                      ? "Pilih alasan batal..."
+                      : "Pilih grouping..."}
+                  </span>
+                )}
+                <ChevronDown
+                  className="h-3.5 w-3.5 shrink-0 text-slate-400"
+                  aria-hidden="true"
+                />
+              </button>
+            )}
+          </div>
+        );
+
+      case "deskripsi":
+        return (
+          <div className="p-0.5">
+            <input
+              type="text"
+              data-sheet-desc-row={rowNumber}
+              value={row.deskripsi}
+              onFocus={() =>
+                setActiveCell({
+                  ticketId: ticket.id,
+                  colId: "deskripsi",
+                  rowNumber,
+                  colLetter,
+                })
+              }
+              onChange={(e) =>
+                updateRowDraft(ticket, { deskripsi: e.target.value })
+              }
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  void saveSingleRow(ticket);
+                } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                  const targetRow =
+                    e.key === "ArrowDown" ? rowNumber + 1 : rowNumber - 1;
+                  const nextInput = document.querySelector<HTMLInputElement>(
+                    `input[data-sheet-desc-row="${targetRow}"]`
+                  );
+                  if (nextInput) {
+                    e.preventDefault();
+                    nextInput.focus();
+                  }
+                }
+              }}
+              placeholder="Ketik kendala..."
+              aria-label={`Deskripsi ${ticket.shipment}`}
+              className={`w-full bg-transparent px-2 text-slate-900 placeholder:text-slate-400 focus:outline-none ${
+                layoutPrefs.density === "compact"
+                  ? "py-1 text-[12px]"
+                  : "py-1.5 text-[13px]"
+              }`}
+            />
+          </div>
+        );
+
+      case "aksi":
+        return (
+          <div className="p-1 text-center">
+            <button
+              type="button"
+              onClick={() => void saveSingleRow(ticket)}
+              disabled={isSaving || !row.statusPesanan}
+              className={`inline-flex h-7 w-full items-center justify-center gap-1 rounded px-2 text-xs font-bold transition-colors disabled:opacity-35 ${
+                isDirty
+                  ? "bg-[#107C41] text-white hover:bg-[#0B5A30]"
+                  : isSaved
+                    ? "bg-emerald-100 text-emerald-800"
+                    : "border border-slate-300 bg-slate-50 text-slate-700 hover:bg-slate-200"
+              }`}
+            >
+              {isSaving ? (
+                <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+              ) : isSaved && !isDirty ? (
+                <>
+                  <Check className="h-3 w-3" aria-hidden="true" />
+                  <span>Oke</span>
+                </>
+              ) : (
+                <span>Simpan</span>
+              )}
+            </button>
+          </div>
+        );
+    }
+  }
+
   return (
-    <div className="space-y-2.5">
+    <div className="flex flex-col">
+      {/* Live region untuk screen reader saat sort berubah */}
+      <div role="status" className="sr-only-live">
+        {sortAnnouncement}
+      </div>
+
+      {/* Formula Bar Interaktif ala Excel / Google Sheets */}
+      {showFormulaBar && (
+        <div className="flex items-center gap-2 border-b border-slate-300 bg-white px-2.5 py-1.5 text-xs">
+          <div
+            title="Koordinat sel aktif"
+            className="flex h-7 w-14 shrink-0 items-center justify-center rounded border border-slate-300 bg-slate-50 font-mono text-xs font-bold text-slate-700"
+          >
+            {activeCell ? `${activeCell.colLetter}${activeCell.rowNumber}` : "A1"}
+          </div>
+          <span className="shrink-0 font-serif text-sm font-bold italic text-slate-400 select-none">
+            fx
+          </span>
+          {activeCell?.colId === "deskripsi" && activeTicketForFormula ? (
+            <input
+              type="text"
+              value={formulaBarValue}
+              onChange={(e) =>
+                updateRowDraft(activeTicketForFormula, {
+                  deskripsi: e.target.value,
+                })
+              }
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  void saveSingleRow(activeTicketForFormula);
+                }
+              }}
+              placeholder="Edit deskripsi langsung di formula bar..."
+              aria-label="Formula bar edit deskripsi"
+              className="h-7 min-w-0 flex-1 rounded border border-transparent bg-slate-50/70 px-2 font-medium text-slate-900 focus:border-[#1A73E8] focus:bg-white focus:outline-none"
+            />
+          ) : (
+            <div className="flex h-7 min-w-0 flex-1 items-center truncate rounded bg-slate-50/60 px-2 text-slate-600">
+              {activeCell && activeTicketForFormula ? (
+                <span className="truncate font-medium text-slate-800">
+                  {formulaBarValue || "—"}
+                </span>
+              ) : (
+                <span className="truncate text-slate-400">
+                  Klik sel untuk melihat isi • Tarik pembatas kolom untuk ubah lebar • Seret huruf kolom untuk pindah posisi
+                </span>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Bar Simpan Semua saat ada perubahan */}
       {dirtyTickets.length > 0 && (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-300 bg-amber-50 px-4 py-2">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-300 bg-amber-50 px-3.5 py-2">
           <p className="text-xs font-bold text-amber-950">
-            Ada <strong>{dirtyTickets.length} baris</strong> yang sudah diubah
-            dan siap disimpan ke SistemSAPA.
+            <strong>{dirtyTickets.length} baris</strong> belum disimpan ke SistemSAPA.
           </p>
           <button
             type="button"
-            onClick={saveAllDirtyRows}
+            onClick={() => void saveAllDirtyRows()}
             disabled={savingAll}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-[#107C41] px-4 py-1.5 text-xs font-bold text-white hover:bg-[#0B5A30] disabled:opacity-60"
+            className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[#107C41] px-3.5 text-xs font-bold text-white shadow-2xs hover:bg-[#0B5A30] disabled:opacity-60"
           >
             {savingAll ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
             ) : (
-              <Save className="h-3.5 w-3.5" />
+              <Save className="h-3.5 w-3.5" aria-hidden="true" />
             )}
             <span>Simpan Semua ({dirtyTickets.length})</span>
           </button>
         </div>
       )}
 
-      {/* Grid Ala Google Sheets / Excel */}
-      <div className="max-h-[72vh] overflow-auto border-b border-slate-300 bg-white">
-        <table className="w-full min-w-[1120px] border-collapse text-left text-[13px]">
-          <thead className="sticky top-0 z-10">
-            {/* Baris Huruf Kolom A, B, C... ala Excel / Google Sheets */}
-            <tr className="border-b border-slate-300 bg-[#F1F5F9] text-center text-[11px] font-semibold text-slate-500 select-none">
-              <th className="w-10 border-r border-slate-300 py-1" />
-              <th className="border-r border-slate-300 py-1">A</th>
-              <th className="border-r border-slate-300 py-1">B</th>
-              <th className="border-r border-slate-300 py-1">C</th>
-              <th className="border-r border-slate-300 py-1">D</th>
-              <th className="border-r border-slate-300 py-1">E</th>
-              <th className="border-r border-slate-300 py-1">F</th>
-              <th className="border-r border-slate-300 py-1">G</th>
-              <th className="py-1">H</th>
+      {/* Grid Spreadsheet */}
+      <div
+        tabIndex={0}
+        role="region"
+        aria-label={caption}
+        className="sheet-grid-container max-h-[68vh] overflow-auto bg-white focus:outline-none"
+      >
+        <table
+          style={{ width: totalTableWidth, tableLayout: "fixed" }}
+          className="border-separate border-spacing-0 text-left"
+        >
+          <caption className="sr-only">{caption}</caption>
+          <colgroup>
+            <col style={{ width: ROW_NUM_COL_WIDTH }} />
+            {visibleColumns.map((colId) => (
+              <col
+                key={colId}
+                style={{ width: getColumnWidth(colId, layoutPrefs) }}
+              />
+            ))}
+          </colgroup>
+
+          <thead className="sticky top-0 z-20">
+            {/* Baris Huruf Kolom A, B, C... (Draggable untuk pindah urutan kolom!) */}
+            <tr className="bg-[#F1F5F9] text-center text-[11px] font-semibold text-slate-500 select-none">
+              <th
+                scope="col"
+                style={{ position: "sticky", left: 0, zIndex: 30 }}
+                className="border-b border-r border-slate-300 bg-[#E2E8F0] py-1"
+                aria-label="Nomor Baris"
+              />
+              {visibleColumns.map((colId, idx) => {
+                const letter = columnIndexToLetter(idx);
+                const stickyLeft = stickyOffsets[colId];
+                const isFrozenEdge = colId === lastFrozenColId;
+                const isDragTarget =
+                  dragOverCol === colId && draggingCol !== colId;
+
+                return (
+                  <th
+                    key={colId}
+                    scope="col"
+                    draggable
+                    onDragStart={(e) => {
+                      setDraggingCol(colId);
+                      e.dataTransfer.effectAllowed = "move";
+                      e.dataTransfer.setData("text/plain", colId);
+                    }}
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      if (dragOverCol !== colId) setDragOverCol(colId);
+                    }}
+                    onDragLeave={() => {
+                      if (dragOverCol === colId) setDragOverCol(null);
+                    }}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      handleDropColumn(colId);
+                    }}
+                    onDragEnd={() => {
+                      setDraggingCol(null);
+                      setDragOverCol(null);
+                    }}
+                    style={
+                      stickyLeft !== undefined
+                        ? { position: "sticky", left: stickyLeft, zIndex: 25 }
+                        : undefined
+                    }
+                    title={`Seret kolom ${letter} (${SHEET_COLUMN_MAP[colId].label}) untuk ubah urutan • Tarik tepi kanan untuk ubah lebar`}
+                    className={`relative cursor-grab border-b border-r border-slate-300 py-1 active:cursor-grabbing ${
+                      isDragTarget
+                        ? "bg-blue-200 text-[#00529B]"
+                        : stickyLeft !== undefined
+                          ? "bg-[#E2E8F0] text-slate-700"
+                          : "bg-[#F1F5F9]"
+                    } ${isFrozenEdge ? "border-r-2 border-r-slate-400" : ""}`}
+                  >
+                    <span className="inline-flex items-center gap-0.5">
+                      <GripVertical
+                        className="h-3 w-3 opacity-45"
+                        aria-hidden="true"
+                      />
+                      {letter}
+                    </span>
+                    <div
+                      role="separator"
+                      aria-orientation="vertical"
+                      aria-label={`Ubah lebar kolom ${SHEET_COLUMN_MAP[colId].label}`}
+                      data-resizing={resizingCol === colId ? "true" : "false"}
+                      onPointerDown={(e) => startColumnResize(e, colId)}
+                      onDoubleClick={() => resetColumnWidth(colId)}
+                      className="sheet-resizer"
+                    />
+                  </th>
+                );
+              })}
             </tr>
 
-            {/* Baris Header Kolom */}
-            <tr className="border-b border-slate-400 text-xs font-bold tracking-wide uppercase">
-              <th className="w-10 border-r border-slate-300 bg-[#F1F5F9] p-2 text-center text-slate-500">
+            {/* Baris Header Nama Kolom (Sortable + Resizable) */}
+            <tr className="text-[11px] font-bold tracking-wide uppercase">
+              <th
+                scope="col"
+                style={{ position: "sticky", left: 0, zIndex: 30 }}
+                className="border-b border-r border-slate-300 bg-[#F1F5F9] py-2 text-center text-slate-500 select-none"
+              >
                 1
               </th>
-              <th className="w-24 border-r border-slate-700 bg-slate-900 px-2.5 py-2 text-white">
-                Kode Toko
-              </th>
-              <th className="min-w-[155px] border-r border-slate-700 bg-slate-900 px-2.5 py-2 text-white">
-                Nama Toko
-              </th>
-              <th className="min-w-[175px] border-r border-slate-700 bg-slate-900 px-2.5 py-2 text-white">
-                No. Shipment
-              </th>
-              <th className="min-w-[155px] border-r border-slate-700 bg-slate-900 px-2.5 py-2 text-white">
-                Nama Konsumen
-              </th>
-              <th className="min-w-[220px] border-r border-amber-500 bg-[#F59E0B] px-2.5 py-2 text-slate-950">
-                Status Pesanan
-              </th>
-              <th className="min-w-[235px] border-r border-amber-500 bg-[#F59E0B] px-2.5 py-2 text-slate-950">
-                Kategori Alasan / Grouping
-              </th>
-              <th className="min-w-[270px] border-r border-amber-500 bg-[#F59E0B] px-2.5 py-2 text-slate-950">
-                Deskripsi Alasan / Kendala Pengirimannya
-              </th>
-              <th className="w-24 bg-slate-800 px-2.5 py-2 text-center text-white">
-                Simpan
-              </th>
+              {visibleColumns.map((colId) => {
+                const colDef = SHEET_COLUMN_MAP[colId];
+                const stickyLeft = stickyOffsets[colId];
+                const isFrozenEdge = colId === lastFrozenColId;
+                const isSorted = sortState?.colId === colId;
+
+                const headerBgClass = colDef.editable
+                  ? colId === "aksi"
+                    ? "bg-slate-800 text-white border-r-slate-700"
+                    : "bg-[#FEF3C7] text-slate-900 border-r-amber-300"
+                  : "bg-slate-900 text-white border-r-slate-700";
+
+                return (
+                  <th
+                    key={colId}
+                    scope="col"
+                    aria-sort={isSorted ? sortState.direction : undefined}
+                    style={
+                      stickyLeft !== undefined
+                        ? { position: "sticky", left: stickyLeft, zIndex: 25 }
+                        : undefined
+                    }
+                    className={`relative border-b border-b-slate-400 border-r ${headerBgClass} ${
+                      isFrozenEdge ? "border-r-2 border-r-emerald-500" : ""
+                    }`}
+                  >
+                    {colDef.sortable ? (
+                      <button
+                        type="button"
+                        {...({ "aria-description": "Sortable" } as Record<
+                          string,
+                          string
+                        >)}
+                        onClick={() => handleSort(colId)}
+                        className={`flex min-h-[34px] w-full items-center gap-1 px-2.5 py-1.5 text-left text-[11px] font-bold uppercase tracking-wide focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#1A73E8] ${
+                          colDef.align === "center"
+                            ? "justify-center"
+                            : "justify-between"
+                        }`}
+                      >
+                        <span className="truncate">{colDef.label}</span>
+                        {isSorted ? (
+                          sortState.direction === "ascending" ? (
+                            <ArrowUp className="h-3 w-3 shrink-0 opacity-90" aria-hidden="true" />
+                          ) : (
+                            <ArrowDown className="h-3 w-3 shrink-0 opacity-90" aria-hidden="true" />
+                          )
+                        ) : (
+                          <ArrowUpDown className="h-3 w-3 shrink-0 opacity-35" aria-hidden="true" />
+                        )}
+                      </button>
+                    ) : (
+                      <div
+                        className={`flex min-h-[34px] items-center px-2.5 py-1.5 ${
+                          colDef.align === "center" ? "justify-center" : ""
+                        }`}
+                      >
+                        <span className="truncate">{colDef.label}</span>
+                      </div>
+                    )}
+
+                    <div
+                      role="separator"
+                      aria-orientation="vertical"
+                      aria-label={`Ubah lebar kolom ${colDef.label}`}
+                      data-resizing={resizingCol === colId ? "true" : "false"}
+                      onPointerDown={(e) => startColumnResize(e, colId)}
+                      onDoubleClick={() => resetColumnWidth(colId)}
+                      className="sheet-resizer"
+                    />
+                  </th>
+                );
+              })}
             </tr>
           </thead>
 
           <tbody>
-            {tickets.map((ticket, index) => {
+            {sortedTickets.map((ticket, rowIdx) => {
+              const rowNumber = rowIdx + 2;
               const row = getRowValues(ticket);
-              const statusMeta = getAcStatusMeta(row.statusPesanan);
               const isDirty = Boolean(drafts[ticket.id]);
               const isSaving = Boolean(savingIds[ticket.id]);
               const isSaved = Boolean(savedIds[ticket.id]);
-              const needsCategory = statusMeta?.needsCategory ?? "NONE";
+              const rowBg = isDirty
+                ? "bg-amber-50/70"
+                : rowIdx % 2 === 1
+                  ? "bg-slate-50/45"
+                  : "bg-white";
+              const stickyBg = isDirty
+                ? "bg-[#FFFBEB]"
+                : rowIdx % 2 === 1
+                  ? "bg-[#F8FAFC]"
+                  : "bg-white";
 
               return (
                 <tr
                   key={ticket.id}
-                  className={`border-b border-slate-200 transition-colors ${
-                    isDirty ? "bg-amber-50/70" : "bg-white"
-                  } hover:bg-blue-50/30`}
+                  className={`${rowBg} hover:bg-blue-50/35`}
                 >
-                  <td className="border-r border-slate-300 bg-[#F8FAFC] p-1.5 text-center text-xs font-semibold text-slate-500 select-none">
-                    {index + 2}
-                  </td>
+                  {/* Nomor Baris Sticky */}
+                  <th
+                    scope="row"
+                    style={{ position: "sticky", left: 0, zIndex: 10 }}
+                    className={`border-b border-r border-slate-300 py-1 text-center text-xs font-semibold select-none ${
+                      activeCell?.ticketId === ticket.id
+                        ? "bg-blue-100 text-[#00529B]"
+                        : "bg-[#F8FAFC] text-slate-500"
+                    }`}
+                  >
+                    {rowNumber}
+                  </th>
 
-                  <td className="border-r border-slate-200 px-2.5 py-1.5 font-mono font-bold text-slate-900">
-                    <div>{ticket.kode_toko || "-"}</div>
-                    {(ticket.updated_by || ticket.status !== "Belum") && (
-                      <div className="mt-1 font-sans">
-                        <SyncSourceBadge
-                          status={ticket.status}
-                          updatedBy={ticket.updated_by}
-                        />
-                      </div>
-                    )}
-                  </td>
+                  {visibleColumns.map((colId, colIdx) => {
+                    const colLetter = columnIndexToLetter(colIdx);
+                    const stickyLeft = stickyOffsets[colId];
+                    const isFrozenEdge = colId === lastFrozenColId;
+                    const isActive =
+                      activeCell?.ticketId === ticket.id &&
+                      activeCell?.colId === colId;
+                    const colDef = SHEET_COLUMN_MAP[colId];
 
-                  <td className="border-r border-slate-200 px-2.5 py-1.5 font-medium text-slate-800">
-                    <div>{ticket.nama_toko || "-"}</div>
-                    {(ticket.kondisi_motor ||
-                      typeof ticket.jumlah_personil === "number") && (
-                      <p className="mt-0.5 text-[11px] font-normal text-slate-500">
-                        {[
-                          ticket.kondisi_motor
-                            ? `Motor: ${ticket.kondisi_motor}`
-                            : null,
-                          typeof ticket.jumlah_personil === "number"
-                            ? `Personil: ${ticket.jumlah_personil}`
-                            : null,
-                        ]
-                          .filter(Boolean)
-                          .join(" • ")}
-                      </p>
-                    )}
-                  </td>
-
-                  <td className="border-r border-slate-200 px-2.5 py-1.5">
-                    <div className="flex items-center justify-between gap-1.5">
-                      <span className="font-mono font-semibold text-slate-900">
-                        {ticket.shipment}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => copyShipment(ticket)}
-                        title="Salin No. Shipment"
-                        className="rounded p-1 text-slate-400 hover:bg-slate-200 hover:text-slate-700"
-                      >
-                        {copiedId === ticket.id ? (
-                          <Check className="h-3.5 w-3.5 text-[#107C41]" />
-                        ) : (
-                          <Copy className="h-3.5 w-3.5" />
-                        )}
-                      </button>
-                    </div>
-                  </td>
-
-                  <td className="border-r border-slate-200 px-2.5 py-1.5 font-medium text-slate-800">
-                    {ticket.nama_konsumen || "-"}
-                  </td>
-
-                  {/* Sel E: STATUS PESANAN */}
-                  <td className="sheet-cell-focus border-r border-slate-200 p-1">
-                    <button
-                      type="button"
-                      onClick={(e) => openCellPopover(e, ticket.id, "STATUS")}
-                      className="flex w-full items-center justify-between gap-2 rounded px-2 py-1 text-left hover:bg-slate-100 focus:outline-none"
-                    >
-                      {statusMeta ? (
-                        <span
-                          className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-[11px] font-bold leading-tight ${statusMeta.pillClass}`}
-                        >
-                          {statusMeta.label}
-                        </span>
-                      ) : (
-                        <span className="text-xs text-slate-400">
-                          Pilih status...
-                        </span>
-                      )}
-                      <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-400" />
-                    </button>
-                  </td>
-
-                  {/* Sel F: KATEGORI ALASAN / GROUPING */}
-                  <td className="sheet-cell-focus border-r border-slate-200 p-1">
-                    {needsCategory === "NONE" ? (
-                      <div className="px-2 py-1 text-xs text-slate-400">
-                        {row.statusPesanan ? "Tidak perlu" : "—"}
-                      </div>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={(e) =>
-                          openCellPopover(e, ticket.id, "CATEGORY")
+                    return (
+                      <td
+                        key={colId}
+                        onClick={() =>
+                          setActiveCell({
+                            ticketId: ticket.id,
+                            colId,
+                            rowNumber,
+                            colLetter,
+                          })
                         }
-                        className="flex w-full items-center justify-between gap-2 rounded px-2 py-1 text-left hover:bg-slate-100 focus:outline-none"
-                      >
-                        {row.kategoriAlasan ? (
-                          <span className="inline-flex items-center rounded-full border border-slate-300 bg-slate-100 px-2.5 py-0.5 text-[11px] font-semibold text-slate-800">
-                            {row.kategoriAlasan}
-                          </span>
-                        ) : (
-                          <span className="text-xs font-semibold text-[#1A73E8]">
-                            {needsCategory === "REQ_BATAL"
-                              ? "Pilih Alasan Req Batal..."
-                              : "Pilih Grouping Kendala..."}
-                          </span>
-                        )}
-                        <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-400" />
-                      </button>
-                    )}
-                  </td>
-
-                  {/* Sel G: DESKRIPSI */}
-                  <td className="sheet-cell-focus border-r border-slate-200 p-0.5">
-                    <input
-                      type="text"
-                      value={row.deskripsi}
-                      onChange={(e) =>
-                        updateRowDraft(ticket, { deskripsi: e.target.value })
-                      }
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") {
-                          e.preventDefault();
-                          saveSingleRow(ticket);
+                        style={
+                          stickyLeft !== undefined
+                            ? { position: "sticky", left: stickyLeft, zIndex: 5 }
+                            : undefined
                         }
-                      }}
-                      placeholder="Ketik deskripsi alasan / kendala..."
-                      aria-label={`Deskripsi ${ticket.shipment}`}
-                      className="w-full bg-transparent px-2 py-1.5 text-[13px] text-slate-900 placeholder:text-slate-400 focus:outline-none"
-                    />
-                  </td>
-
-                  {/* Sel H: Simpan */}
-                  <td className="p-1 text-center">
-                    <button
-                      type="button"
-                      onClick={() => saveSingleRow(ticket)}
-                      disabled={isSaving || !row.statusPesanan}
-                      className={`inline-flex w-full items-center justify-center gap-1 rounded px-2.5 py-1 text-xs font-bold transition-colors disabled:opacity-40 ${
-                        isDirty
-                          ? "bg-[#107C41] text-white hover:bg-[#0B5A30]"
-                          : isSaved
-                            ? "bg-emerald-100 text-emerald-800"
-                            : "border border-slate-300 bg-slate-100 text-slate-700 hover:bg-slate-200"
-                      }`}
-                    >
-                      {isSaving ? (
-                        <Loader2 className="h-3 w-3 animate-spin" />
-                      ) : isSaved && !isDirty ? (
-                        <>
-                          <Check className="h-3 w-3" />
-                          <span>Oke</span>
-                        </>
-                      ) : (
-                        <span>Simpan</span>
-                      )}
-                    </button>
-                  </td>
+                        className={`border-b border-r border-slate-200 align-middle ${
+                          stickyLeft !== undefined ? stickyBg : ""
+                        } ${isFrozenEdge ? "border-r-2 border-r-slate-300" : ""} ${
+                          isActive
+                            ? "sheet-cell-active"
+                            : colDef.editable
+                              ? "sheet-cell-focus"
+                              : ""
+                        }`}
+                      >
+                        {renderCellContent(
+                          colId,
+                          ticket,
+                          row,
+                          rowNumber,
+                          colLetter,
+                          isDirty,
+                          isSaving,
+                          isSaved
+                        )}
+                      </td>
+                    );
+                  })}
                 </tr>
               );
             })}
@@ -485,7 +1153,7 @@ export function AcAmSpreadsheet({
               : { top: popover.top }),
             width: 310,
           }}
-          className="z-50 overflow-hidden rounded-lg border border-slate-300 bg-white shadow-xl"
+          className="z-50 overflow-hidden rounded-xl border border-slate-300 bg-white shadow-xl"
         >
           <div className="border-b border-slate-200 bg-slate-50 p-2">
             <p className="mb-1.5 px-1 text-[11px] font-bold uppercase tracking-wide text-slate-500">
@@ -496,14 +1164,17 @@ export function AcAmSpreadsheet({
                   : "Grouping Kendala (SistemSAPA)"}
             </p>
             <div className="relative">
-              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+              <Search
+                className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400"
+                aria-hidden="true"
+              />
               <input
                 type="text"
                 value={popoverSearch}
                 onChange={(e) => setPopoverSearch(e.target.value)}
                 placeholder="Cari pilihan..."
                 autoFocus
-                className="w-full rounded border border-slate-300 bg-white py-1.5 pl-8 pr-2 text-xs font-medium text-slate-900 focus:border-[#1A73E8] focus:outline-none"
+                className="w-full rounded-lg border border-slate-300 bg-white py-1.5 pl-8 pr-2 text-xs font-medium text-slate-900 focus:border-[#1A73E8] focus:outline-none"
               />
             </div>
           </div>
@@ -535,7 +1206,7 @@ export function AcAmSpreadsheet({
                         });
                         setPopover(null);
                       }}
-                      className="flex w-full items-center justify-between gap-2 rounded px-2 py-1.5 text-left hover:bg-slate-100"
+                      className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-slate-100"
                     >
                       <span
                         className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-[11px] font-bold ${opt.pillClass}`}
@@ -543,7 +1214,10 @@ export function AcAmSpreadsheet({
                         {opt.label}
                       </span>
                       {selected && (
-                        <Check className="h-4 w-4 shrink-0 text-[#1A73E8]" />
+                        <Check
+                          className="h-4 w-4 shrink-0 text-[#1A73E8]"
+                          aria-hidden="true"
+                        />
                       )}
                     </button>
                   );
@@ -570,13 +1244,16 @@ export function AcAmSpreadsheet({
                           });
                           setPopover(null);
                         }}
-                        className="flex w-full items-center justify-between gap-2 rounded px-2 py-1.5 text-left hover:bg-slate-100"
+                        className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-slate-100"
                       >
                         <span className="inline-flex items-center rounded-full border border-slate-300 bg-slate-100 px-2.5 py-0.5 text-xs font-semibold text-slate-800">
                           {opt.label}
                         </span>
                         {selected && (
-                          <Check className="h-4 w-4 shrink-0 text-[#1A73E8]" />
+                          <Check
+                            className="h-4 w-4 shrink-0 text-[#1A73E8]"
+                            aria-hidden="true"
+                          />
                         )}
                       </button>
                     );
@@ -590,10 +1267,10 @@ export function AcAmSpreadsheet({
                   <button
                     type="button"
                     onClick={() => setShowAddNew(true)}
-                    className="flex w-full items-center justify-center gap-1.5 rounded border border-dashed border-[#1A73E8] bg-white px-3 py-1.5 text-xs font-bold text-[#1A73E8] hover:bg-blue-50"
+                    className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-dashed border-[#1A73E8] bg-white px-3 py-1.5 text-xs font-bold text-[#1A73E8] hover:bg-blue-50"
                   >
-                    <Plus className="h-3.5 w-3.5" />
-                    <span>Buat Kategori Alasan Req Batal Baru</span>
+                    <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Tambah Alasan Req Batal Baru</span>
                   </button>
                 ) : (
                   <div className="space-y-1.5">
@@ -604,13 +1281,13 @@ export function AcAmSpreadsheet({
                       onKeyDown={(e) => {
                         if (e.key === "Enter") {
                           e.preventDefault();
-                          handleCreateNewCategory();
+                          void handleCreateNewCategory();
                         }
                       }}
                       placeholder="Ketik alasan baru..."
                       maxLength={80}
                       autoFocus
-                      className="w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-900 focus:border-[#1A73E8] focus:outline-none"
+                      className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-900 focus:border-[#1A73E8] focus:outline-none"
                     />
                     {addError && (
                       <p className="text-[11px] font-semibold text-red-600">
@@ -621,20 +1298,23 @@ export function AcAmSpreadsheet({
                       <button
                         type="button"
                         onClick={() => setShowAddNew(false)}
-                        className="rounded border border-slate-300 bg-white px-2.5 py-1 text-xs font-semibold text-slate-700"
+                        className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-semibold text-slate-700"
                       >
                         Batal
                       </button>
                       <button
                         type="button"
-                        onClick={handleCreateNewCategory}
+                        onClick={() => void handleCreateNewCategory()}
                         disabled={addingCategory}
-                        className="inline-flex items-center gap-1 rounded bg-[#107C41] px-3 py-1 text-xs font-bold text-white hover:bg-[#0B5A30] disabled:opacity-60"
+                        className="inline-flex items-center gap-1 rounded-lg bg-[#107C41] px-3 py-1 text-xs font-bold text-white hover:bg-[#0B5A30] disabled:opacity-60"
                       >
                         {addingCategory && (
-                          <Loader2 className="h-3 w-3 animate-spin" />
+                          <Loader2
+                            className="h-3 w-3 animate-spin"
+                            aria-hidden="true"
+                          />
                         )}
-                        <span>Simpan Pilihan</span>
+                        <span>Simpan</span>
                       </button>
                     </div>
                   </div>
