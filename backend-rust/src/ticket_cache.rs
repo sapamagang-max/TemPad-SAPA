@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -13,7 +13,8 @@ use crate::{
     db::DbPool,
     models::{
         get_sla_priority_score, is_sampai_tujuan, is_ticket_done, normalize_jam_sort_key,
-        today_date_wib, MonitoringTicketDto, PicRecapItem, SnapshotTicketRow, SLA_OPTIONS,
+        shift_date, today_date_wib, MonitoringTicketDto, PicRecapItem, SnapshotTicketRow,
+        SLA_OPTIONS,
     },
 };
 
@@ -37,6 +38,7 @@ struct TicketCacheInner {
     latest_date_checked_at: Option<Instant>,
     available_dates: Vec<String>,
     available_dates_checked_at: Option<Instant>,
+    recent_activity_keys: VecDeque<String>,
     db_healthy: bool,
     last_db_error: Option<String>,
 }
@@ -225,6 +227,10 @@ pub fn ticket_is_tidak_bisa_pod(kendala: Option<&str>) -> bool {
 pub enum SpecialRequestKind {
     ReqBatal,
     TidakBisaPod,
+    AkanDikirim,
+    SelesaiKirim,
+    DcBelum,
+    Lainnya,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -236,6 +242,9 @@ pub struct SpecialRequestSummary {
     pub tidak_pod_pending: i64,
     pub tidak_pod_done: i64,
     pub tidak_pod_total: i64,
+    pub other_ac_pending: i64,
+    pub other_ac_done: i64,
+    pub other_ac_total: i64,
     pub total_pending: i64,
     pub total_all: i64,
 }
@@ -260,6 +269,7 @@ pub struct SpecialRequestItemDto {
     pub grouping: Option<String>,
     pub kendala: Option<String>,
     pub clean_kendala: String,
+    pub ac_sub_category: Option<String>,
     pub updated_by: Option<String>,
     pub updated_at: String,
     pub request_kind: SpecialRequestKind,
@@ -268,35 +278,120 @@ pub struct SpecialRequestItemDto {
     pub source_kind: &'static str,
 }
 
+fn split_sub_category_and_desc(rest: &str) -> (Option<String>, String) {
+    let trimmed = rest.trim();
+    if let Some(after_open) = trimmed.strip_prefix('(') {
+        if let Some(close_idx) = after_open.find(')') {
+            let sub = after_open[..close_idx].trim();
+            let desc = after_open[close_idx + 1..].trim().to_string();
+            let sub_opt = if sub.is_empty() {
+                None
+            } else {
+                Some(sub.to_string())
+            };
+            return (sub_opt, desc);
+        }
+    }
+    (None, trimmed.to_string())
+}
+
+fn is_outcome_processed_for_ho(source: &str, status_lower: &str, kind: SpecialRequestKind) -> bool {
+    let is_reopened_or_waiting = matches!(
+        status_lower,
+        "eskalasi pusat bantuan" | "belum" | "menunggu proses" | "diajukan"
+    );
+    if source == "AC" || source == "AM" {
+        return false;
+    }
+    if source == "HO" {
+        return !is_reopened_or_waiting;
+    }
+    match kind {
+        SpecialRequestKind::ReqBatal => matches!(
+            status_lower,
+            "sudah batal" | "pembatalan selesai" | "pembatalan ditolak"
+        ),
+        SpecialRequestKind::TidakBisaPod => matches!(
+            status_lower,
+            "sudah dikirim" | "titik sudah disesuaikan" | "pod ditolak" | "status pesanan sudah selesai"
+        ),
+        _ => is_ticket_done(status_lower) && !is_reopened_or_waiting,
+    }
+}
+
 pub fn classify_special_request(
     t: &SnapshotTicketRow,
-) -> Option<(SpecialRequestKind, bool, String)> {
+) -> Option<(SpecialRequestKind, bool, Option<String>, String)> {
     let raw_kendala = t.kendala.as_deref().map(str::trim).unwrap_or("");
     let upper_kendala = raw_kendala.to_uppercase();
     let status_lower = t.status.trim().to_lowercase();
+    let src = ticket_update_source(t.updated_by.as_deref());
 
-    if upper_kendala.starts_with("[REQ BATAL]")
+    const PREFIX_REQ_BATAL: &str = "[REQ BATAL]";
+    const PREFIX_POD: &str = "[BARANG SUDAH DITERIMA TIDAK BISA POD]";
+    const PREFIX_AKAN_KIRIM: &str = "[AKAN DIKIRIM]";
+    const PREFIX_SELESAI_KIRIM: &str = "[SELESAI KIRIM]";
+    const PREFIX_DC_BELUM: &str = "[BARANG DARI DC BELUM DIKIRIM]";
+
+    if upper_kendala.starts_with(PREFIX_REQ_BATAL)
         || status_lower == "req batal"
         || status_lower == "sudah batal"
+        || status_lower == "pembatalan selesai"
+        || status_lower == "pembatalan ditolak"
     {
-        let clean = if upper_kendala.starts_with("[REQ BATAL]") {
-            raw_kendala["[REQ BATAL]".len()..].trim().to_string()
+        let rest = if upper_kendala.starts_with(PREFIX_REQ_BATAL) {
+            raw_kendala[PREFIX_REQ_BATAL.len()..].trim()
         } else {
-            raw_kendala.to_string()
+            raw_kendala
         };
-        let is_processed = status_lower == "sudah batal";
-        return Some((SpecialRequestKind::ReqBatal, is_processed, clean));
+        let (sub_cat, clean) = split_sub_category_and_desc(rest);
+        let kind = SpecialRequestKind::ReqBatal;
+        let is_processed = is_outcome_processed_for_ho(src, &status_lower, kind);
+        return Some((kind, is_processed, sub_cat, clean));
     }
 
-    const POD_PREFIX: &str = "[BARANG SUDAH DITERIMA TIDAK BISA POD]";
-    if upper_kendala.starts_with(POD_PREFIX) || status_lower == "sudah dikirim" {
-        let clean = if upper_kendala.starts_with(POD_PREFIX) {
-            raw_kendala[POD_PREFIX.len()..].trim().to_string()
+    if upper_kendala.starts_with(PREFIX_POD)
+        || status_lower == "sudah dikirim"
+        || status_lower == "titik sudah disesuaikan"
+        || status_lower == "pod ditolak"
+        || status_lower == "status pesanan sudah selesai"
+    {
+        let rest = if upper_kendala.starts_with(PREFIX_POD) {
+            raw_kendala[PREFIX_POD.len()..].trim()
         } else {
-            raw_kendala.to_string()
+            raw_kendala
         };
-        let is_processed = status_lower == "sudah dikirim";
-        return Some((SpecialRequestKind::TidakBisaPod, is_processed, clean));
+        let (sub_cat, clean) = split_sub_category_and_desc(rest);
+        let kind = SpecialRequestKind::TidakBisaPod;
+        let is_processed = is_outcome_processed_for_ho(src, &status_lower, kind);
+        return Some((kind, is_processed, sub_cat, clean));
+    }
+
+    if upper_kendala.starts_with(PREFIX_AKAN_KIRIM) {
+        let (sub_cat, clean) = split_sub_category_and_desc(&raw_kendala[PREFIX_AKAN_KIRIM.len()..]);
+        let kind = SpecialRequestKind::AkanDikirim;
+        let is_processed = is_outcome_processed_for_ho(src, &status_lower, kind);
+        return Some((kind, is_processed, sub_cat, clean));
+    }
+
+    if upper_kendala.starts_with(PREFIX_SELESAI_KIRIM) {
+        let (sub_cat, clean) =
+            split_sub_category_and_desc(&raw_kendala[PREFIX_SELESAI_KIRIM.len()..]);
+        let kind = SpecialRequestKind::SelesaiKirim;
+        let is_processed = is_outcome_processed_for_ho(src, &status_lower, kind);
+        return Some((kind, is_processed, sub_cat, clean));
+    }
+
+    if upper_kendala.starts_with(PREFIX_DC_BELUM) {
+        let (sub_cat, clean) = split_sub_category_and_desc(&raw_kendala[PREFIX_DC_BELUM.len()..]);
+        let kind = SpecialRequestKind::DcBelum;
+        let is_processed = is_outcome_processed_for_ho(src, &status_lower, kind);
+        return Some((kind, is_processed, sub_cat, clean));
+    }
+
+    if src == "AC" || src == "AM" {
+        let (sub_cat, clean) = split_sub_category_and_desc(raw_kendala);
+        return Some((SpecialRequestKind::Lainnya, false, sub_cat, clean));
     }
 
     None
@@ -310,7 +405,9 @@ pub fn compute_special_requests(
 
     for &(day, is_yesterday) in days {
         for t in &day.tickets {
-            let Some((kind, is_processed, clean_kendala)) = classify_special_request(t) else {
+            let Some((kind, is_processed, ac_sub_category, clean_kendala)) =
+                classify_special_request(t)
+            else {
                 continue;
             };
 
@@ -331,6 +428,14 @@ pub fn compute_special_requests(
                         summary.tidak_pod_pending += 1;
                     }
                 }
+                _ => {
+                    summary.other_ac_total += 1;
+                    if is_processed {
+                        summary.other_ac_done += 1;
+                    } else {
+                        summary.other_ac_pending += 1;
+                    }
+                }
             }
             summary.total_all += 1;
             if !is_processed {
@@ -340,6 +445,7 @@ pub fn compute_special_requests(
             let expected_done_status = match kind {
                 SpecialRequestKind::ReqBatal => "Sudah Batal",
                 SpecialRequestKind::TidakBisaPod => "Sudah Dikirim",
+                _ => "Selesai",
             };
 
             items.push((
@@ -363,6 +469,7 @@ pub fn compute_special_requests(
                     grouping: t.grouping.clone(),
                     kendala: t.kendala.clone(),
                     clean_kendala,
+                    ac_sub_category,
                     updated_by: t.updated_by.clone(),
                     updated_at: t.updated_at.to_rfc3339(),
                     request_kind: kind,
@@ -514,6 +621,21 @@ fn opt_contains_ci(val: Option<&str>, needle_lower: &str) -> bool {
         .unwrap_or(false)
 }
 
+#[derive(Clone, Debug)]
+pub struct TempadActivityInput {
+    pub tanggal: NaiveDate,
+    pub shipment: String,
+    pub kode_toko: Option<String>,
+    pub nama_toko: Option<String>,
+    pub nama_ac: Option<String>,
+    pub nama_am: Option<String>,
+    pub cabang: Option<String>,
+    pub grouping: Option<String>,
+    pub kendala: Option<String>,
+    pub updated_by: Option<String>,
+    pub updated_at: DateTime<Utc>,
+}
+
 impl TicketDayCache {
     #[allow(dead_code)]
     pub fn new() -> Self {
@@ -562,6 +684,164 @@ impl TicketDayCache {
         })
         .to_string();
         let _ = self.events_tx.send(payload);
+    }
+
+    /// Emit notifikasi real-time terkelompok untuk pembaruan dari TemPad (Toko / AC / AM)
+    pub async fn emit_tempad_activities_for_rows(&self, rows: &[SnapshotTicketRow]) {
+        let seeds: Vec<TempadActivityInput> = rows
+            .iter()
+            .map(|r| TempadActivityInput {
+                tanggal: r.tanggal,
+                shipment: r.shipment.clone(),
+                kode_toko: r.kode_toko.clone(),
+                nama_toko: r.nama_toko.clone(),
+                nama_ac: r.nama_ac.clone(),
+                nama_am: r.nama_am.clone(),
+                cabang: r.cabang.clone(),
+                grouping: r.grouping.clone(),
+                kendala: r.kendala.clone(),
+                updated_by: r.updated_by.clone(),
+                updated_at: r.updated_at,
+            })
+            .collect();
+        self.emit_tempad_activities(&seeds).await;
+    }
+
+    pub async fn emit_tempad_activities(&self, rows: &[TempadActivityInput]) {
+        if rows.is_empty() || self.events_tx.receiver_count() == 0 {
+            return;
+        }
+
+        struct GroupAcc {
+            actor_role: String,
+            actor_name: String,
+            kode_toko: Option<String>,
+            nama_toko: Option<String>,
+            nama_ac: Option<String>,
+            nama_am: Option<String>,
+            cabang: Option<String>,
+            tanggal: String,
+            shipments: Vec<String>,
+            grouping: Option<String>,
+            request_kind: Option<&'static str>,
+            ts: DateTime<Utc>,
+        }
+
+        let mut fresh_rows: Vec<&TempadActivityInput> = Vec::new();
+        {
+            let mut g = self.inner.write().await;
+            for r in rows {
+                let src = ticket_update_source(r.updated_by.as_deref());
+                if src != "TOKO" && src != "AC" && src != "AM" {
+                    continue;
+                }
+                let dedup_key = format!(
+                    "{}:{}:{}",
+                    r.tanggal,
+                    r.shipment.trim(),
+                    r.updated_at.timestamp_millis()
+                );
+                if g.recent_activity_keys.contains(&dedup_key) {
+                    continue;
+                }
+                if g.recent_activity_keys.len() >= 250 {
+                    g.recent_activity_keys.pop_front();
+                }
+                g.recent_activity_keys.push_back(dedup_key);
+                fresh_rows.push(r);
+            }
+        }
+
+        if fresh_rows.is_empty() {
+            return;
+        }
+
+        let mut groups: HashMap<String, GroupAcc> = HashMap::new();
+        for r in fresh_rows {
+            let src = ticket_update_source(r.updated_by.as_deref()).to_string();
+            let raw_by = r.updated_by.as_deref().unwrap_or("").trim();
+            let actor_name = raw_by
+                .split_once(':')
+                .map(|(_, right)| right.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(raw_by)
+                .to_string();
+            let kode_toko_key = r
+                .kode_toko
+                .as_deref()
+                .map(|s| s.trim().to_uppercase())
+                .unwrap_or_default();
+            let ac_key = r
+                .nama_ac
+                .as_deref()
+                .map(|s| s.trim().to_uppercase())
+                .unwrap_or_default();
+            let date_str = r.tanggal.format("%Y-%m-%d").to_string();
+
+            let group_key = if src == "TOKO" {
+                format!("TOKO|{date_str}|{kode_toko_key}")
+            } else {
+                format!("{src}|{date_str}|{ac_key}|{}", actor_name.to_uppercase())
+            };
+
+            let req_kind = if ticket_is_req_batal(r.kendala.as_deref()) {
+                Some("REQ_BATAL")
+            } else if ticket_is_tidak_bisa_pod(r.kendala.as_deref()) {
+                Some("TIDAK_BISA_POD")
+            } else {
+                None
+            };
+
+            let entry = groups.entry(group_key).or_insert_with(|| GroupAcc {
+                actor_role: src.clone(),
+                actor_name: actor_name.clone(),
+                kode_toko: r.kode_toko.clone(),
+                nama_toko: r.nama_toko.clone(),
+                nama_ac: r.nama_ac.clone(),
+                nama_am: r.nama_am.clone(),
+                cabang: r.cabang.clone(),
+                tanggal: date_str,
+                shipments: Vec::new(),
+                grouping: r.grouping.clone(),
+                request_kind: req_kind,
+                ts: r.updated_at,
+            });
+            if !entry.shipments.contains(&r.shipment) {
+                entry.shipments.push(r.shipment.clone());
+            }
+            if entry.request_kind.is_none() && req_kind.is_some() {
+                entry.request_kind = req_kind;
+            }
+            if entry.grouping.is_none() && r.grouping.is_some() {
+                entry.grouping = r.grouping.clone();
+            }
+            if r.updated_at > entry.ts {
+                entry.ts = r.updated_at;
+            }
+        }
+
+        for (idx, (_, acc)) in groups.into_iter().enumerate() {
+            let payload = json!({
+                "type": "tempad_activity",
+                "id": format!("{}-{idx}", acc.ts.timestamp_millis()),
+                "actorRole": acc.actor_role,
+                "actorName": acc.actor_name,
+                "kodeToko": acc.kode_toko,
+                "namaToko": acc.nama_toko,
+                "namaAc": acc.nama_ac,
+                "namaAm": acc.nama_am,
+                "cabang": acc.cabang,
+                "tanggal": acc.tanggal,
+                "updatedCount": acc.shipments.len(),
+                "shipments": acc.shipments.into_iter().take(5).collect::<Vec<_>>(),
+                "grouping": acc.grouping,
+                "requestKind": acc.request_kind,
+                "isSpecialRequest": acc.request_kind.is_some(),
+                "ts": acc.ts.to_rfc3339(),
+            })
+            .to_string();
+            let _ = self.events_tx.send(payload);
+        }
     }
 
     fn disk_path_for(&self, tanggal: NaiveDate) -> Option<PathBuf> {
@@ -731,44 +1011,81 @@ impl TicketDayCache {
         list
     }
 
-    /// Sinkronisasi delta super-ringan di background untuk hari ini (dan kemarin jika sudah dicache).
-    /// Hanya mengambil baris yang `updated_at > max_updated_at` (biasanya 0 baris!).
+    /// Sinkronisasi delta super-ringan di background untuk hari ini & kemarin (jika di-cache).
+    /// Hanya mengambil baris yang `updated_at > max_updated_at` dan langsung emit notifikasi TemPad live!
     pub async fn sync_today_delta(&self, pool: &DbPool) -> Result<(), String> {
         let today = today_date_wib();
+        let yesterday = shift_date(today, -1);
+
+        self.sync_single_day_delta(pool, today, true).await?;
+
+        let has_yesterday_cached = {
+            let g = self.inner.read().await;
+            g.days.contains_key(&yesterday)
+        };
+        if has_yesterday_cached {
+            let _ = self.sync_single_day_delta(pool, yesterday, false).await;
+        }
+        Ok(())
+    }
+
+    async fn sync_single_day_delta(
+        &self,
+        pool: &DbPool,
+        target_date: NaiveDate,
+        warmup_if_missing: bool,
+    ) -> Result<(), String> {
         let existing = {
             let g = self.inner.read().await;
-            g.days.get(&today).cloned()
+            g.days.get(&target_date).cloned()
         };
 
         let Some(day) = existing else {
-            let _ = self.get_day(pool, today, true).await?;
+            if warmup_if_missing {
+                let _ = self.get_day(pool, target_date, true).await?;
+            }
             return Ok(());
         };
+
+        let prev_max = day.max_updated_at;
 
         // Setiap 90 detik lakukan full sync agar penghapusan / upload masal ikut tersinkron sempurna
         if day.last_full_sync.elapsed() >= Duration::from_secs(90) {
-            let _ = self.get_day(pool, today, true).await?;
+            let refreshed = self.get_day(pool, target_date, true).await?;
+            if let Some(since) = prev_max {
+                let newly_updated: Vec<SnapshotTicketRow> = refreshed
+                    .tickets
+                    .iter()
+                    .filter(|r| r.updated_at > since)
+                    .cloned()
+                    .collect();
+                if !newly_updated.is_empty() {
+                    self.emit_tempad_activities_for_rows(&newly_updated).await;
+                    self.publish_event("delta_sync", &target_date.format("%Y-%m-%d").to_string());
+                }
+            }
             return Ok(());
         }
 
-        let Some(since) = day.max_updated_at else {
-            let _ = self.get_day(pool, today, true).await?;
+        let Some(since) = prev_max else {
+            let _ = self.get_day(pool, target_date, true).await?;
             return Ok(());
         };
 
-        let delta = fetch_day_delta(pool, today, since).await;
+        let delta = fetch_day_delta(pool, target_date, since).await;
         match delta {
             Ok(changed) => {
                 let had_changes = !changed.is_empty();
+                let changed_for_notif = changed.clone();
                 {
                     let mut g = self.inner.write().await;
                     g.db_healthy = true;
                     g.last_db_error = None;
-                    if let Some(cur) = g.days.get(&today).cloned() {
+                    if let Some(cur) = g.days.get(&target_date).cloned() {
                         if changed.is_empty() {
                             let mut updated = (*cur).clone();
                             updated.loaded_at = Instant::now();
-                            g.days.insert(today, Arc::new(updated));
+                            g.days.insert(target_date, Arc::new(updated));
                         } else {
                             let mut merged = merge_day_rows(&cur.tickets, changed);
                             merged.sort_by_key(|r| r.id);
@@ -776,9 +1093,9 @@ impl TicketDayCache {
                             let latest_pull_jam = compute_latest_pull_jam(&merged);
                             let max_updated_at = compute_max_updated_at(&merged);
                             g.days.insert(
-                                today,
+                                target_date,
                                 Arc::new(CachedDay {
-                                    tanggal: today,
+                                    tanggal: target_date,
                                     tickets: merged,
                                     latest_pull_jam,
                                     max_updated_at,
@@ -790,13 +1107,13 @@ impl TicketDayCache {
                     }
                 }
                 if had_changes {
-                    self.publish_event("delta_sync", &today.format("%Y-%m-%d").to_string());
+                    self.emit_tempad_activities_for_rows(&changed_for_notif).await;
+                    self.publish_event("delta_sync", &target_date.format("%Y-%m-%d").to_string());
                 }
                 Ok(())
             }
             Err(_) => {
-                // Fallback full sync jika delta gagal (mis. tabel 015 belum dibuat)
-                let _ = self.get_day(pool, today, true).await?;
+                let _ = self.get_day(pool, target_date, true).await?;
                 Ok(())
             }
         }
@@ -806,6 +1123,7 @@ impl TicketDayCache {
     pub async fn upsert_ticket_in_ram(&self, updated: SnapshotTicketRow) {
         let tanggal = updated.tanggal;
         let today = today_date_wib();
+        let notif_row = updated.clone();
         let mut next_rows_for_disk: Option<Vec<SnapshotTicketRow>> = None;
         {
             let mut g = self.inner.write().await;
@@ -832,6 +1150,7 @@ impl TicketDayCache {
         if let Some(rows) = next_rows_for_disk {
             self.write_disk_snapshot_bg(tanggal, rows);
         }
+        self.emit_tempad_activities_for_rows(&[notif_row]).await;
         self.publish_event("ticket_updated", &tanggal.format("%Y-%m-%d").to_string());
     }
 

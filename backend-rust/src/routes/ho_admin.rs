@@ -13,11 +13,12 @@ use uuid::Uuid;
 
 use crate::{
     auth::{hash_pin, is_valid_pin, require_ho_super_admin},
+    cache::{default_workflow_nodes, ensure_workflow_nodes_table, insert_workflow_nodes_tx},
     error::HoError,
     models::{
         clean_opt_str, is_sampai_tujuan, is_ticket_done, parse_date_or_today, today_date_wib,
         DropdownOptionRow, MasterCabangPicRow, MasterTokoRow, MonitoringTicketDto,
-        SnapshotTicketRow,
+        SnapshotTicketRow, WorkflowNodeRow,
     },
     routes::AppState,
     ticket_cache::compute_branch_store_stats,
@@ -99,6 +100,7 @@ pub async fn admin_init(
         "branches": cache.branches,
         "storeStats": stats,
         "dropdowns": cache.dropdowns,
+        "workflowNodes": cache.workflow_nodes,
     })))
 }
 
@@ -943,6 +945,108 @@ pub async fn delete_dropdowns(
 
     let _ = state.cache.refresh_dropdowns(&state.pool).await;
     Ok(Json(json!({ "ok": true, "deletedIds": ids })))
+}
+
+// ============================================================================
+// Admin Workflow Nodes (Flow Pengajuan AC/AM: Trigger -> Aksi PIC -> Monitoring)
+// ============================================================================
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveWorkflowNodesBody {
+    #[serde(default)]
+    pub nodes: Vec<WorkflowNodeRow>,
+    pub reset_default: Option<bool>,
+}
+
+pub async fn get_workflow_nodes(
+    State(state): State<AppState>,
+    jar: CookieJar,
+) -> Result<Json<Value>, HoError> {
+    let _admin = require_ho_super_admin(&jar, &state.config.ho_auth_secret)?;
+    let cache = state.cache.read().await;
+    Ok(Json(json!({
+        "ok": true,
+        "nodes": cache.workflow_nodes,
+    })))
+}
+
+pub async fn save_workflow_nodes(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Json(body): Json<SaveWorkflowNodesBody>,
+) -> Result<Json<Value>, HoError> {
+    let _admin = require_ho_super_admin(&jar, &state.config.ho_auth_secret)?;
+    ensure_workflow_nodes_table(&state.pool)
+        .await
+        .map_err(|e| HoError::internal("menyiapkan tabel flow node dropdown", e))?;
+
+    let incoming: Vec<WorkflowNodeRow> = if body.reset_default.unwrap_or(false) {
+        default_workflow_nodes()
+    } else {
+        let mut clean = Vec::with_capacity(body.nodes.len());
+        let mut seen_ids = HashSet::new();
+        for (idx, mut node) in body.nodes.into_iter().enumerate() {
+            let id = node.id.trim().to_string();
+            let trigger_key = node.trigger_key.trim().to_uppercase();
+            let action_label = node.action_label.trim().to_string();
+            let next_status = node.next_status.trim().to_string();
+            if id.is_empty() || trigger_key.is_empty() || action_label.is_empty() || next_status.is_empty() {
+                return Err(HoError::bad_request(
+                    "Node Workflow Belum Lengkap",
+                    "Setiap node aksi wajib memiliki ID, kondisi input AC/AM, label aksi PIC, dan status Monitoring tujuan.",
+                    "Lengkapi kolom pada node sebelum menyimpan.",
+                ));
+            }
+            if !seen_ids.insert(id.clone()) {
+                return Err(HoError::bad_request(
+                    "ID Node Duplikat",
+                    format!("ID node '{id}' dipakai lebih dari satu kali."),
+                    "Pastikan setiap node unik.",
+                ));
+            }
+            node.id = id;
+            node.trigger_key = trigger_key;
+            node.action_label = action_label.chars().take(100).collect();
+            node.next_status = next_status.chars().take(80).collect();
+            node.next_grouping = clean_opt_str(node.next_grouping);
+            if node.badge_tone.trim().is_empty() {
+                node.badge_tone = "emerald".to_string();
+            }
+            if node.urutan <= 0 {
+                node.urutan = ((idx as i32) + 1) * 10;
+            }
+            clean.push(node);
+        }
+        clean
+    };
+
+    let mut tx = state
+        .pool
+        .begin()
+        .await
+        .map_err(|e| HoError::internal("membuka transaksi simpan flow node", e))?;
+
+    sqlx::query("DELETE FROM public.pengajuan_workflow_nodes")
+        .persistent(false)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| HoError::internal("membersihkan flow node lama", e))?;
+
+    insert_workflow_nodes_tx(&mut *tx, &incoming)
+        .await
+        .map_err(|e| HoError::internal("menyimpan flow node baru", e))?;
+
+    tx.commit()
+        .await
+        .map_err(|e| HoError::internal("commit flow node", e))?;
+
+    state.cache.refresh_workflow_nodes(&state.pool).await;
+    let cache = state.cache.read().await;
+    Ok(Json(json!({
+        "ok": true,
+        "nodes": cache.workflow_nodes,
+    })))
 }
 
 // ============================================================================

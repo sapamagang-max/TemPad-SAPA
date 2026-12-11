@@ -557,10 +557,14 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
     });
   }, [stores, searchQuery]);
 
-  const activeFilteredTickets = useMemo(
-    () => filteredTickets.filter((t) => !isTicketDone(t.status)),
-    [filteredTickets]
-  );
+  const activeFilteredTickets = useMemo(() => {
+    // Jika AC mengklik tab filter spesifik (Batal / Kirim), tampilkan langsung
+    // meskipun status Monitoring otomatis disetel menjadi "Selesai".
+    if (quickFilter === "REQ_BATAL" || quickFilter === "KIRIM") {
+      return filteredTickets;
+    }
+    return filteredTickets.filter((t) => !isTicketDone(t.status));
+  }, [filteredTickets, quickFilter]);
 
   const completedFilteredTickets = useMemo(
     () => filteredTickets.filter((t) => isTicketDone(t.status)),

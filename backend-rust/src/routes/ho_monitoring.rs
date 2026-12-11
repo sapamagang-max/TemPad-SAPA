@@ -21,17 +21,19 @@ use uuid::Uuid;
 
 use crate::{
     auth::require_ho_session,
+    cache::default_workflow_nodes,
     error::HoError,
     gdrive::fetch_proofs_map,
     models::{
-        clean_opt_str, normalize_jam_sort_key, normalize_phone, parse_date_or_today, shift_date,
-        today_string_wib, MonitoringTicketDto, SnapshotTicketRow, SubmissionLogRow, WaTemplateRow,
+        clean_opt_str, is_ticket_done, normalize_jam_sort_key, normalize_phone,
+        parse_date_or_today, shift_date, today_string_wib, MonitoringTicketDto, SnapshotTicketRow,
+        SubmissionLogRow, WaTemplateRow,
     },
     routes::{ho_auth::normalize_preferences_json, AppState},
     ticket_cache::{
         compute_group_detail, compute_monitoring_facets, compute_multi_day_ac_recap,
         compute_multi_day_pic_recap, compute_multi_day_store_recap, compute_multi_day_tickets_page,
-        compute_special_requests, SpecialRequestKind, TicketFilter,
+        compute_special_requests, ticket_update_source, SpecialRequestKind, TicketFilter,
     },
 };
 
@@ -1186,6 +1188,34 @@ pub async fn list_special_requests(
                         return false;
                     }
                 }
+                "AKAN_DIKIRIM" => {
+                    if item.request_kind != SpecialRequestKind::AkanDikirim {
+                        return false;
+                    }
+                }
+                "SELESAI_KIRIM" => {
+                    if item.request_kind != SpecialRequestKind::SelesaiKirim {
+                        return false;
+                    }
+                }
+                "DC_BELUM" => {
+                    if item.request_kind != SpecialRequestKind::DcBelum {
+                        return false;
+                    }
+                }
+                "LAINNYA" => {
+                    if item.request_kind != SpecialRequestKind::Lainnya {
+                        return false;
+                    }
+                }
+                "OTHER_AC" => {
+                    if matches!(
+                        item.request_kind,
+                        SpecialRequestKind::ReqBatal | SpecialRequestKind::TidakBisaPod
+                    ) {
+                        return false;
+                    }
+                }
                 _ => {}
             }
 
@@ -1279,14 +1309,21 @@ pub async fn list_special_requests(
         })
         .collect();
 
-    let active_pics: Vec<String> = {
+    let (active_pics, workflow_nodes, dropdowns) = {
         let cache = state.cache.read().await;
-        cache
+        let pics: Vec<String> = cache
             .users
             .iter()
             .filter(|u| u.is_active)
             .map(|u| u.nama.clone())
-            .collect()
+            .collect();
+        let nodes = if cache.workflow_nodes.is_empty() {
+            default_workflow_nodes()
+        } else {
+            cache.workflow_nodes.clone()
+        };
+        let dd = cache.active_grouped_dropdowns();
+        (pics, nodes, dd)
     };
 
     Ok(Json(json!({
@@ -1298,14 +1335,266 @@ pub async fn list_special_requests(
         "summary": summary,
         "items": enriched_items,
         "activePics": active_pics,
+        "workflowNodes": workflow_nodes,
+        "dropdowns": dropdowns,
     })))
 }
 
-/// GET /api/proofs/image/{file_id} — proxy gambar bukti Google Drive secara aman untuk PIC HO
+/// GET /api/pengajuan/workflow-nodes — daftar node aturan Aksi Proses PIC (terbuka untuk semua PIC HO)
+pub async fn list_workflow_nodes(
+    State(state): State<AppState>,
+    jar: CookieJar,
+) -> Result<Json<Value>, HoError> {
+    let _session = require_ho_session(&jar, &state.config.ho_auth_secret)?;
+    let cache = state.cache.read().await;
+    let nodes = if cache.workflow_nodes.is_empty() {
+        default_workflow_nodes()
+    } else {
+        cache.workflow_nodes.clone()
+    };
+    Ok(Json(json!({
+        "ok": true,
+        "nodes": nodes,
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FocusQuery {
+    pub mode: Option<String>,
+    pub kode_toko: Option<String>,
+    pub nama_ac: Option<String>,
+    pub cabang: Option<String>,
+    pub tanggal: Option<String>,
+    pub fresh: Option<String>,
+}
+
+/// GET /api/monitoring/focus — menu khusus terfokus untuk 1 Toko atau 1 AC (dipanggil saat notifikasi ditekan!)
+pub async fn focus_detail(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Query(q): Query<FocusQuery>,
+) -> Result<Json<Value>, HoError> {
+    let _session = require_ho_session(&jar, &state.config.ho_auth_secret)?;
+    let tanggal = parse_date_or_today(q.tanggal.as_deref());
+    let yesterday = shift_date(tanggal, -1);
+    let fresh = q.fresh.as_deref() == Some("1");
+    let mode_upper = q
+        .mode
+        .as_deref()
+        .map(|s| s.trim().to_uppercase())
+        .unwrap_or_else(|| "TOKO".to_string());
+
+    let kode_toko_q = q.kode_toko.as_deref().map(str::trim).unwrap_or("").to_uppercase();
+    let nama_ac_q = q.nama_ac.as_deref().map(str::trim).unwrap_or("");
+    let cabang_q = q.cabang.as_deref().map(str::trim).unwrap_or("");
+
+    let today_day = state
+        .tickets
+        .get_day(&state.pool, tanggal, fresh)
+        .await
+        .map_err(|e| HoError::internal("memuat data fokus hari ini", e))?;
+    let yesterday_day = state.tickets.get_day(&state.pool, yesterday, fresh).await.ok();
+
+    let mut matched_rows: Vec<(SnapshotTicketRow, Option<String>, bool)> = Vec::new();
+    let mut collect_from = |day: &crate::ticket_cache::CachedDay, is_yest: bool| {
+        let lp = day.latest_pull_jam.clone();
+        for t in &day.tickets {
+            let hit = if mode_upper == "AC" {
+                let ac_ok = !nama_ac_q.is_empty()
+                    && t.nama_ac
+                        .as_deref()
+                        .map(|s| s.trim().eq_ignore_ascii_case(nama_ac_q))
+                        .unwrap_or(false);
+                let cab_ok = cabang_q.is_empty()
+                    || t.cabang
+                        .as_deref()
+                        .map(|s| s.trim().eq_ignore_ascii_case(cabang_q))
+                        .unwrap_or(false);
+                let kt_ok = kode_toko_q.is_empty()
+                    || t.kode_toko
+                        .as_deref()
+                        .map(|s| s.trim().eq_ignore_ascii_case(&kode_toko_q))
+                        .unwrap_or(false);
+                ac_ok && (cab_ok || kt_ok)
+            } else {
+                !kode_toko_q.is_empty()
+                    && t.kode_toko
+                        .as_deref()
+                        .map(|s| s.trim().eq_ignore_ascii_case(&kode_toko_q))
+                        .unwrap_or(false)
+            };
+            if hit {
+                matched_rows.push((t.clone(), lp.clone(), is_yest));
+            }
+        }
+    };
+
+    collect_from(&today_day, false);
+    if let Some(ref yday) = yesterday_day {
+        // Sertakan data kemarin jika hari ini belum ada atau ada yang belum beres / berasal dari kemarin
+        collect_from(yday, true);
+    }
+
+    matched_rows.sort_by(|a, b| {
+        a.2.cmp(&b.2)
+            .then_with(|| is_ticket_done(&a.0.status).cmp(&is_ticket_done(&b.0.status)))
+            .then_with(|| b.0.updated_at.cmp(&a.0.updated_at))
+            .then_with(|| a.0.shipment.cmp(&b.0.shipment))
+    });
+
+    let proof_dates = vec![tanggal, yesterday];
+    let proofs_map = fetch_proofs_map(&state.pool, &proof_dates).await;
+
+    let (dropdowns, workflow_nodes, store_contact) = {
+        let cache = state.cache.read().await;
+        let dropdowns = cache.active_grouped_dropdowns();
+        let nodes = if cache.workflow_nodes.is_empty() {
+            default_workflow_nodes()
+        } else {
+            cache.workflow_nodes.clone()
+        };
+        let store = if !kode_toko_q.is_empty() {
+            cache.get_store(&kode_toko_q).cloned()
+        } else {
+            matched_rows
+                .first()
+                .and_then(|(r, _, _)| r.kode_toko.as_deref())
+                .and_then(|k| cache.get_store(k).cloned())
+        };
+        (dropdowns, nodes, store)
+    };
+
+    let mut total_shipment = 0i64;
+    let mut selesai_count = 0i64;
+    let mut pending_count = 0i64;
+    let mut req_batal_count = 0i64;
+    let mut tidak_pod_count = 0i64;
+
+    let mut ticket_values: Vec<Value> = Vec::with_capacity(matched_rows.len());
+    for (row, lp, is_yest) in &matched_rows {
+        if !is_yest {
+            total_shipment += 1;
+            if is_ticket_done(&row.status) {
+                selesai_count += 1;
+            } else {
+                pending_count += 1;
+            }
+        }
+        let knd_upper = row.kendala.as_deref().unwrap_or("").to_uppercase();
+        if knd_upper.contains("[REQ BATAL]") {
+            req_batal_count += 1;
+        }
+        if knd_upper.contains("TIDAK BISA POD") {
+            tidak_pod_count += 1;
+        }
+
+        let mut dto = MonitoringTicketDto::from_snapshot(row.clone(), lp.as_deref());
+        if let Some(ref st) = store_contact {
+            if dto.kode_toko.as_deref().map(|k| k.eq_ignore_ascii_case(&st.kode_toko)).unwrap_or(false) {
+                dto.no_toko = normalize_phone(st.no_toko.as_deref());
+            }
+        }
+        let key = format!("{}|{}|{}", row.tanggal, row.tipe.trim(), row.shipment.trim());
+        let mut val = serde_json::to_value(&dto).unwrap_or_else(|_| json!({}));
+        if let Some(map) = val.as_object_mut() {
+            map.insert("is_yesterday".to_string(), json!(*is_yest));
+            map.insert("source_kind".to_string(), json!(ticket_update_source(row.updated_by.as_deref())));
+            map.insert(
+                "proof".to_string(),
+                proofs_map.get(&key).map(|p| p.to_json()).unwrap_or(Value::Null),
+            );
+        }
+        ticket_values.push(val);
+    }
+
+    let ship_list: Vec<String> = matched_rows.iter().map(|(r, _, _)| r.shipment.clone()).collect();
+    let logs: Vec<Value> = if !ship_list.is_empty() {
+        let rows = sqlx::query_as::<_, SubmissionLogRow>(
+            r#"
+            SELECT id, tanggal, shipment, kode_toko, actor_role, actor_name, actor_position,
+                   submitted_status, submitted_kondisi_motor, submitted_jumlah_personil,
+                   submitted_grouping, submitted_kendala, created_at
+            FROM public.tempad_submission_logs
+            WHERE shipment = ANY($1)
+              AND tanggal >= $2
+            ORDER BY created_at DESC
+            LIMIT 25
+            "#,
+        )
+        .bind(&ship_list)
+        .bind(yesterday)
+        .fetch_all(&state.pool)
+        .await
+        .unwrap_or_default();
+
+        rows.into_iter()
+            .map(|l| {
+                json!({
+                    "id": l.id,
+                    "tanggal": l.tanggal.format("%Y-%m-%d").to_string(),
+                    "shipment": l.shipment,
+                    "kode_toko": l.kode_toko,
+                    "actor_role": l.actor_role,
+                    "actor_name": l.actor_name,
+                    "actor_position": l.actor_position,
+                    "submitted_status": l.submitted_status,
+                    "submitted_grouping": l.submitted_grouping,
+                    "submitted_kendala": l.submitted_kendala,
+                    "created_at": l.created_at.to_rfc3339(),
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let first_row = matched_rows.first().map(|(r, _, _)| r);
+    let contacts = json!({
+        "kode_toko": store_contact.as_ref().map(|s| s.kode_toko.clone()).or_else(|| first_row.and_then(|r| r.kode_toko.clone())).or_else(|| if kode_toko_q.is_empty() { None } else { Some(kode_toko_q.clone()) }),
+        "nama_toko": store_contact.as_ref().map(|s| s.nama_toko.clone()).or_else(|| first_row.and_then(|r| r.nama_toko.clone())),
+        "no_toko": store_contact.as_ref().and_then(|s| normalize_phone(s.no_toko.as_deref())),
+        "cabang": store_contact.as_ref().and_then(|s| s.cabang.clone()).or_else(|| first_row.and_then(|r| r.cabang.clone())).or_else(|| if cabang_q.is_empty() { None } else { Some(cabang_q.to_string()) }),
+        "nama_ac": store_contact.as_ref().and_then(|s| s.nama_ac.clone()).or_else(|| first_row.and_then(|r| r.nama_ac.clone())).or_else(|| if nama_ac_q.is_empty() { None } else { Some(nama_ac_q.to_string()) }),
+        "no_ac": store_contact.as_ref().and_then(|s| normalize_phone(s.no_ac.as_deref())).or_else(|| first_row.and_then(|r| normalize_phone(r.no_ac.as_deref()))),
+        "nama_am": store_contact.as_ref().and_then(|s| s.nama_am.clone()).or_else(|| first_row.and_then(|r| r.nama_am.clone())),
+        "no_am": store_contact.as_ref().and_then(|s| normalize_phone(s.no_am.as_deref())).or_else(|| first_row.and_then(|r| normalize_phone(r.no_am.as_deref()))),
+        "pic": first_row.and_then(|r| r.pic.clone()),
+    });
+
+    Ok(Json(json!({
+        "ok": true,
+        "mode": mode_upper,
+        "tanggal": tanggal.format("%Y-%m-%d").to_string(),
+        "yesterdayTanggal": yesterday.format("%Y-%m-%d").to_string(),
+        "contacts": contacts,
+        "summary": {
+            "totalToday": total_shipment,
+            "selesaiToday": selesai_count,
+            "pendingToday": pending_count,
+            "totalAllRows": ticket_values.len(),
+            "reqBatalCount": req_batal_count,
+            "tidakPodCount": tidak_pod_count,
+        },
+        "tickets": ticket_values,
+        "submissionLogs": logs,
+        "dropdowns": dropdowns,
+        "workflowNodes": workflow_nodes,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct ProofImageQuery {
+    pub download: Option<String>,
+    pub filename: Option<String>,
+}
+
+/// GET /api/proofs/image/{file_id} — proxy gambar bukti Google Drive + dukungan 1-klik Download & Drag-and-Drop
 pub async fn get_proof_image(
     State(state): State<AppState>,
     jar: CookieJar,
     Path(file_id): Path<String>,
+    Query(q): Query<ProofImageQuery>,
 ) -> Result<Response, HoError> {
     let _session = require_ho_session(&jar, &state.config.ho_auth_secret)?;
     let Some(ref gdrive) = state.gdrive else {
@@ -1325,6 +1614,27 @@ pub async fn get_proof_image(
     if let Ok(ct) = HeaderValue::from_str(&content_type) {
         res.headers_mut().insert(header::CONTENT_TYPE, ct);
     }
+
+    let safe_name: String = q
+        .filename
+        .as_deref()
+        .map(|s| {
+            s.chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                .collect::<String>()
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("bukti_{file_id}.jpg"));
+
+    let disp = if q.download.as_deref() == Some("1") {
+        format!("attachment; filename=\"{safe_name}\"")
+    } else {
+        format!("inline; filename=\"{safe_name}\"")
+    };
+    if let Ok(hv) = HeaderValue::from_str(&disp) {
+        res.headers_mut().insert(header::CONTENT_DISPOSITION, hv);
+    }
+
     res.headers_mut().insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("private, max-age=3600"),
@@ -1333,12 +1643,18 @@ pub async fn get_proof_image(
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ProcessSpecialRequestBody {
-    pub action: String,
+    pub action: Option<String>,
+    pub node_id: Option<String>,
+    pub status: Option<String>,
+    pub grouping: Option<String>,
+    pub clear_grouping: Option<bool>,
+    pub kendala: Option<String>,
     pub note: Option<String>,
 }
 
-/// POST /api/special-requests/{id}/process — proses REQ BATAL -> "Sudah Batal" atau TIDAK BISA POD -> "Sudah Dikirim"
+/// POST /api/special-requests/{id}/process — proses lewat Flow Node (Admin Opsi Dropdown) atau edit inline spreadsheet AC/AM
 pub async fn process_special_request(
     State(state): State<AppState>,
     jar: CookieJar,
@@ -1354,46 +1670,97 @@ pub async fn process_special_request(
         ));
     }
 
-    let action = body.action.trim().to_uppercase();
-    let next_status = match action.as_str() {
-        "MARK_SUDAH_BATAL" => "Sudah Batal",
-        "MARK_SUDAH_DIKIRIM" => "Sudah Dikirim",
-        "REOPEN" => "Eskalasi Pusat Bantuan",
-        _ => {
-            return Err(HoError::bad_request(
-                "Aksi Tidak Dikenali",
-                "Pilih aksi proses yang valid (Sudah Batal, Sudah Dikirim, atau Buka Ulang).",
-                "Gunakan tombol aksi pada baris pesanan.",
-            ));
-        }
-    };
+    let target: Option<(i64, NaiveDate, String, String, String, Option<String>, Option<String>)> =
+        sqlx::query_as(
+            r#"SELECT id, tanggal, tipe, shipment, status, "grouping", kendala FROM public.monitoring_tickets WHERE id = $1 LIMIT 1"#,
+        )
+        .bind(id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(|e| HoError::internal("mencari pesanan pengajuan", e))?;
 
-    let target: Option<(i64, NaiveDate, String, String, Option<String>)> = sqlx::query_as(
-        "SELECT id, tanggal, tipe, shipment, kendala FROM public.monitoring_tickets WHERE id = $1 LIMIT 1",
-    )
-    .bind(id)
-    .fetch_optional(&state.pool)
-    .await
-    .map_err(|e| HoError::internal("mencari pesanan pengajuan", e))?;
-
-    let Some((_, tanggal, tipe, shipment, existing_kendala)) = target else {
+    let Some((_, tanggal, tipe, shipment, existing_status, existing_grouping, existing_kendala)) =
+        target
+    else {
         return Err(HoError::not_found(
             "Pesanan Tidak Ditemukan",
             "Data pesanan ini sudah tidak tersedia di database.",
         ));
     };
 
-    // Pertahankan tag awal di kolom kendala + tambahkan catatan opsional PIC bila diisi
-    let next_kendala = match clean_opt_str(body.note) {
-        Some(note_txt) => {
-            let base = existing_kendala.as_deref().map(str::trim).unwrap_or("");
-            if base.is_empty() {
-                Some(note_txt)
-            } else {
-                Some(format!("{base} | PIC {}: {note_txt}", session.nama))
+    let matched_node = if let Some(ref nid) = body.node_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let cache = state.cache.read().await;
+        let nodes = if cache.workflow_nodes.is_empty() {
+            default_workflow_nodes()
+        } else {
+            cache.workflow_nodes.clone()
+        };
+        let found = nodes.into_iter().find(|n| n.id == *nid);
+        if found.is_none() {
+            return Err(HoError::bad_request(
+                "Aturan Node Tidak Ditemukan",
+                "Opsi Aksi Proses PIC ini sudah berubah atau dihapus oleh Admin.",
+                "Muat ulang halaman untuk mengambil daftar aksi terbaru.",
+            ));
+        }
+        found
+    } else {
+        None
+    };
+
+    let action_upper = body
+        .action
+        .as_deref()
+        .map(|s| s.trim().to_uppercase())
+        .unwrap_or_default();
+
+    let next_status: String = if let Some(ref node) = matched_node {
+        node.next_status.clone()
+    } else if let Some(ref explicit_status) = body.status.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        (*explicit_status).to_string()
+    } else if !action_upper.is_empty() {
+        match action_upper.as_str() {
+            "MARK_SUDAH_BATAL" => "Sudah Batal".to_string(),
+            "MARK_SUDAH_DIKIRIM" => "Sudah Dikirim".to_string(),
+            "REOPEN" => "Eskalasi Pusat Bantuan".to_string(),
+            "INLINE_EDIT" => existing_status.clone(),
+            _ => {
+                return Err(HoError::bad_request(
+                    "Aksi Tidak Dikenali",
+                    "Pilih Aksi Proses PIC atau status yang valid.",
+                    "Gunakan dropdown Aksi Proses PIC pada baris pesanan.",
+                ));
             }
         }
-        None => existing_kendala,
+    } else {
+        existing_status.clone()
+    };
+
+    let next_grouping: Option<String> = if body.clear_grouping.unwrap_or(false) {
+        None
+    } else if let Some(ref g_raw) = body.grouping {
+        clean_opt_str(Some(g_raw.clone()))
+    } else if let Some(ref node) = matched_node {
+        if node.next_grouping.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+            node.next_grouping.clone()
+        } else {
+            existing_grouping.clone()
+        }
+    } else {
+        existing_grouping.clone()
+    };
+
+    let next_kendala: Option<String> = if let Some(ref k_raw) = body.kendala {
+        clean_opt_str(Some(k_raw.clone()))
+    } else if let Some(note_txt) = clean_opt_str(body.note) {
+        let base = existing_kendala.as_deref().map(str::trim).unwrap_or("");
+        if base.is_empty() {
+            Some(note_txt)
+        } else {
+            Some(format!("{base} | PIC {}: {note_txt}", session.nama))
+        }
+    } else {
+        existing_kendala
     };
 
     let now = chrono::Utc::now();
@@ -1402,10 +1769,11 @@ pub async fn process_special_request(
         UPDATE public.monitoring_tickets
         SET
           status = $1,
-          kendala = $2,
-          updated_by = $3,
-          updated_at = $4
-        WHERE tanggal = $5 AND tipe = $6 AND shipment = $7
+          "grouping" = $2,
+          kendala = $3,
+          updated_by = $4,
+          updated_at = $5
+        WHERE tanggal = $6 AND tipe = $7 AND shipment = $8
         RETURNING
           id, tanggal, jam, tipe, shipment,
           kode_toko, nama_toko, cabang, region, nama_konsumen, payment,
@@ -1417,7 +1785,8 @@ pub async fn process_special_request(
           jam AS first_jam, jam AS last_jam, 1 AS jam_count, ARRAY[jam] AS jam_history
         "#,
     )
-    .bind(next_status)
+    .bind(&next_status)
+    .bind(&next_grouping)
     .bind(&next_kendala)
     .bind(&session.nama)
     .bind(now)
@@ -1455,6 +1824,8 @@ pub async fn process_special_request(
     Ok(Json(json!({
         "ok": true,
         "status": next_status,
+        "grouping": next_grouping,
+        "kendala": next_kendala,
         "shipment": shipment,
         "updatedBy": session.nama,
         "updatedAt": now.to_rfc3339(),

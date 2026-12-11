@@ -143,12 +143,18 @@ async fn main() {
     let tickets = TicketDayCache::with_cache_dir(config.cache_dir.as_deref());
     let gdrive_client = gdrive::GoogleDriveClient::from_config(&config);
 
-    // Pastikan tabel bukti otorisasi siap di background tanpa memblokir startup
+    // Pastikan tabel bukti otorisasi & workflow node siap di background tanpa memblokir startup
     {
         let pool_ddl = pool.clone();
+        let cache_ddl = cache.clone();
         tokio::spawn(async move {
             if let Err(err) = gdrive::ensure_proof_table(&pool_ddl).await {
                 tracing::warn!("Auto-init tabel ticket_proof_authorizations: {err}");
+            }
+            if let Err(err) = cache::ensure_workflow_nodes_table(&pool_ddl).await {
+                tracing::warn!("Auto-init tabel pengajuan_workflow_nodes: {err}");
+            } else {
+                cache_ddl.refresh_workflow_nodes(&pool_ddl).await;
             }
         });
     }
@@ -251,7 +257,7 @@ async fn main() {
                 Err(_) => tracing::warn!("Timeout warmup TicketDayCache hari ini"),
             }
 
-            let mut ticker = tokio::time::interval(Duration::from_secs(8));
+            let mut ticker = tokio::time::interval(Duration::from_secs(4));
             ticker.tick().await;
             loop {
                 ticker.tick().await;

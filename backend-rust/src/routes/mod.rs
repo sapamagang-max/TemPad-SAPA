@@ -98,6 +98,12 @@ pub fn ho_router(state: AppState) -> Router {
             "/special-requests/{id}/process",
             post(ho_monitoring::process_special_request),
         )
+        .route(
+            "/pengajuan/workflow-nodes",
+            get(ho_monitoring::list_workflow_nodes),
+        )
+        // Menu Khusus Fokus Toko / AC (dari Notifikasi Live)
+        .route("/monitoring/focus", get(ho_monitoring::focus_detail))
         // Proxy aman pratinjau foto bukti Google Drive
         .route("/proofs/image/{file_id}", get(ho_monitoring::get_proof_image))
         // Monitoring & Tickets (100% RAM Rust <1ms)
@@ -155,6 +161,10 @@ pub fn ho_router(state: AppState) -> Router {
                 .post(ho_admin::create_dropdowns)
                 .patch(ho_admin::update_dropdown)
                 .delete(ho_admin::delete_dropdowns),
+        )
+        .route(
+            "/admin/workflow-nodes",
+            get(ho_admin::get_workflow_nodes).put(ho_admin::save_workflow_nodes),
         )
         .route(
             "/admin/cleanup",

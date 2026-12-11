@@ -25,6 +25,7 @@ use crate::{
         DEFAULT_PEMBATALAN_CATEGORIES, DEFAULT_REQ_BATAL_CATEGORIES,
     },
     routes::AppState,
+    ticket_cache::TempadActivityInput,
 };
 
 #[derive(Clone, Debug, Serialize, FromRow)]
@@ -1628,6 +1629,26 @@ pub async fn patch_ticket(
         .await
         .map_err(|e| TempadError::internal(e.to_string()))?;
 
+    let updated_at_dt = chrono::DateTime::parse_from_rfc3339(&updated.updated_at)
+        .map(|d| d.with_timezone(&chrono::Utc))
+        .unwrap_or_else(|_| chrono::Utc::now());
+    state
+        .tickets
+        .emit_tempad_activities(&[TempadActivityInput {
+            tanggal: ticket.tanggal,
+            shipment: updated.shipment.clone(),
+            kode_toko: updated.kode_toko.clone(),
+            nama_toko: updated.nama_toko.clone(),
+            nama_ac: updated.nama_ac.clone(),
+            nama_am: updated.nama_am.clone(),
+            cabang: updated.cabang.clone(),
+            grouping: updated.grouping.clone(),
+            kendala: updated.kendala.clone(),
+            updated_by: updated.updated_by.clone(),
+            updated_at: updated_at_dt,
+        }])
+        .await;
+
     state.tickets.invalidate_date(ticket.tanggal).await;
 
     Ok(Json(json!({ "ok": true, "ticket": updated })))
@@ -1696,6 +1717,32 @@ pub async fn batch_update_tickets(
     tx.commit()
         .await
         .map_err(|e| TempadError::internal(e.to_string()))?;
+
+    let activity_seeds: Vec<TempadActivityInput> = updated_tickets
+        .iter()
+        .filter_map(|u| {
+            let tg = chrono::NaiveDate::parse_from_str(&u.tanggal, "%Y-%m-%d").ok()?;
+            let ts = chrono::DateTime::parse_from_rfc3339(&u.updated_at)
+                .map(|d| d.with_timezone(&chrono::Utc))
+                .unwrap_or_else(|_| chrono::Utc::now());
+            Some(TempadActivityInput {
+                tanggal: tg,
+                shipment: u.shipment.clone(),
+                kode_toko: u.kode_toko.clone(),
+                nama_toko: u.nama_toko.clone(),
+                nama_ac: u.nama_ac.clone(),
+                nama_am: u.nama_am.clone(),
+                cabang: u.cabang.clone(),
+                grouping: u.grouping.clone(),
+                kendala: u.kendala.clone(),
+                updated_by: u.updated_by.clone(),
+                updated_at: ts,
+            })
+        })
+        .collect();
+    if !activity_seeds.is_empty() {
+        state.tickets.emit_tempad_activities(&activity_seeds).await;
+    }
 
     for t in &tickets {
         state.tickets.invalidate_date(t.tanggal).await;

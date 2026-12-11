@@ -112,7 +112,16 @@ pub fn get_sla_priority_score(sla: Option<&str>) -> i32 {
 pub fn is_ticket_done(status: &str) -> bool {
     matches!(
         status.trim().to_lowercase().as_str(),
-        "selesai" | "done" | "closed" | "sudah batal" | "sudah dikirim"
+        "selesai"
+            | "done"
+            | "closed"
+            | "sudah batal"
+            | "sudah dikirim"
+            | "pembatalan selesai"
+            | "pembatalan ditolak"
+            | "titik sudah disesuaikan"
+            | "pod ditolak"
+            | "status pesanan sudah selesai"
     )
 }
 
@@ -216,6 +225,22 @@ pub struct DropdownOptionRow {
     pub kategori: String,
     pub label: String,
     pub urutan: i32,
+    pub is_active: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, FromRow)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowNodeRow {
+    pub id: String,
+    pub trigger_key: String,
+    pub action_label: String,
+    pub next_status: String,
+    pub next_grouping: Option<String>,
+    pub badge_tone: String,
+    pub marks_processed: bool,
+    pub urutan: i32,
+    pub pos_x: i32,
+    pub pos_y: i32,
     pub is_active: bool,
 }
 

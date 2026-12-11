@@ -576,13 +576,10 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
       const cleanCategory = d.category.trim();
       const cleanNote = d.note.trim();
 
-      const isAlreadyDelivered =
-        cleanCategory === "Sudah Terkirim (Belum Update)" ||
-        cleanCategory.toLowerCase().includes("sudah diterima") ||
-        cleanCategory.toLowerCase().includes("sudah terkirim");
-
+      // Setiap alasan keterlambatan yang dipilih Anak Toko otomatis terkoneksi
+      // ke kolom GRUPING / ALASAN dan menandai STATUS PENANGANAN menjadi "Selesai".
       const report = {
-        status: isAlreadyDelivered ? "Selesai" : "Proses",
+        status: "Selesai",
         kondisi_motor: kondisiMotorValue,
         jumlah_personil: parsedPersonil,
         nama_pejabat: cleanNama,

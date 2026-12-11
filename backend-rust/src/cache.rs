@@ -9,6 +9,7 @@ use uuid::Uuid;
 use crate::db::DbPool;
 use crate::models::{
     DropdownOptionRow, MasterCabangPicRow, MasterTokoRow, UserPicRow, WaTemplateRow,
+    WorkflowNodeRow,
 };
 
 #[derive(Clone, Debug, Serialize)]
@@ -49,6 +50,7 @@ pub struct MasterCacheData {
     pub branches_by_name: HashMap<String, usize>,
 
     pub dropdowns: Vec<DropdownOptionRow>,
+    pub workflow_nodes: Vec<WorkflowNodeRow>,
 
     pub wa_templates: Vec<WaTemplateRow>,
     pub wa_table_missing: bool,
@@ -81,6 +83,7 @@ impl MasterCache {
         let branches = fetch_branches(pool).await?;
         let dropdowns = fetch_dropdowns(pool).await?;
         let (wa_templates, wa_missing) = fetch_wa_templates(pool).await?;
+        let workflow_nodes = fetch_workflow_nodes(pool).await;
 
         let (users_by_id, users_by_name) = index_users(&users);
         let branches_by_name = index_branches(&branches);
@@ -95,6 +98,7 @@ impl MasterCache {
         guard.dropdowns = dropdowns;
         guard.wa_templates = wa_templates;
         guard.wa_table_missing = wa_missing;
+        guard.workflow_nodes = workflow_nodes;
 
         tracing::info!(
             users = guard.users.len(),
@@ -145,6 +149,12 @@ impl MasterCache {
         let mut guard = self.inner.write().await;
         guard.dropdowns = dropdowns;
         Ok(())
+    }
+
+    pub async fn refresh_workflow_nodes(&self, pool: &DbPool) {
+        let nodes = fetch_workflow_nodes(pool).await;
+        let mut guard = self.inner.write().await;
+        guard.workflow_nodes = nodes;
     }
 
     pub async fn refresh_wa_templates(&self, pool: &DbPool) -> Result<(), String> {
@@ -524,6 +534,282 @@ async fn fetch_dropdowns(pool: &DbPool) -> Result<Vec<DropdownOptionRow>, String
     .fetch_all(pool)
     .await
     .map_err(|e| format!("fetch dropdowns: {e}"))
+}
+
+pub fn default_workflow_nodes() -> Vec<WorkflowNodeRow> {
+    vec![
+        WorkflowNodeRow {
+            id: "req_batal_selesai".to_string(),
+            trigger_key: "REQ_BATAL".to_string(),
+            action_label: "Pembatalan Selesai".to_string(),
+            next_status: "Sudah Batal".to_string(),
+            next_grouping: None,
+            badge_tone: "purple".to_string(),
+            marks_processed: true,
+            urutan: 10,
+            pos_x: 340,
+            pos_y: 40,
+            is_active: true,
+        },
+        WorkflowNodeRow {
+            id: "req_batal_ditolak".to_string(),
+            trigger_key: "REQ_BATAL".to_string(),
+            action_label: "Pembatalan Ditolak".to_string(),
+            next_status: "Pembatalan Ditolak".to_string(),
+            next_grouping: None,
+            badge_tone: "red".to_string(),
+            marks_processed: true,
+            urutan: 20,
+            pos_x: 340,
+            pos_y: 120,
+            is_active: true,
+        },
+        WorkflowNodeRow {
+            id: "req_batal_diajukan".to_string(),
+            trigger_key: "REQ_BATAL".to_string(),
+            action_label: "Pembatalan Diajukan (Menunggu)".to_string(),
+            next_status: "Eskalasi Pusat Bantuan".to_string(),
+            next_grouping: None,
+            badge_tone: "amber".to_string(),
+            marks_processed: false,
+            urutan: 30,
+            pos_x: 340,
+            pos_y: 200,
+            is_active: true,
+        },
+        WorkflowNodeRow {
+            id: "pod_titik_sesuai".to_string(),
+            trigger_key: "TIDAK_BISA_POD".to_string(),
+            action_label: "Titik Sudah Disesuaikan".to_string(),
+            next_status: "Titik Sudah Disesuaikan".to_string(),
+            next_grouping: None,
+            badge_tone: "emerald".to_string(),
+            marks_processed: true,
+            urutan: 10,
+            pos_x: 340,
+            pos_y: 290,
+            is_active: true,
+        },
+        WorkflowNodeRow {
+            id: "pod_ditolak".to_string(),
+            trigger_key: "TIDAK_BISA_POD".to_string(),
+            action_label: "POD Ditolak".to_string(),
+            next_status: "POD Ditolak".to_string(),
+            next_grouping: None,
+            badge_tone: "red".to_string(),
+            marks_processed: true,
+            urutan: 20,
+            pos_x: 340,
+            pos_y: 370,
+            is_active: true,
+        },
+        WorkflowNodeRow {
+            id: "pod_status_selesai".to_string(),
+            trigger_key: "TIDAK_BISA_POD".to_string(),
+            action_label: "Status Pesanan Sudah Selesai".to_string(),
+            next_status: "Sudah Dikirim".to_string(),
+            next_grouping: None,
+            badge_tone: "emerald".to_string(),
+            marks_processed: true,
+            urutan: 30,
+            pos_x: 340,
+            pos_y: 450,
+            is_active: true,
+        },
+        WorkflowNodeRow {
+            id: "akan_kirim_valid".to_string(),
+            trigger_key: "AKAN_DIKIRIM".to_string(),
+            action_label: "Validasi Selesai".to_string(),
+            next_status: "Selesai".to_string(),
+            next_grouping: None,
+            badge_tone: "emerald".to_string(),
+            marks_processed: true,
+            urutan: 10,
+            pos_x: 340,
+            pos_y: 540,
+            is_active: true,
+        },
+        WorkflowNodeRow {
+            id: "akan_kirim_followup".to_string(),
+            trigger_key: "AKAN_DIKIRIM".to_string(),
+            action_label: "Perlu Follow Up Lanjutan".to_string(),
+            next_status: "Proses".to_string(),
+            next_grouping: None,
+            badge_tone: "blue".to_string(),
+            marks_processed: true,
+            urutan: 20,
+            pos_x: 340,
+            pos_y: 620,
+            is_active: true,
+        },
+        WorkflowNodeRow {
+            id: "selesai_kirim_valid".to_string(),
+            trigger_key: "SELESAI_KIRIM".to_string(),
+            action_label: "Validasi Selesai".to_string(),
+            next_status: "Selesai".to_string(),
+            next_grouping: None,
+            badge_tone: "emerald".to_string(),
+            marks_processed: true,
+            urutan: 10,
+            pos_x: 340,
+            pos_y: 700,
+            is_active: true,
+        },
+        WorkflowNodeRow {
+            id: "dc_belum_proses".to_string(),
+            trigger_key: "DC_BELUM".to_string(),
+            action_label: "Koordinasi DC Selesai".to_string(),
+            next_status: "Selesai".to_string(),
+            next_grouping: Some("Kendala Driver / Armada".to_string()),
+            badge_tone: "emerald".to_string(),
+            marks_processed: true,
+            urutan: 10,
+            pos_x: 340,
+            pos_y: 780,
+            is_active: true,
+        },
+        WorkflowNodeRow {
+            id: "lainnya_valid".to_string(),
+            trigger_key: "LAINNYA".to_string(),
+            action_label: "Validasi Selesai".to_string(),
+            next_status: "Selesai".to_string(),
+            next_grouping: None,
+            badge_tone: "emerald".to_string(),
+            marks_processed: true,
+            urutan: 10,
+            pos_x: 340,
+            pos_y: 860,
+            is_active: true,
+        },
+    ]
+}
+
+pub async fn insert_workflow_nodes_tx(
+    conn: &mut sqlx::PgConnection,
+    nodes: &[WorkflowNodeRow],
+) -> Result<(), sqlx::Error> {
+    if nodes.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
+    let triggers: Vec<String> = nodes.iter().map(|n| n.trigger_key.clone()).collect();
+    let labels: Vec<String> = nodes.iter().map(|n| n.action_label.clone()).collect();
+    let statuses: Vec<String> = nodes.iter().map(|n| n.next_status.clone()).collect();
+    let groupings: Vec<Option<String>> = nodes.iter().map(|n| n.next_grouping.clone()).collect();
+    let tones: Vec<String> = nodes.iter().map(|n| n.badge_tone.clone()).collect();
+    let marks: Vec<bool> = nodes.iter().map(|n| n.marks_processed).collect();
+    let urutans: Vec<i32> = nodes.iter().map(|n| n.urutan).collect();
+    let pos_xs: Vec<i32> = nodes.iter().map(|n| n.pos_x).collect();
+    let pos_ys: Vec<i32> = nodes.iter().map(|n| n.pos_y).collect();
+    let actives: Vec<bool> = nodes.iter().map(|n| n.is_active).collect();
+
+    sqlx::query(
+        r#"
+        INSERT INTO public.pengajuan_workflow_nodes (
+          id, trigger_key, action_label, next_status, next_grouping,
+          badge_tone, marks_processed, urutan, pos_x, pos_y, is_active, updated_at
+        )
+        SELECT u.*, NOW() FROM UNNEST(
+          $1::text[], $2::text[], $3::text[], $4::text[], $5::text[],
+          $6::text[], $7::bool[], $8::int4[], $9::int4[], $10::int4[], $11::bool[]
+        ) AS u
+        ON CONFLICT (id) DO NOTHING
+        "#,
+    )
+    .persistent(false)
+    .bind(&ids)
+    .bind(&triggers)
+    .bind(&labels)
+    .bind(&statuses)
+    .bind(&groupings)
+    .bind(&tones)
+    .bind(&marks)
+    .bind(&urutans)
+    .bind(&pos_xs)
+    .bind(&pos_ys)
+    .bind(&actives)
+    .execute(conn)
+    .await?;
+
+    Ok(())
+}
+
+pub async fn ensure_workflow_nodes_table(pool: &DbPool) -> Result<(), String> {
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS public.pengajuan_workflow_nodes (
+          id TEXT PRIMARY KEY,
+          trigger_key TEXT NOT NULL,
+          action_label TEXT NOT NULL,
+          next_status TEXT NOT NULL,
+          next_grouping TEXT,
+          badge_tone TEXT NOT NULL DEFAULT 'emerald',
+          marks_processed BOOLEAN NOT NULL DEFAULT TRUE,
+          urutan INTEGER NOT NULL DEFAULT 0,
+          pos_x INTEGER NOT NULL DEFAULT 0,
+          pos_y INTEGER NOT NULL DEFAULT 0,
+          is_active BOOLEAN NOT NULL DEFAULT TRUE,
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+        "#,
+    )
+    .execute(pool)
+    .await
+    .map_err(|e| format!("create pengajuan_workflow_nodes: {e}"))?;
+
+    let _ = sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_workflow_nodes_trigger_order ON public.pengajuan_workflow_nodes (trigger_key, urutan ASC)",
+    )
+    .execute(pool)
+    .await;
+
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| format!("begin tx pengajuan_workflow_nodes: {e}"))?;
+
+    sqlx::query("SELECT pg_advisory_xact_lock(7017017)")
+        .persistent(false)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| format!("lock pengajuan_workflow_nodes: {e}"))?;
+
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*)::BIGINT FROM public.pengajuan_workflow_nodes")
+        .persistent(false)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap_or(0);
+
+    if count == 0 {
+        let defaults = default_workflow_nodes();
+        insert_workflow_nodes_tx(&mut *tx, &defaults)
+            .await
+            .map_err(|e| format!("seed pengajuan_workflow_nodes: {e}"))?;
+    }
+
+    tx.commit()
+        .await
+        .map_err(|e| format!("commit pengajuan_workflow_nodes: {e}"))?;
+
+    Ok(())
+}
+
+async fn fetch_workflow_nodes(pool: &DbPool) -> Vec<WorkflowNodeRow> {
+    let res = sqlx::query_as::<_, WorkflowNodeRow>(
+        r#"
+        SELECT id, trigger_key, action_label, next_status, next_grouping,
+               badge_tone, marks_processed, urutan, pos_x, pos_y, is_active
+        FROM public.pengajuan_workflow_nodes
+        ORDER BY trigger_key ASC, urutan ASC, id ASC
+        "#,
+    )
+    .fetch_all(pool)
+    .await;
+
+    match res {
+        Ok(rows) if !rows.is_empty() => rows,
+        _ => default_workflow_nodes(),
+    }
 }
 
 async fn fetch_wa_templates(pool: &DbPool) -> Result<(Vec<WaTemplateRow>, bool), String> {

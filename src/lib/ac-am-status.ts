@@ -73,8 +73,30 @@ export const DEFAULT_PEMBATALAN_CATEGORIES = [
 
 const TAG_REQ_BATAL = "[REQ BATAL]";
 const TAG_AKAN_DIKIRIM = "[AKAN DIKIRIM]";
+const TAG_SELESAI_KIRIM = "[SELESAI KIRIM]";
 const TAG_DC_BELUM = "[BARANG DARI DC BELUM DIKIRIM]";
 const TAG_TIDAK_POD = "[BARANG SUDAH DITERIMA TIDAK BISA POD]";
+
+function extractTagCategoryAndDesc(
+  rawKendala: string,
+  tag: string,
+  fallbackGrouping: string
+): { kategoriAlasan: string; deskripsi: string } {
+  const rest = rawKendala.startsWith(tag)
+    ? rawKendala.slice(tag.length).trim()
+    : rawKendala.trim();
+  const parenMatch = rest.match(/^\(([^)]+)\)\s*(.*)$/);
+  if (parenMatch) {
+    return {
+      kategoriAlasan: parenMatch[1].trim() || fallbackGrouping,
+      deskripsi: parenMatch[2].trim(),
+    };
+  }
+  return {
+    kategoriAlasan: fallbackGrouping,
+    deskripsi: rest,
+  };
+}
 
 export const PROCESSED_STATUS_METAS: Record<
   "SUDAH BATAL" | "SUDAH DIKIRIM",
@@ -116,57 +138,95 @@ export function parseTicketToAcSpreadsheet(ticket: MonitoringTicket): {
   const rawStatus = ticket.status.trim().toLowerCase();
   const rawGrouping = ticket.grouping?.trim() ?? "";
 
-  if (rawStatus === "sudah batal") {
-    const cleanDesc = rawKendala.startsWith(TAG_REQ_BATAL)
-      ? rawKendala.slice(TAG_REQ_BATAL.length).trim()
-      : rawKendala;
+  if (
+    rawStatus === "sudah batal" ||
+    rawStatus === "pembatalan selesai" ||
+    rawStatus === "pembatalan ditolak"
+  ) {
+    const extracted = extractTagCategoryAndDesc(
+      rawKendala,
+      TAG_REQ_BATAL,
+      rawGrouping
+    );
     return {
       statusPesanan: "SUDAH BATAL",
-      kategoriAlasan: rawGrouping,
-      deskripsi: cleanDesc,
+      kategoriAlasan: extracted.kategoriAlasan,
+      deskripsi: extracted.deskripsi,
     };
   }
 
-  if (rawStatus === "sudah dikirim") {
-    const cleanDesc = rawKendala.startsWith(TAG_TIDAK_POD)
-      ? rawKendala.slice(TAG_TIDAK_POD.length).trim()
-      : rawKendala;
+  if (
+    rawStatus === "sudah dikirim" ||
+    rawStatus === "titik sudah disesuaikan" ||
+    rawStatus === "pod ditolak" ||
+    rawStatus === "status pesanan sudah selesai"
+  ) {
+    const extracted = extractTagCategoryAndDesc(
+      rawKendala,
+      TAG_TIDAK_POD,
+      rawGrouping
+    );
     return {
       statusPesanan: "SUDAH DIKIRIM",
-      kategoriAlasan: rawGrouping,
-      deskripsi: cleanDesc,
+      kategoriAlasan: extracted.kategoriAlasan,
+      deskripsi: extracted.deskripsi,
     };
   }
 
   if (rawKendala.startsWith(TAG_REQ_BATAL)) {
+    const extracted = extractTagCategoryAndDesc(
+      rawKendala,
+      TAG_REQ_BATAL,
+      rawGrouping
+    );
     return {
       statusPesanan: "REQ BATAL",
-      kategoriAlasan: rawGrouping,
-      deskripsi: rawKendala.slice(TAG_REQ_BATAL.length).trim(),
+      kategoriAlasan: extracted.kategoriAlasan,
+      deskripsi: extracted.deskripsi,
     };
   }
 
   if (rawKendala.startsWith(TAG_DC_BELUM)) {
+    const extracted = extractTagCategoryAndDesc(rawKendala, TAG_DC_BELUM, "");
     return {
       statusPesanan: "BARANG DARI DC BELUM DIKIRIM",
       kategoriAlasan: "",
-      deskripsi: rawKendala.slice(TAG_DC_BELUM.length).trim(),
+      deskripsi: extracted.deskripsi,
     };
   }
 
   if (rawKendala.startsWith(TAG_TIDAK_POD)) {
+    const extracted = extractTagCategoryAndDesc(rawKendala, TAG_TIDAK_POD, "");
     return {
       statusPesanan: "BARANG SUDAH DITERIMA TIDAK BISA POD",
       kategoriAlasan: "",
-      deskripsi: rawKendala.slice(TAG_TIDAK_POD.length).trim(),
+      deskripsi: extracted.deskripsi,
     };
   }
 
   if (rawKendala.startsWith(TAG_AKAN_DIKIRIM)) {
+    const extracted = extractTagCategoryAndDesc(
+      rawKendala,
+      TAG_AKAN_DIKIRIM,
+      rawGrouping
+    );
     return {
       statusPesanan: "AKAN DIKIRIM",
-      kategoriAlasan: rawGrouping,
-      deskripsi: rawKendala.slice(TAG_AKAN_DIKIRIM.length).trim(),
+      kategoriAlasan: extracted.kategoriAlasan,
+      deskripsi: extracted.deskripsi,
+    };
+  }
+
+  if (rawKendala.startsWith(TAG_SELESAI_KIRIM)) {
+    const extracted = extractTagCategoryAndDesc(
+      rawKendala,
+      TAG_SELESAI_KIRIM,
+      rawGrouping
+    );
+    return {
+      statusPesanan: "SELESAI KIRIM",
+      kategoriAlasan: extracted.kategoriAlasan,
+      deskripsi: extracted.deskripsi,
     };
   }
 
@@ -219,54 +279,57 @@ export function buildSistemSapaPayloadFromAcSheet(input: {
 } {
   const desc = input.deskripsi.trim();
   const cat = input.kategoriAlasan.trim();
+  const detailText = cat && desc ? `(${cat}) ${desc}` : cat ? `(${cat})` : desc;
 
+  // Semua pengisian AC/AM otomatis menandai STATUS PENANGANAN Monitoring = "Selesai",
+  // sedangkan GRUPING / ALASAN dibiarkan kosong (null) agar divalidasi & diproses PIC di menu Pengajuan AC/AM.
   switch (input.statusPesanan) {
     case "REQ BATAL":
       return {
-        status: "Eskalasi Pusat Bantuan",
-        grouping: cat || null,
-        kendala: desc ? `${TAG_REQ_BATAL} ${desc}` : TAG_REQ_BATAL,
+        status: "Selesai",
+        grouping: null,
+        kendala: detailText ? `${TAG_REQ_BATAL} ${detailText}` : TAG_REQ_BATAL,
       };
     case "AKAN DIKIRIM":
       return {
-        status: "Proses",
-        grouping: cat || null,
-        kendala: desc ? `${TAG_AKAN_DIKIRIM} ${desc}` : TAG_AKAN_DIKIRIM,
+        status: "Selesai",
+        grouping: null,
+        kendala: detailText ? `${TAG_AKAN_DIKIRIM} ${detailText}` : TAG_AKAN_DIKIRIM,
       };
     case "SELESAI KIRIM":
       return {
         status: "Selesai",
-        grouping: cat || null,
-        kendala: desc || null,
+        grouping: null,
+        kendala: detailText ? `${TAG_SELESAI_KIRIM} ${detailText}` : TAG_SELESAI_KIRIM,
       };
     case "BARANG DARI DC BELUM DIKIRIM":
       return {
-        status: "Proses",
-        grouping: "Kendala Driver / Armada",
+        status: "Selesai",
+        grouping: null,
         kendala: desc ? `${TAG_DC_BELUM} ${desc}` : TAG_DC_BELUM,
       };
     case "BARANG SUDAH DITERIMA TIDAK BISA POD":
       return {
-        status: "Eskalasi Pusat Bantuan",
-        grouping: "Kendala Aplikasi / Sistem",
+        status: "Selesai",
+        grouping: null,
         kendala: desc ? `${TAG_TIDAK_POD} ${desc}` : TAG_TIDAK_POD,
       };
     case "SUDAH BATAL":
       return {
         status: "Sudah Batal",
-        grouping: cat || null,
-        kendala: desc ? `${TAG_REQ_BATAL} ${desc}` : TAG_REQ_BATAL,
+        grouping: null,
+        kendala: detailText ? `${TAG_REQ_BATAL} ${detailText}` : TAG_REQ_BATAL,
       };
     case "SUDAH DIKIRIM":
       return {
         status: "Sudah Dikirim",
-        grouping: cat || null,
+        grouping: null,
         kendala: desc ? `${TAG_TIDAK_POD} ${desc}` : TAG_TIDAK_POD,
       };
     default:
       return {
-        status: "Proses",
-        grouping: cat || null,
+        status: "Selesai",
+        grouping: null,
         kendala: desc || null,
       };
   }
