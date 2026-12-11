@@ -40,6 +40,10 @@ pub struct AppConfig {
     pub tempad_host: Option<String>,
     pub cache_refresh_seconds: u64,
     pub cookie_secure: bool,
+    // Google Workspace / Google Drive (opsional — aktif otomatis bila env diisi)
+    pub google_drive_folder_id: Option<String>,
+    pub google_service_account_json: Option<String>,
+    pub google_workspace_impersonate_email: Option<String>,
 }
 
 impl AppConfig {
@@ -201,6 +205,48 @@ impl AppConfig {
             Err(_) => running_on_railway,
         };
 
+        let google_drive_folder_id = env::var("GOOGLE_DRIVE_FOLDER_ID")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let google_workspace_impersonate_email = env::var("GOOGLE_WORKSPACE_IMPERSONATE_EMAIL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        // Dukung 3 cara supply kunci Service Account:
+        // 1) GOOGLE_SERVICE_ACCOUNT_JSON_BASE64 (rekomendasi Railway — 1 baris tanpa isu newline)
+        // 2) GOOGLE_SERVICE_ACCOUNT_JSON (raw JSON string)
+        // 3) GOOGLE_SERVICE_ACCOUNT_FILE (path lokal di laptop/server)
+        let google_service_account_json = {
+            use base64::Engine as _;
+            let from_b64 = env::var("GOOGLE_SERVICE_ACCOUNT_JSON_BASE64")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .and_then(|b64| {
+                    let cleaned: String = b64.chars().filter(|c| !c.is_whitespace()).collect();
+                    base64::engine::general_purpose::STANDARD
+                        .decode(cleaned)
+                        .ok()
+                        .and_then(|bytes| String::from_utf8(bytes).ok())
+                });
+
+            let from_raw = env::var("GOOGLE_SERVICE_ACCOUNT_JSON")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+
+            let from_file = env::var("GOOGLE_SERVICE_ACCOUNT_FILE")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .and_then(|path| std::fs::read_to_string(path).ok());
+
+            from_b64.or(from_raw).or(from_file)
+        };
+
         Ok(Self {
             mode,
             database_url,
@@ -217,6 +263,9 @@ impl AppConfig {
             tempad_host,
             cache_refresh_seconds,
             cookie_secure,
+            google_drive_folder_id,
+            google_service_account_json,
+            google_workspace_impersonate_email,
         })
     }
 }

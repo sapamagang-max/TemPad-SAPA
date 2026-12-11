@@ -4,7 +4,11 @@ import { useEffect, useId, useRef, useState } from "react";
 import {
   AlertCircle,
   CheckCircle2,
+  CloudUpload,
+  ExternalLink,
+  FolderTree,
   ImagePlus,
+  Loader2,
   ShieldCheck,
   Trash2,
   Upload,
@@ -12,34 +16,53 @@ import {
 } from "lucide-react";
 import type { AcOrderStatus } from "@/lib/ac-am-status";
 import { getWibTimeTag } from "@/lib/date";
+import { compressImageForUpload } from "@/lib/image-compress";
 import type { MonitoringTicket } from "@/types/database";
 
-export interface ProofAuthorizationDraft {
-  imageDataUrl: string | null;
-  imageName: string | null;
-  imageSizeBytes: number | null;
+export interface SavedProofMeta {
+  hasImage: boolean;
   approvedWithoutImage: boolean;
   approvedBy: string | null;
+  driveFileId: string | null;
+  driveFileName: string | null;
+  driveWebViewLink: string | null;
+  imageProxyUrl: string | null;
+  drivePrimaryPath: string | null;
+  driveShortcutPaths: string[];
+  imageSizeBytes: number | null;
   updatedAt: string | null;
 }
 
-export const EMPTY_PROOF_DRAFT: ProofAuthorizationDraft = {
-  imageDataUrl: null,
-  imageName: null,
-  imageSizeBytes: null,
+export interface SaveProofRequestPayload {
+  imageBase64?: string | null;
+  removeImage?: boolean;
+  approvedWithoutImage: boolean;
+  statusPesanan: AcOrderStatus;
+  kategoriAlasan: string;
+}
+
+export const EMPTY_SAVED_PROOF: SavedProofMeta = {
+  hasImage: false,
   approvedWithoutImage: false,
   approvedBy: null,
+  driveFileId: null,
+  driveFileName: null,
+  driveWebViewLink: null,
+  imageProxyUrl: null,
+  drivePrimaryPath: null,
+  driveShortcutPaths: [],
+  imageSizeBytes: null,
   updatedAt: null,
 };
 
 export function hasValidProofAuthorization(
-  proof: ProofAuthorizationDraft | null | undefined
+  proof: SavedProofMeta | null | undefined
 ): boolean {
   if (!proof) return false;
-  return Boolean(proof.imageDataUrl || proof.approvedWithoutImage);
+  return Boolean(proof.hasImage || proof.approvedWithoutImage);
 }
 
-function formatFileSize(bytes: number | null): string {
+function formatFileSize(bytes: number | null | undefined): string {
   if (!bytes || bytes <= 0) return "";
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
@@ -50,24 +73,31 @@ interface ProofAuthorizationDrawerProps {
   open: boolean;
   ticket: MonitoringTicket | null;
   statusPesanan: AcOrderStatus;
+  kategoriAlasan: string;
   isYesterday: boolean;
   supervisorName?: string;
-  initialProof: ProofAuthorizationDraft;
+  googleDriveReady?: boolean;
+  initialProof: SavedProofMeta;
   onClose: () => void;
-  onApply: (proof: ProofAuthorizationDraft, saveRowImmediately?: boolean) => void;
+  onSaveProof: (
+    payload: SaveProofRequestPayload,
+    saveRowImmediately?: boolean
+  ) => Promise<void>;
 }
 
-const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+const MAX_RAW_IMAGE_BYTES = 15 * 1024 * 1024;
 
 export function ProofAuthorizationDrawer({
   open,
   ticket,
   statusPesanan,
+  kategoriAlasan,
   isYesterday,
   supervisorName,
+  googleDriveReady = true,
   initialProof,
   onClose,
-  onApply,
+  onSaveProof,
 }: ProofAuthorizationDrawerProps) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -78,12 +108,34 @@ export function ProofAuthorizationDrawer({
   const approvalCheckboxId = useId();
   const approvalHintId = useId();
 
-  const [draft, setDraft] = useState<ProofAuthorizationDraft>(initialProof);
+  // Local pending image (baru dipilih & sudah dikompresi, belum dikirim ke Drive)
+  const [pendingDataUrl, setPendingDataUrl] = useState<string | null>(null);
+  const [pendingFileName, setPendingFileName] = useState<string | null>(null);
+  const [pendingCompressionInfo, setPendingCompressionInfo] = useState<{
+    originalBytes: number;
+    compressedBytes: number;
+    savedPercent: number;
+    dimensions: string;
+  } | null>(null);
+  const [removeExistingImage, setRemoveExistingImage] = useState(false);
+
+  const [approvedWithoutImage, setApprovedWithoutImage] = useState<boolean>(
+    initialProof.approvedWithoutImage
+  );
+
+  const [compressing, setCompressing] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
 
   const isReqBatal = statusPesanan === "REQ BATAL";
-  const isComplete = hasValidProofAuthorization(draft);
+  const hasEffectiveImage = Boolean(
+    pendingDataUrl || (initialProof.hasImage && !removeExistingImage)
+  );
+  const previewSrc =
+    pendingDataUrl ??
+    (!removeExistingImage ? initialProof.imageProxyUrl : null);
+  const isComplete = hasEffectiveImage || approvedWithoutImage;
 
   // Open/close native <dialog> via showModal() for top-layer, focus management & Esc handling
   useEffect(() => {
@@ -133,7 +185,7 @@ export function ProofAuthorizationDrawer({
     };
   }, []);
 
-  function processImageFile(file: File | null | undefined) {
+  async function processImageFile(file: File | null | undefined) {
     if (!file) return;
     setUploadError(null);
 
@@ -142,64 +194,75 @@ export function ProofAuthorizationDrawer({
       return;
     }
 
-    if (file.size > MAX_IMAGE_BYTES) {
-      setUploadError("Ukuran gambar maksimal 5 MB.");
+    if (file.size > MAX_RAW_IMAGE_BYTES) {
+      setUploadError("Ukuran file asli maksimal 15 MB.");
       return;
     }
 
-    const reader = new FileReader();
-    reader.onload = () => {
-      const dataUrl = typeof reader.result === "string" ? reader.result : null;
-      if (!dataUrl) {
-        setUploadError("Gagal membaca file gambar.");
-        return;
-      }
-      setDraft((prev) => ({
-        ...prev,
-        imageDataUrl: dataUrl,
-        imageName: file.name,
-        imageSizeBytes: file.size,
-        updatedAt: getWibTimeTag(),
-      }));
-    };
-    reader.onerror = () => {
-      setUploadError("Gagal membaca file gambar. Coba pilih ulang.");
-    };
-    reader.readAsDataURL(file);
+    setCompressing(true);
+    try {
+      const compressed = await compressImageForUpload(file);
+      setPendingDataUrl(compressed.dataUrl);
+      setPendingFileName(compressed.fileName);
+      setPendingCompressionInfo({
+        originalBytes: compressed.originalBytes,
+        compressedBytes: compressed.compressedBytes,
+        savedPercent: compressed.savedPercent,
+        dimensions: `${compressed.width}×${compressed.height}px`,
+      });
+      setRemoveExistingImage(false);
+    } catch (err) {
+      setUploadError(
+        err instanceof Error
+          ? err.message
+          : "Gagal mengompresi gambar. Coba pilih foto lain."
+      );
+    } finally {
+      setCompressing(false);
+    }
   }
 
   function handleRemoveImage() {
-    setDraft((prev) => ({
-      ...prev,
-      imageDataUrl: null,
-      imageName: null,
-      imageSizeBytes: null,
-      updatedAt: getWibTimeTag(),
-    }));
+    setPendingDataUrl(null);
+    setPendingFileName(null);
+    setPendingCompressionInfo(null);
+    setRemoveExistingImage(true);
     setUploadError(null);
     if (fileInputRef.current) {
       fileInputRef.current.value = "";
     }
   }
 
-  function handleToggleApproval(checked: boolean) {
-    setUploadError(null);
-    setDraft((prev) => ({
-      ...prev,
-      approvedWithoutImage: checked,
-      approvedBy: checked ? supervisorName?.trim() || "AC / AM" : null,
-      updatedAt: getWibTimeTag(),
-    }));
-  }
-
-  function handleApply(saveImmediately = false) {
+  async function handleSubmit(saveRowImmediately = false) {
     if (isReqBatal && !isComplete) {
       setUploadError(
         "Untuk status REQ BATAL, wajib upload gambar bukti atau centang persetujuan otorisasi."
       );
       return;
     }
-    onApply(draft, saveImmediately);
+
+    setUploadError(null);
+    setSubmitting(true);
+    try {
+      await onSaveProof(
+        {
+          imageBase64: pendingDataUrl,
+          removeImage: removeExistingImage && !pendingDataUrl,
+          approvedWithoutImage,
+          statusPesanan,
+          kategoriAlasan,
+        },
+        saveRowImmediately
+      );
+    } catch (err) {
+      setUploadError(
+        err instanceof Error
+          ? err.message
+          : "Gagal menyimpan bukti ke Google Drive."
+      );
+    } finally {
+      setSubmitting(false);
+    }
   }
 
   return (
@@ -207,7 +270,9 @@ export function ProofAuthorizationDrawer({
       ref={dialogRef}
       {...({ closedby: "any" } as Record<string, string>)}
       aria-labelledby={titleId}
-      onClose={onClose}
+      onClose={() => {
+        if (!submitting) onClose();
+      }}
       className="proof-drawer-dialog"
     >
       {ticket && (
@@ -242,9 +307,10 @@ export function ProofAuthorizationDrawer({
             </div>
             <button
               type="button"
+              disabled={submitting}
               onClick={onClose}
               aria-label="Tutup panel bukti dan otorisasi"
-              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-600 transition hover:bg-slate-100 hover:text-slate-900"
+              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50"
             >
               <X className="h-4 w-4" aria-hidden="true" />
             </button>
@@ -269,17 +335,37 @@ export function ProofAuthorizationDrawer({
               </div>
             )}
 
+            {!googleDriveReady && (
+              <div
+                role="status"
+                className="flex items-start gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2.5 text-xs font-semibold text-amber-900"
+              >
+                <AlertCircle
+                  className="mt-0.5 h-4 w-4 shrink-0 text-amber-600"
+                  aria-hidden="true"
+                />
+                <span>
+                  Google Drive belum terkonfigurasi di server. Upload gambar
+                  membutuhkan variabel Google Service Account, sedangkan opsi
+                  Centang Persetujuan tetap bisa disimpan langsung ke database.
+                </span>
+              </div>
+            )}
+
             {uploadError && (
               <div
                 role="alert"
                 className="flex items-start gap-2 rounded-xl border border-red-300 bg-red-50 px-3 py-2.5 text-xs font-bold text-red-800"
               >
-                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+                <AlertCircle
+                  className="mt-0.5 h-4 w-4 shrink-0"
+                  aria-hidden="true"
+                />
                 <span>{uploadError}</span>
               </div>
             )}
 
-            {/* Opsi 1: Upload Gambar Bukti */}
+            {/* Opsi 1: Upload Gambar Bukti (Auto-Kompresi -> Google Drive Shared Drive) */}
             <section aria-label="Upload Gambar Bukti" className="space-y-2.5">
               <div className="flex items-center justify-between">
                 <label
@@ -288,10 +374,10 @@ export function ProofAuthorizationDrawer({
                 >
                   Opsi 1 • Upload Gambar Bukti
                 </label>
-                {draft.imageDataUrl && (
+                {hasEffectiveImage && (
                   <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-bold text-emerald-800">
                     <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
-                    Terlampir
+                    {pendingDataUrl ? "Siap Diunggah" : "Tersimpan di Drive"}
                   </span>
                 )}
               </div>
@@ -302,47 +388,117 @@ export function ProofAuthorizationDrawer({
                 type="file"
                 accept="image/*"
                 className="sr-only"
-                onChange={(e) => processImageFile(e.target.files?.[0])}
+                onChange={(e) => void processImageFile(e.target.files?.[0])}
               />
 
-              {draft.imageDataUrl ? (
+              {compressing ? (
+                <div className="flex flex-col items-center justify-center rounded-2xl border-2 border-dashed border-blue-300 bg-blue-50/50 px-4 py-8 text-center">
+                  <Loader2
+                    className="h-7 w-7 animate-spin text-[#00529B]"
+                    aria-hidden="true"
+                  />
+                  <p className="mt-2.5 text-xs font-bold text-slate-800">
+                    Mengompresi gambar agar ringan &amp; cepat dikirim...
+                  </p>
+                </div>
+              ) : previewSrc ? (
                 <div className="overflow-hidden rounded-2xl border border-slate-200 bg-slate-50 shadow-2xs">
                   <div className="relative flex max-h-56 items-center justify-center bg-slate-900/5 p-2">
                     {/* eslint-disable-next-line @next/next/no-img-element */}
                     <img
-                      src={draft.imageDataUrl}
-                      alt={draft.imageName ?? "Preview bukti gambar"}
+                      src={previewSrc}
+                      alt={
+                        pendingFileName ??
+                        initialProof.driveFileName ??
+                        "Preview bukti gambar"
+                      }
                       className="max-h-52 w-auto rounded-xl object-contain shadow-xs"
                     />
                   </div>
-                  <div className="flex items-center justify-between gap-2 border-t border-slate-200 bg-white px-3.5 py-2.5">
-                    <div className="min-w-0">
-                      <p className="truncate text-xs font-bold text-slate-900">
-                        {draft.imageName || "Bukti gambar"}
-                      </p>
-                      <p className="text-[11px] text-slate-500">
-                        {formatFileSize(draft.imageSizeBytes)}
-                        {draft.updatedAt ? ` • Diunggah ${draft.updatedAt}` : ""}
-                      </p>
+                  <div className="space-y-2 border-t border-slate-200 bg-white px-3.5 py-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="truncate text-xs font-bold text-slate-900">
+                          {pendingFileName ||
+                            initialProof.driveFileName ||
+                            "Bukti gambar"}
+                        </p>
+                        {pendingCompressionInfo ? (
+                          <p className="text-[11px] font-semibold text-emerald-700">
+                            Terkompresi:{" "}
+                            {formatFileSize(pendingCompressionInfo.originalBytes)}{" "}
+                            →{" "}
+                            {formatFileSize(
+                              pendingCompressionInfo.compressedBytes
+                            )}{" "}
+                            (Hemat {pendingCompressionInfo.savedPercent}% •{" "}
+                            {pendingCompressionInfo.dimensions})
+                          </p>
+                        ) : (
+                          <p className="text-[11px] text-slate-500">
+                            {formatFileSize(initialProof.imageSizeBytes)}
+                            {initialProof.driveFileId
+                              ? " • Tersimpan di Google Drive"
+                              : ""}
+                          </p>
+                        )}
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={submitting}
+                          onClick={() => fileInputRef.current?.click()}
+                          className="inline-flex h-8 items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-bold text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+                        >
+                          <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Ganti</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={submitting}
+                          onClick={handleRemoveImage}
+                          aria-label="Hapus gambar bukti"
+                          className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-red-200 bg-red-50 text-red-600 hover:bg-red-100 disabled:opacity-50"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                      </div>
                     </div>
-                    <div className="flex shrink-0 items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => fileInputRef.current?.click()}
-                        className="inline-flex h-8 items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-bold text-slate-700 hover:bg-slate-100"
-                      >
-                        <Upload className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>Ganti</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={handleRemoveImage}
-                        aria-label="Hapus gambar bukti"
-                        className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-red-200 bg-red-50 text-red-600 hover:bg-red-100"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                      </button>
-                    </div>
+
+                    {!pendingDataUrl && initialProof.driveWebViewLink && (
+                      <div className="rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-2 text-[11px]">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="inline-flex items-center gap-1 font-bold text-slate-700">
+                            <FolderTree
+                              className="h-3.5 w-3.5 text-[#00529B]"
+                              aria-hidden="true"
+                            />
+                            Arsip Drive + {initialProof.driveShortcutPaths.length}{" "}
+                            Pintasan
+                          </span>
+                          <a
+                            href={initialProof.driveWebViewLink}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center gap-1 font-extrabold text-[#00529B] hover:underline"
+                          >
+                            <span>Buka Drive</span>
+                            <ExternalLink
+                              className="h-3 w-3"
+                              aria-hidden="true"
+                            />
+                          </a>
+                        </div>
+                        {initialProof.drivePrimaryPath && (
+                          <p
+                            className="mt-1 truncate font-mono text-[10px] text-slate-500"
+                            title={initialProof.drivePrimaryPath}
+                          >
+                            {initialProof.drivePrimaryPath}
+                          </p>
+                        )}
+                      </div>
+                    )}
                   </div>
                 </div>
               ) : (
@@ -355,7 +511,7 @@ export function ProofAuthorizationDrawer({
                   onDrop={(e) => {
                     e.preventDefault();
                     setDragOver(false);
-                    processImageFile(e.dataTransfer.files?.[0]);
+                    void processImageFile(e.dataTransfer.files?.[0]);
                   }}
                   className={`flex flex-col items-center justify-center rounded-2xl border-2 border-dashed px-4 py-7 text-center transition ${
                     dragOver
@@ -370,14 +526,15 @@ export function ProofAuthorizationDrawer({
                     Unggah foto atau tangkapan layar bukti
                   </p>
                   <p className="mt-1 text-xs text-slate-500">
-                    Tarik &amp; lepas file ke sini, atau tekan tombol di bawah
-                    (JPG, PNG, WEBP • maks. 5 MB)
+                    Gambar otomatis dikompresi ringan &amp; disimpan rapi ke
+                    Google Drive beserta pintasannya.
                   </p>
                   <button
                     type="button"
                     autoFocus
+                    disabled={submitting}
                     onClick={() => fileInputRef.current?.click()}
-                    className="mt-4 inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-[#00529B] px-4 py-2 text-xs font-bold text-white shadow-xs transition hover:bg-[#003F7A]"
+                    className="mt-4 inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-[#00529B] px-4 py-2 text-xs font-bold text-white shadow-xs transition hover:bg-[#003F7A] disabled:opacity-50"
                   >
                     <Upload className="h-4 w-4" aria-hidden="true" />
                     <span>Pilih Gambar Bukti</span>
@@ -386,9 +543,10 @@ export function ProofAuthorizationDrawer({
               )}
 
               <p className="text-[11px] leading-relaxed text-slate-500">
-                Catatan: Pratinjau gambar saat ini tersimpan di sesi browser
-                (tahap UI/Frontend). Penyimpanan permanen Google Workspace akan
-                terhubung pada tahap berikutnya.
+                File asli disimpan otomatis di folder tanggal (
+                <span className="font-mono">01_ARSIP_TANGGAL</span>) dengan
+                pintasan pintar menurut AM/AC/Toko, Cabang, Kategori, dan PIC
+                HO (0 byte tambahan).
               </p>
             </section>
 
@@ -405,7 +563,7 @@ export function ProofAuthorizationDrawer({
             <section
               aria-label="Persetujuan Otorisasi Tanpa Bukti Gambar"
               className={`rounded-2xl border-2 p-4 transition ${
-                draft.approvedWithoutImage
+                approvedWithoutImage
                   ? "border-[#107C41] bg-emerald-50/70"
                   : "border-slate-200 bg-white hover:border-slate-300"
               }`}
@@ -414,9 +572,13 @@ export function ProofAuthorizationDrawer({
                 <input
                   id={approvalCheckboxId}
                   type="checkbox"
-                  checked={draft.approvedWithoutImage}
+                  checked={approvedWithoutImage}
+                  disabled={submitting}
                   aria-describedby={approvalHintId}
-                  onChange={(e) => handleToggleApproval(e.target.checked)}
+                  onChange={(e) => {
+                    setUploadError(null);
+                    setApprovedWithoutImage(e.target.checked);
+                  }}
                   className="mt-0.5 h-5 w-5 shrink-0 cursor-pointer rounded border-slate-400 accent-[#107C41]"
                 />
                 <div className="min-w-0 flex-1">
@@ -426,7 +588,7 @@ export function ProofAuthorizationDrawer({
                   >
                     <ShieldCheck
                       className={`h-4 w-4 shrink-0 ${
-                        draft.approvedWithoutImage
+                        approvedWithoutImage
                           ? "text-[#107C41]"
                           : "text-slate-400"
                       }`}
@@ -442,18 +604,20 @@ export function ProofAuthorizationDrawer({
                     melampirkan bukti gambar untuk pengajuan REQ Batal.
                   </p>
 
-                  {draft.approvedWithoutImage && (
+                  {approvedWithoutImage && (
                     <div className="mt-3 flex items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-white px-3 py-2 text-[11px]">
                       <div className="min-w-0">
                         <p className="font-extrabold uppercase tracking-wide text-[#107C41]">
                           Disetujui Secara Digital
                         </p>
                         <p className="truncate font-semibold text-slate-700">
-                          {draft.approvedBy || supervisorName || "AC / AM"}
+                          {initialProof.approvedBy ||
+                            supervisorName ||
+                            "AC / AM"}
                         </p>
                       </div>
                       <span className="shrink-0 rounded-md bg-emerald-100 px-2 py-0.5 font-mono text-[10px] font-bold text-emerald-800">
-                        {draft.updatedAt || getWibTimeTag()}
+                        {getWibTimeTag()}
                       </span>
                     </div>
                   )}
@@ -471,10 +635,12 @@ export function ProofAuthorizationDrawer({
               {isComplete ? (
                 <span className="inline-flex items-center gap-1 font-extrabold text-[#107C41]">
                   <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
-                  {draft.imageDataUrl && draft.approvedWithoutImage
+                  {hasEffectiveImage && approvedWithoutImage
                     ? "Gambar + Persetujuan Lengkap"
-                    : draft.imageDataUrl
-                      ? "Bukti Gambar Terlampir"
+                    : hasEffectiveImage
+                      ? pendingDataUrl
+                        ? "Gambar Siap Diunggah ke Drive"
+                        : "Bukti Gambar Tersimpan"
                       : "Persetujuan Otorisasi Aktif"}
                 </span>
               ) : (
@@ -487,25 +653,35 @@ export function ProofAuthorizationDrawer({
             <div className="flex flex-wrap items-center justify-end gap-2">
               <button
                 type="button"
+                disabled={submitting}
                 onClick={onClose}
-                className="inline-flex min-h-[40px] items-center rounded-xl border border-slate-300 bg-white px-3.5 text-xs font-bold text-slate-700 hover:bg-slate-100"
+                className="inline-flex min-h-[40px] items-center rounded-xl border border-slate-300 bg-white px-3.5 text-xs font-bold text-slate-700 hover:bg-slate-100 disabled:opacity-50"
               >
                 Tutup
               </button>
               <button
                 type="button"
-                onClick={() => handleApply(false)}
-                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-[#107C41] bg-emerald-50 px-3.5 text-xs font-bold text-[#107C41] hover:bg-emerald-100"
+                disabled={submitting || compressing}
+                onClick={() => void handleSubmit(false)}
+                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-[#107C41] bg-emerald-50 px-3.5 text-xs font-bold text-[#107C41] hover:bg-emerald-100 disabled:opacity-50"
               >
-                <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Terapkan</span>
+                {submitting ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                ) : (
+                  <CloudUpload className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+                <span>{pendingDataUrl ? "Upload & Terapkan" : "Terapkan"}</span>
               </button>
               {statusPesanan && (
                 <button
                   type="button"
-                  onClick={() => handleApply(true)}
-                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-[#107C41] px-4 text-xs font-bold text-white shadow-2xs hover:bg-[#0B5A30]"
+                  disabled={submitting || compressing}
+                  onClick={() => void handleSubmit(true)}
+                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-[#107C41] px-4 text-xs font-bold text-white shadow-2xs hover:bg-[#0B5A30] disabled:opacity-50"
                 >
+                  {submitting ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                  ) : null}
                   <span>Terapkan &amp; Simpan</span>
                 </button>
               )}

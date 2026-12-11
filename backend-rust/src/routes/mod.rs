@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::{
-    extract::Request,
+    extract::{DefaultBodyLimit, Request},
     http::{header, HeaderValue, Method},
     middleware::{self, Next},
     response::Response,
@@ -24,7 +24,8 @@ use tower_http::{
 };
 
 use crate::{
-    cache::MasterCache, config::AppConfig, db::DbPool, ticket_cache::TicketDayCache,
+    cache::MasterCache, config::AppConfig, db::DbPool, gdrive::GoogleDriveClient,
+    ticket_cache::TicketDayCache,
 };
 
 #[derive(Clone)]
@@ -32,6 +33,7 @@ pub struct AppState {
     pub pool: DbPool,
     pub cache: MasterCache,
     pub tickets: TicketDayCache,
+    pub gdrive: Option<GoogleDriveClient>,
     pub config: Arc<AppConfig>,
 }
 
@@ -96,6 +98,8 @@ pub fn ho_router(state: AppState) -> Router {
             "/special-requests/{id}/process",
             post(ho_monitoring::process_special_request),
         )
+        // Proxy aman pratinjau foto bukti Google Drive
+        .route("/proofs/image/{file_id}", get(ho_monitoring::get_proof_image))
         // Monitoring & Tickets (100% RAM Rust <1ms)
         .route("/monitoring/init", get(ho_monitoring::init_data))
         .route("/monitoring/grouped", get(ho_monitoring::grouped))
@@ -194,6 +198,12 @@ pub fn tempad_router(state: AppState) -> Router {
         .route("/tickets", get(tempad::get_tickets))
         .route("/tickets/batch-update", post(tempad::batch_update_tickets))
         .route("/tickets/{id}", patch(tempad::patch_ticket))
+        .route(
+            "/tickets/{id}/proof",
+            post(tempad::save_ticket_proof).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
+        )
+        // Proxy aman pratinjau foto bukti Google Drive
+        .route("/proofs/image/{file_id}", get(tempad::get_proof_image))
         // AC / AM Summary
         .route("/ac-am/summary", get(tempad::ac_am_summary));
 

@@ -26,6 +26,10 @@ import {
   AcAmSpreadsheet,
   type AcSpreadsheetSavePayload,
 } from "@/components/AcAmSpreadsheet";
+import {
+  type SavedProofMeta,
+  type SaveProofRequestPayload,
+} from "@/components/ProofAuthorizationDrawer";
 import { AcStoreSummaryList } from "@/components/AcStoreSummaryList";
 import { parseTicketToAcSpreadsheet } from "@/lib/ac-am-status";
 import { getWibTimeTag } from "@/lib/date";
@@ -54,6 +58,8 @@ const AC_SUMMARY_TTL_MS = 5 * 60 * 1000;
 interface AcSummaryCachePayload {
   stores?: AcStoreSummaryItem[];
   tickets?: MonitoringTicket[];
+  proofsByKey?: Record<string, SavedProofMeta>;
+  googleDriveReady?: boolean;
   totalSupervisedStores?: number;
   latestAvailableDate?: string | null;
   yesterdayTanggal?: string | null;
@@ -111,6 +117,10 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
 
   const [stores, setStores] = useState<AcStoreSummaryItem[]>([]);
   const [tickets, setTickets] = useState<MonitoringTicket[]>([]);
+  const [proofsByKey, setProofsByKey] = useState<Record<string, SavedProofMeta>>(
+    {}
+  );
+  const [googleDriveReady, setGoogleDriveReady] = useState(true);
   const [totalSupervisedStores, setTotalSupervisedStores] = useState(0);
   const [latestAvailableDate, setLatestAvailableDate] = useState<string | null>(
     null
@@ -209,6 +219,10 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
         const data = await fetchSummaryData(targetDate, includeSampaiTujuan);
         setStores(data.stores ?? []);
         setTickets(data.tickets ?? []);
+        setProofsByKey(data.proofsByKey ?? {});
+        if (typeof data.googleDriveReady === "boolean") {
+          setGoogleDriveReady(data.googleDriveReady);
+        }
         setTotalSupervisedStores(data.totalSupervisedStores ?? 0);
         setLatestAvailableDate(data.latestAvailableDate ?? null);
         setLastLoadedLabel(getWibTimeTag());
@@ -217,6 +231,8 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
           {
             stores: data.stores ?? [],
             tickets: data.tickets ?? [],
+            proofsByKey: data.proofsByKey ?? {},
+            googleDriveReady: data.googleDriveReady,
             totalSupervisedStores: data.totalSupervisedStores ?? 0,
             latestAvailableDate: data.latestAvailableDate ?? null,
           }
@@ -248,6 +264,10 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
         hasCached = true;
         setStores(cached.stores ?? []);
         setTickets(cached.tickets ?? []);
+        setProofsByKey(cached.proofsByKey ?? {});
+        if (typeof cached.googleDriveReady === "boolean") {
+          setGoogleDriveReady(cached.googleDriveReady);
+        }
         setTotalSupervisedStores(cached.totalSupervisedStores ?? 0);
         setLatestAvailableDate(cached.latestAvailableDate ?? null);
         setErrorMsg(null);
@@ -261,6 +281,10 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
         if (!active) return;
         setStores(data.stores ?? []);
         setTickets(data.tickets ?? []);
+        setProofsByKey(data.proofsByKey ?? {});
+        if (typeof data.googleDriveReady === "boolean") {
+          setGoogleDriveReady(data.googleDriveReady);
+        }
         setTotalSupervisedStores(data.totalSupervisedStores ?? 0);
         setLatestAvailableDate(data.latestAvailableDate ?? null);
         setErrorMsg(null);
@@ -268,6 +292,8 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
         writeDeviceCache<AcSummaryCachePayload>(cacheKey, {
           stores: data.stores ?? [],
           tickets: data.tickets ?? [],
+          proofsByKey: data.proofsByKey ?? {},
+          googleDriveReady: data.googleDriveReady,
           totalSupervisedStores: data.totalSupervisedStores ?? 0,
           latestAvailableDate: data.latestAvailableDate ?? null,
         });
@@ -422,6 +448,39 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
       }
     );
     showToast(`${updated.shipment} tersimpan ke SistemSAPA!`);
+  }
+
+  async function handleSaveProof(
+    ticket: MonitoringTicket,
+    payload: SaveProofRequestPayload
+  ): Promise<SavedProofMeta> {
+    const res = await fetch(`/api/tickets/${ticket.id}/proof`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok || !data.ok || !data.proof) {
+      throw new Error(data.error || "Gagal menyimpan bukti ke Google Drive.");
+    }
+    const saved = data.proof as SavedProofMeta;
+    const key =
+      typeof data.key === "string"
+        ? data.key
+        : `${ticket.tanggal}|${ticket.tipe}|${ticket.shipment}`;
+    setProofsByKey((prev) => ({ ...prev, [key]: saved }));
+
+    if (payload.imageBase64) {
+      const scCount = saved.driveShortcutPaths?.length ?? 0;
+      showToast(
+        `Bukti ${ticket.shipment} tersimpan di Google Drive (+${scCount} pintasan)!`
+      );
+    } else if (payload.approvedWithoutImage) {
+      showToast(`Persetujuan otorisasi ${ticket.shipment} tersimpan.`);
+    } else {
+      showToast(`Status bukti ${ticket.shipment} diperbarui.`);
+    }
+    return saved;
   }
 
   const counts = useMemo(() => {
@@ -886,6 +945,9 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
                   onChangeLayoutPrefs={updateLayoutPrefs}
                   onAddReqBatalOption={handleAddReqBatalOption}
                   onSaveRow={handleSaveRow}
+                  proofsByKey={proofsByKey}
+                  googleDriveReady={googleDriveReady}
+                  onSaveProof={handleSaveProof}
                   referenceDate={tanggal}
                   supervisorName={session.supervisor_name}
                 />
@@ -924,6 +986,9 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
                       onChangeLayoutPrefs={updateLayoutPrefs}
                       onAddReqBatalOption={handleAddReqBatalOption}
                       onSaveRow={handleSaveRow}
+                      proofsByKey={proofsByKey}
+                      googleDriveReady={googleDriveReady}
+                      onSaveProof={handleSaveProof}
                       caption="Pesanan Sudah Diselesaikan"
                       showFormulaBar={false}
                       referenceDate={tanggal}

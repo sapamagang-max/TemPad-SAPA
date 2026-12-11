@@ -33,10 +33,11 @@ import {
   type SheetLayoutPrefs,
 } from "@/lib/sheet-layout";
 import {
-  EMPTY_PROOF_DRAFT,
+  EMPTY_SAVED_PROOF,
   hasValidProofAuthorization,
   ProofAuthorizationDrawer,
-  type ProofAuthorizationDraft,
+  type SavedProofMeta,
+  type SaveProofRequestPayload,
 } from "@/components/ProofAuthorizationDrawer";
 import { SlaBadge } from "@/components/SlaBadge";
 import { SyncSourceBadge } from "@/components/SyncSourceBadge";
@@ -82,33 +83,20 @@ interface AcAmSpreadsheetProps {
     ticket: MonitoringTicket,
     payload: AcSpreadsheetSavePayload
   ) => Promise<void>;
+  proofsByKey: Record<string, SavedProofMeta>;
+  googleDriveReady?: boolean;
+  onSaveProof: (
+    ticket: MonitoringTicket,
+    payload: SaveProofRequestPayload
+  ) => Promise<SavedProofMeta>;
   caption?: string;
   showFormulaBar?: boolean;
   referenceDate?: string;
   supervisorName?: string;
 }
 
-const PROOF_SESSION_KEY = "tempad_sapa_ac_proof_auth_v1";
-
-function readSessionProofs(): Record<number, ProofAuthorizationDraft> {
-  if (typeof window === "undefined") return {};
-  try {
-    const raw = window.sessionStorage.getItem(PROOF_SESSION_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw) as Record<number, ProofAuthorizationDraft>;
-    return parsed && typeof parsed === "object" ? parsed : {};
-  } catch {
-    return {};
-  }
-}
-
-function writeSessionProofs(map: Record<number, ProofAuthorizationDraft>) {
-  if (typeof window === "undefined") return;
-  try {
-    window.sessionStorage.setItem(PROOF_SESSION_KEY, JSON.stringify(map));
-  } catch {
-    // Abaikan jika kuota sessionStorage penuh
-  }
+function getTicketProofKey(ticket: MonitoringTicket): string {
+  return `${ticket.tanggal}|${ticket.tipe}|${ticket.shipment}`;
 }
 
 const ROW_NUM_COL_WIDTH = 44;
@@ -139,15 +127,15 @@ export function AcAmSpreadsheet({
   onChangeLayoutPrefs,
   onAddReqBatalOption,
   onSaveRow,
+  proofsByKey,
+  googleDriveReady = true,
+  onSaveProof,
   caption = "Spreadsheet Pendingan AC/AM",
   showFormulaBar = true,
   referenceDate,
   supervisorName,
 }: AcAmSpreadsheetProps) {
   const [drafts, setDrafts] = useState<Record<number, SheetRowDraft>>({});
-  const [proofs, setProofs] = useState<Record<number, ProofAuthorizationDraft>>(
-    () => readSessionProofs()
-  );
   const [drawerTicketId, setDrawerTicketId] = useState<number | null>(null);
   const [validationBanner, setValidationBanner] = useState<string | null>(null);
   const [savingIds, setSavingIds] = useState<Record<number, boolean>>({});
@@ -417,26 +405,18 @@ export function AcAmSpreadsheet({
     return Boolean(referenceDate && ticket.tanggal && ticket.tanggal < referenceDate);
   }
 
-  function updateTicketProof(
-    ticketId: number,
-    nextProof: ProofAuthorizationDraft
-  ) {
-    setProofs((prev) => {
-      const next = { ...prev, [ticketId]: nextProof };
-      writeSessionProofs(next);
-      return next;
-    });
-    setValidationBanner(null);
+  function getTicketProof(ticket: MonitoringTicket): SavedProofMeta | undefined {
+    return proofsByKey[getTicketProofKey(ticket)];
   }
 
   async function saveSingleRow(
     ticket: MonitoringTicket,
-    overrideProof?: ProofAuthorizationDraft
+    overrideProof?: SavedProofMeta
   ) {
     const row = getRowValues(ticket);
     if (!row.statusPesanan) return;
 
-    const currentProof = overrideProof ?? proofs[ticket.id];
+    const currentProof = overrideProof ?? getTicketProof(ticket);
     if (
       row.statusPesanan === "REQ BATAL" &&
       !hasValidProofAuthorization(currentProof)
@@ -476,7 +456,7 @@ export function AcAmSpreadsheet({
       const row = getRowValues(t);
       return (
         row.statusPesanan === "REQ BATAL" &&
-        !hasValidProofAuthorization(proofs[t.id])
+        !hasValidProofAuthorization(getTicketProof(t))
       );
     });
 
@@ -566,8 +546,10 @@ export function AcAmSpreadsheet({
       case "kategori_alasan":
         return row.kategoriAlasan || "";
       case "bukti_otorisasi": {
-        const pf = proofs[activeTicketForFormula.id];
-        if (pf?.imageDataUrl) return `Gambar: ${pf.imageName ?? "Terlampir"}`;
+        const pf = proofsByKey[getTicketProofKey(activeTicketForFormula)];
+        if (pf?.hasImage) {
+          return `Drive: ${pf.drivePrimaryPath ?? pf.driveFileName ?? "Bukti Terlampir"}`;
+        }
         if (pf?.approvedWithoutImage) return "Disetujui (Persetujuan AC/AM)";
         return row.statusPesanan === "REQ BATAL"
           ? "Wajib Upload Bukti / Centang Persetujuan"
@@ -597,7 +579,7 @@ export function AcAmSpreadsheet({
       default:
         return "";
     }
-  }, [activeCell, activeTicketForFormula, drafts, proofs]);
+  }, [activeCell, activeTicketForFormula, drafts, proofsByKey]);
 
   const cellPaddingClass =
     layoutPrefs.density === "compact"
@@ -839,9 +821,9 @@ export function AcAmSpreadsheet({
         );
 
       case "bukti_otorisasi": {
-        const proof = proofs[ticket.id];
+        const proof = getTicketProof(ticket);
         const isReqBatal = row.statusPesanan === "REQ BATAL";
-        const hasImage = Boolean(proof?.imageDataUrl);
+        const hasImage = Boolean(proof?.hasImage);
         const hasApproval = Boolean(proof?.approvedWithoutImage);
         const isValid = hasImage || hasApproval;
         const missingRequired = isReqBatal && !isValid;
@@ -1552,24 +1534,31 @@ export function AcAmSpreadsheet({
         const drawerRow = drawerTicket ? getRowValues(drawerTicket) : null;
         return (
           <ProofAuthorizationDrawer
-            key={drawerTicket ? `proof-${drawerTicket.id}` : "proof-closed"}
+            key={
+              drawerTicket
+                ? `proof-${drawerTicket.id}-${getTicketProof(drawerTicket)?.updatedAt ?? "new"}`
+                : "proof-closed"
+            }
             open={Boolean(drawerTicket)}
             ticket={drawerTicket}
             statusPesanan={drawerRow?.statusPesanan ?? ""}
+            kategoriAlasan={drawerRow?.kategoriAlasan ?? ""}
             isYesterday={drawerTicket ? isTicketFromYesterday(drawerTicket) : false}
             supervisorName={supervisorName}
+            googleDriveReady={googleDriveReady}
             initialProof={
               drawerTicket
-                ? proofs[drawerTicket.id] ?? EMPTY_PROOF_DRAFT
-                : EMPTY_PROOF_DRAFT
+                ? getTicketProof(drawerTicket) ?? EMPTY_SAVED_PROOF
+                : EMPTY_SAVED_PROOF
             }
             onClose={() => setDrawerTicketId(null)}
-            onApply={(nextProof, saveRowImmediately) => {
+            onSaveProof={async (payload, saveRowImmediately) => {
               if (!drawerTicket) return;
-              updateTicketProof(drawerTicket.id, nextProof);
+              const savedMeta = await onSaveProof(drawerTicket, payload);
+              setValidationBanner(null);
               setDrawerTicketId(null);
               if (saveRowImmediately) {
-                void saveSingleRow(drawerTicket, nextProof);
+                await saveSingleRow(drawerTicket, savedMeta);
               }
             }}
           />

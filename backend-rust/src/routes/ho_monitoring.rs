@@ -2,6 +2,8 @@ use std::collections::{BTreeSet, HashMap};
 
 use axum::{
     extract::{Path, Query, State},
+    http::{header, HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
     Json,
 };
 use axum_extra::extract::cookie::CookieJar;
@@ -13,6 +15,7 @@ use uuid::Uuid;
 use crate::{
     auth::require_ho_session,
     error::HoError,
+    gdrive::fetch_proofs_map,
     models::{
         clean_opt_str, normalize_jam_sort_key, normalize_phone, parse_date_or_today, shift_date,
         today_string_wib, MonitoringTicketDto, SnapshotTicketRow, SubmissionLogRow, WaTemplateRow,
@@ -1117,6 +1120,29 @@ pub async fn list_special_requests(
         })
         .collect();
 
+    let proof_dates = if include_yesterday {
+        vec![tanggal, yesterday]
+    } else {
+        vec![tanggal]
+    };
+    let proofs_map = fetch_proofs_map(&state.pool, &proof_dates).await;
+
+    let enriched_items: Vec<Value> = filtered
+        .into_iter()
+        .map(|item| {
+            let key = format!("{}|{}|{}", item.tanggal, item.tipe.trim(), item.shipment.trim());
+            let mut obj = serde_json::to_value(&item).unwrap_or_else(|_| json!({}));
+            if let Some(map) = obj.as_object_mut() {
+                let proof_val = proofs_map
+                    .get(&key)
+                    .map(|p| p.to_json())
+                    .unwrap_or(Value::Null);
+                map.insert("proof".to_string(), proof_val);
+            }
+            obj
+        })
+        .collect();
+
     let active_pics: Vec<String> = {
         let cache = state.cache.read().await;
         cache
@@ -1132,10 +1158,42 @@ pub async fn list_special_requests(
         "tanggal": tanggal.format("%Y-%m-%d").to_string(),
         "yesterdayTanggal": yesterday.format("%Y-%m-%d").to_string(),
         "includeYesterday": include_yesterday,
+        "googleDriveReady": state.gdrive.is_some(),
         "summary": summary,
-        "items": filtered,
+        "items": enriched_items,
         "activePics": active_pics,
     })))
+}
+
+/// GET /api/proofs/image/{file_id} — proxy gambar bukti Google Drive secara aman untuk PIC HO
+pub async fn get_proof_image(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path(file_id): Path<String>,
+) -> Result<Response, HoError> {
+    let _session = require_ho_session(&jar, &state.config.ho_auth_secret)?;
+    let Some(ref gdrive) = state.gdrive else {
+        return Err(HoError::bad_request(
+            "Google Drive Belum Terhubung",
+            "Variabel Google Workspace belum dikonfigurasi di server.",
+            "Pasang GOOGLE_DRIVE_FOLDER_ID dan GOOGLE_SERVICE_ACCOUNT_JSON_BASE64 di Railway.",
+        ));
+    };
+
+    let (bytes, content_type) = gdrive
+        .download_file_bytes(&file_id)
+        .await
+        .map_err(|e| HoError::not_found("Gambar Bukti Tidak Ditemukan", e))?;
+
+    let mut res = (StatusCode::OK, bytes).into_response();
+    if let Ok(ct) = HeaderValue::from_str(&content_type) {
+        res.headers_mut().insert(header::CONTENT_TYPE, ct);
+    }
+    res.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=3600"),
+    );
+    Ok(res)
 }
 
 #[derive(Deserialize)]

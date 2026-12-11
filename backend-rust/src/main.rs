@@ -3,6 +3,7 @@ mod cache;
 mod config;
 mod db;
 mod error;
+mod gdrive;
 mod models;
 mod routes;
 mod ticket_cache;
@@ -140,6 +141,17 @@ async fn main() {
     let pool = DbPool::new(raw_pool);
     let cache = MasterCache::new();
     let tickets = TicketDayCache::new();
+    let gdrive_client = gdrive::GoogleDriveClient::from_config(&config);
+
+    // Pastikan tabel bukti otorisasi siap di background tanpa memblokir startup
+    {
+        let pool_ddl = pool.clone();
+        tokio::spawn(async move {
+            if let Err(err) = gdrive::ensure_proof_table(&pool_ddl).await {
+                tracing::warn!("Auto-init tabel ticket_proof_authorizations: {err}");
+            }
+        });
+    }
 
     // Warmup cepat tabel inti (maks 12s; non-blocking jika jaringan sedang lambat)
     let core_ready =
@@ -254,6 +266,7 @@ async fn main() {
         pool,
         cache,
         tickets,
+        gdrive: gdrive_client,
         config: config.clone(),
     };
 

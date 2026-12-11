@@ -51,6 +51,7 @@ pub async fn health(
     Json(json!({
         "ok": db_ok,
         "engine": "rust-axum-sqlx-ram",
+        "googleDriveReady": state.gdrive.is_some(),
         "cache": {
             "users": cache.users.len(),
             "branches": cache.branches.len(),

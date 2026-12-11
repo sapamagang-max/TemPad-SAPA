@@ -239,6 +239,7 @@ pub async fn health(
         "engine": "rust-axum-sqlx-ram",
         "masterTokoCount": cache.stores.len(),
         "logsReady": logs_ok,
+        "googleDriveReady": state.gdrive.is_some(),
         "message": if logs_ok {
             "Tabel tempad_submission_logs siap digunakan."
         } else {
@@ -1895,15 +1896,376 @@ pub async fn ac_am_summary(
             .then_with(|| a.kode_toko.cmp(&b.kode_toko))
     });
 
+    let proofs_map = crate::gdrive::fetch_proofs_map(&state.pool, &target_dates).await;
+    let mut proofs_by_key = serde_json::Map::new();
+    for (k, v) in proofs_map {
+        proofs_by_key.insert(k, v.to_json());
+    }
+
     Ok(Json(json!({
         "ok": true,
         "tanggal": tanggal.format("%Y-%m-%d").to_string(),
         "yesterdayTanggal": yesterday.format("%Y-%m-%d").to_string(),
         "includeYesterday": include_yesterday,
+        "googleDriveReady": state.gdrive.is_some(),
         "latestAvailableDate": latest_available_date,
         "hiddenSampaiTujuanCount": hidden_count,
         "totalSupervisedStores": total_supervised_stores.max(stores.len()),
         "stores": stores,
         "tickets": tickets,
+        "proofsByKey": proofs_by_key,
     })))
+}
+
+// ============================================================================
+// Bukti Gambar & Otorisasi AC/AM -> Google Drive Shared Drive + Pintasan
+// ============================================================================
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveTicketProofBody {
+    pub image_base64: Option<String>,
+    #[serde(default)]
+    pub remove_image: bool,
+    #[serde(default)]
+    pub approved_without_image: bool,
+    pub status_pesanan: Option<String>,
+    pub kategori_alasan: Option<String>,
+}
+
+#[derive(FromRow)]
+struct ProofTicketMetaRow {
+    id: i64,
+    tanggal: NaiveDate,
+    tipe: String,
+    shipment: String,
+    kode_toko: Option<String>,
+    nama_toko: Option<String>,
+    cabang: Option<String>,
+    nama_ac: Option<String>,
+    nama_am: Option<String>,
+    pic: Option<String>,
+    kondisi_motor: Option<String>,
+    jumlah_personil: Option<i32>,
+    nama_pejabat: Option<String>,
+    grouping: Option<String>,
+    kendala: Option<String>,
+}
+
+/// POST /api/tickets/{id}/proof — upload gambar bukti terkompresi ke Google Drive + 4 pintasan + simpan metadata Supabase
+pub async fn save_ticket_proof(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path(id): Path<i64>,
+    Json(body): Json<SaveTicketProofBody>,
+) -> Result<Json<Value>, TempadError> {
+    let session = require_tempad_session(&jar, &state.config.tempad_auth_secret)?;
+    if id <= 0 {
+        return Err(TempadError::bad_request("Nomor ID shipment tidak valid."));
+    }
+
+    let meta = sqlx::query_as::<_, ProofTicketMetaRow>(
+        r#"
+        SELECT
+          id, tanggal, tipe, shipment, kode_toko, nama_toko, cabang,
+          nama_ac, nama_am, pic, kondisi_motor, jumlah_personil,
+          nama_pejabat, "grouping", kendala
+        FROM public.monitoring_tickets
+        WHERE id = $1
+        LIMIT 1
+        "#,
+    )
+    .bind(id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|e| TempadError::internal(e.to_string()))?
+    .ok_or_else(|| TempadError::not_found("Data shipment tidak ditemukan."))?;
+
+    let owner_check = OwnershipRow {
+        id: meta.id,
+        tanggal: meta.tanggal,
+        tipe: meta.tipe.clone(),
+        shipment: meta.shipment.clone(),
+        kode_toko: meta.kode_toko.clone(),
+        cabang: meta.cabang.clone(),
+        nama_ac: meta.nama_ac.clone(),
+        nama_am: meta.nama_am.clone(),
+        kondisi_motor: meta.kondisi_motor.clone(),
+        jumlah_personil: meta.jumlah_personil,
+        nama_pejabat: meta.nama_pejabat.clone(),
+        grouping: meta.grouping.clone(),
+        kendala: meta.kendala.clone(),
+    };
+    if !verify_ownership(&owner_check, &session) {
+        return Err(TempadError::forbidden(
+            "Anda tidak memiliki akses untuk mengunggah bukti shipment milik toko/wilayah lain.",
+        ));
+    }
+
+    // Lengkapi cabang / nama toko / AC / AM dari MasterCache bila kosong di tiket
+    let (mut nama_toko, mut cabang, mut nama_ac, mut nama_am) = (
+        meta.nama_toko.clone(),
+        meta.cabang.clone(),
+        meta.nama_ac.clone(),
+        meta.nama_am.clone(),
+    );
+    if let Some(ref kt) = meta.kode_toko {
+        let cache = state.cache.read().await;
+        if let Some(st) = cache.get_store(kt) {
+            if nama_toko.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                nama_toko = Some(st.nama_toko.clone());
+            }
+            if cabang.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                cabang = st.cabang.clone();
+            }
+            if nama_ac.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                nama_ac = st.nama_ac.clone();
+            }
+            if nama_am.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                nama_am = st.nama_am.clone();
+            }
+        }
+    }
+
+    // Cek apakah sudah ada bukti sebelumnya untuk shipment ini
+    let existing = sqlx::query_as::<_, crate::gdrive::ProofAuthRow>(
+        r#"
+        SELECT
+          tanggal, tipe, shipment, has_image, approved_without_image, approved_by,
+          drive_file_id, drive_file_name, drive_web_view_link, drive_primary_path,
+          drive_shortcut_paths, image_size_bytes, updated_at
+        FROM public.ticket_proof_authorizations
+        WHERE tanggal = $1 AND tipe = $2 AND shipment = $3
+        LIMIT 1
+        "#,
+    )
+    .bind(meta.tanggal)
+    .bind(&meta.tipe)
+    .bind(&meta.shipment)
+    .fetch_optional(&state.pool)
+    .await
+    .ok()
+    .flatten();
+
+    let status_pesanan = body
+        .status_pesanan
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("REQ BATAL")
+        .to_string();
+    let kategori_alasan = body
+        .kategori_alasan
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .or_else(|| meta.grouping.clone());
+
+    let mut has_image = existing.as_ref().map(|e| e.has_image).unwrap_or(false);
+    let mut drive_file_id = existing.as_ref().and_then(|e| e.drive_file_id.clone());
+    let mut drive_file_name = existing.as_ref().and_then(|e| e.drive_file_name.clone());
+    let mut drive_web_view_link = existing
+        .as_ref()
+        .and_then(|e| e.drive_web_view_link.clone());
+    let mut drive_primary_path = existing.as_ref().and_then(|e| e.drive_primary_path.clone());
+    let mut drive_shortcut_paths = existing
+        .as_ref()
+        .map(|e| e.drive_shortcut_paths.clone())
+        .unwrap_or_else(|| json!([]));
+    let mut image_size_bytes = existing.as_ref().and_then(|e| e.image_size_bytes);
+
+    if body.remove_image {
+        has_image = false;
+        drive_file_id = None;
+        drive_file_name = None;
+        drive_web_view_link = None;
+        drive_primary_path = None;
+        drive_shortcut_paths = json!([]);
+        image_size_bytes = None;
+    }
+
+    if let Some(ref b64) = body.image_base64 {
+        if !b64.trim().is_empty() {
+            let Some(ref gdrive) = state.gdrive else {
+                return Err(TempadError::internal(
+                    "Google Drive belum dikonfigurasi di server. Pastikan GOOGLE_DRIVE_FOLDER_ID & GOOGLE_SERVICE_ACCOUNT_JSON_BASE64 sudah terpasang di Railway.",
+                ));
+            };
+
+            let (img_bytes, mime_type) = crate::gdrive::decode_and_validate_image(b64)
+                .map_err(TempadError::bad_request)?;
+            let size_i32 = img_bytes.len() as i32;
+
+            let drive_ctx = crate::gdrive::ProofDriveContext {
+                tanggal: meta.tanggal,
+                shipment: meta.shipment.clone(),
+                kode_toko: meta.kode_toko.clone(),
+                nama_toko: nama_toko.clone(),
+                cabang: cabang.clone(),
+                nama_ac: nama_ac.clone(),
+                nama_am: nama_am.clone(),
+                pic: meta.pic.clone(),
+                status_pesanan: status_pesanan.clone(),
+                kategori_alasan: kategori_alasan.clone(),
+            };
+
+            let uploaded = gdrive
+                .upload_proof_with_shortcuts(
+                    &drive_ctx,
+                    img_bytes,
+                    mime_type,
+                    drive_file_id.as_deref(),
+                )
+                .await
+                .map_err(TempadError::internal)?;
+
+            has_image = true;
+            drive_file_id = Some(uploaded.file_id);
+            drive_file_name = Some(uploaded.file_name);
+            drive_web_view_link = Some(uploaded.web_view_link);
+            drive_primary_path = Some(uploaded.primary_path);
+            drive_shortcut_paths = json!(uploaded.shortcut_paths);
+            image_size_bytes = Some(size_i32);
+        }
+    }
+
+    let actor_name = match &session {
+        TempadSession::Ac { supervisor_name, .. } | TempadSession::Am { supervisor_name, .. } => {
+            supervisor_name.clone()
+        }
+        TempadSession::Toko { actor_name, kode_toko, .. } => {
+            if actor_name.trim().is_empty() {
+                kode_toko.clone()
+            } else {
+                actor_name.clone()
+            }
+        }
+    };
+    let approved_by = if body.approved_without_image {
+        Some(format!("{}: {}", session.role_str(), actor_name))
+    } else {
+        None
+    };
+
+    let upsert_sql = r#"
+        INSERT INTO public.ticket_proof_authorizations (
+          tanggal, tipe, shipment, kode_toko, nama_toko, cabang,
+          nama_ac, nama_am, pic, status_pesanan, kategori_alasan,
+          has_image, approved_without_image, approved_by,
+          drive_file_id, drive_file_name, drive_web_view_link,
+          drive_primary_path, drive_shortcut_paths, image_size_bytes,
+          actor_role, actor_name, updated_at
+        ) VALUES (
+          $1, $2, $3, $4, $5, $6,
+          $7, $8, $9, $10, $11,
+          $12, $13, $14,
+          $15, $16, $17,
+          $18, $19, $20,
+          $21, $22, NOW()
+        )
+        ON CONFLICT (tanggal, tipe, shipment) DO UPDATE SET
+          kode_toko = EXCLUDED.kode_toko,
+          nama_toko = EXCLUDED.nama_toko,
+          cabang = EXCLUDED.cabang,
+          nama_ac = EXCLUDED.nama_ac,
+          nama_am = EXCLUDED.nama_am,
+          pic = EXCLUDED.pic,
+          status_pesanan = EXCLUDED.status_pesanan,
+          kategori_alasan = EXCLUDED.kategori_alasan,
+          has_image = EXCLUDED.has_image,
+          approved_without_image = EXCLUDED.approved_without_image,
+          approved_by = EXCLUDED.approved_by,
+          drive_file_id = EXCLUDED.drive_file_id,
+          drive_file_name = EXCLUDED.drive_file_name,
+          drive_web_view_link = EXCLUDED.drive_web_view_link,
+          drive_primary_path = EXCLUDED.drive_primary_path,
+          drive_shortcut_paths = EXCLUDED.drive_shortcut_paths,
+          image_size_bytes = EXCLUDED.image_size_bytes,
+          actor_role = EXCLUDED.actor_role,
+          actor_name = EXCLUDED.actor_name,
+          updated_at = NOW()
+        RETURNING
+          tanggal, tipe, shipment, has_image, approved_without_image, approved_by,
+          drive_file_id, drive_file_name, drive_web_view_link, drive_primary_path,
+          drive_shortcut_paths, image_size_bytes, updated_at
+    "#;
+
+    let run_upsert = || async {
+        sqlx::query_as::<_, crate::gdrive::ProofAuthRow>(upsert_sql)
+            .bind(meta.tanggal)
+            .bind(&meta.tipe)
+            .bind(&meta.shipment)
+            .bind(&meta.kode_toko)
+            .bind(&nama_toko)
+            .bind(&cabang)
+            .bind(&nama_ac)
+            .bind(&nama_am)
+            .bind(&meta.pic)
+            .bind(&status_pesanan)
+            .bind(&kategori_alasan)
+            .bind(has_image)
+            .bind(body.approved_without_image)
+            .bind(&approved_by)
+            .bind(&drive_file_id)
+            .bind(&drive_file_name)
+            .bind(&drive_web_view_link)
+            .bind(&drive_primary_path)
+            .bind(&drive_shortcut_paths)
+            .bind(image_size_bytes)
+            .bind(session.role_str())
+            .bind(&actor_name)
+            .fetch_one(&state.pool)
+            .await
+    };
+
+    let saved = match run_upsert().await {
+        Ok(row) => row,
+        Err(err) => {
+            let msg = err.to_string();
+            if msg.to_lowercase().contains("does not exist") {
+                crate::gdrive::ensure_proof_table(&state.pool)
+                    .await
+                    .map_err(TempadError::internal)?;
+                run_upsert()
+                    .await
+                    .map_err(|e| TempadError::internal(e.to_string()))?
+            } else {
+                return Err(TempadError::internal(msg));
+            }
+        }
+    };
+
+    Ok(Json(json!({
+        "ok": true,
+        "key": saved.key(),
+        "proof": saved.to_json(),
+    })))
+}
+
+/// GET /api/proofs/image/{file_id} — proxy gambar bukti aman untuk sesi TemPad-SAPA
+pub async fn get_proof_image(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path(file_id): Path<String>,
+) -> Result<axum::response::Response, TempadError> {
+    let _session = require_tempad_session(&jar, &state.config.tempad_auth_secret)?;
+    let Some(ref gdrive) = state.gdrive else {
+        return Err(TempadError::internal("Google Drive belum terkonfigurasi."));
+    };
+
+    let (bytes, content_type) = gdrive
+        .download_file_bytes(&file_id)
+        .await
+        .map_err(TempadError::not_found)?;
+
+    let mut res = axum::response::IntoResponse::into_response((axum::http::StatusCode::OK, bytes));
+    if let Ok(ct) = axum::http::HeaderValue::from_str(&content_type) {
+        res.headers_mut().insert(axum::http::header::CONTENT_TYPE, ct);
+    }
+    res.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("private, max-age=3600"),
+    );
+    Ok(res)
 }

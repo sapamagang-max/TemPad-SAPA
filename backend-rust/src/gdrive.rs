@@ -1,0 +1,950 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use chrono::{DateTime, Datelike, NaiveDate, Utc};
+use jsonwebtoken::{Algorithm, EncodingKey, Header};
+use reqwest::multipart;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sqlx::FromRow;
+use tokio::sync::{Mutex, RwLock};
+
+use crate::{config::AppConfig, db::DbPool};
+
+const DRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive";
+const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
+const SHORTCUT_MIME: &str = "application/vnd.google-apps.shortcut";
+
+#[derive(Deserialize, Clone)]
+struct ServiceAccountKey {
+    client_email: String,
+    private_key: String,
+    #[serde(default = "default_token_uri")]
+    token_uri: String,
+}
+
+fn default_token_uri() -> String {
+    "https://oauth2.googleapis.com/token".to_string()
+}
+
+#[derive(Serialize)]
+struct GoogleJwtClaims<'a> {
+    iss: &'a str,
+    scope: &'a str,
+    aud: &'a str,
+    exp: usize,
+    iat: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sub: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
+struct TokenResponse {
+    access_token: String,
+    #[serde(default = "default_expires_in")]
+    expires_in: u64,
+}
+
+fn default_expires_in() -> u64 {
+    3600
+}
+
+struct CachedToken {
+    access_token: String,
+    expires_at: Instant,
+}
+
+#[derive(Clone)]
+pub struct GoogleDriveClient {
+    http: reqwest::Client,
+    key: ServiceAccountKey,
+    root_folder_id: String,
+    impersonate_email: Option<String>,
+    token_cache: Arc<RwLock<Option<CachedToken>>>,
+    /// Cache RAM (parent_id, folder_name) -> folder_id agar pembuatan folder tidak query berulang
+    folder_cache: Arc<RwLock<HashMap<(String, String), String>>>,
+    /// Lock per-key agar upload paralel tidak membuat folder kembar di Google Drive
+    folder_locks: Arc<Mutex<HashMap<(String, String), Arc<Mutex<()>>>>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ProofDriveContext {
+    pub tanggal: NaiveDate,
+    pub shipment: String,
+    pub kode_toko: Option<String>,
+    pub nama_toko: Option<String>,
+    pub cabang: Option<String>,
+    pub nama_ac: Option<String>,
+    pub nama_am: Option<String>,
+    pub pic: Option<String>,
+    pub status_pesanan: String,
+    pub kategori_alasan: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DriveUploadResult {
+    pub file_id: String,
+    pub file_name: String,
+    pub web_view_link: String,
+    pub primary_path: String,
+    pub shortcut_paths: Vec<String>,
+}
+
+impl GoogleDriveClient {
+    pub fn from_config(config: &AppConfig) -> Option<Self> {
+        let root_folder_id = config.google_drive_folder_id.clone()?;
+        let raw_json = config.google_service_account_json.as_ref()?;
+
+        let key: ServiceAccountKey = match serde_json::from_str(raw_json) {
+            Ok(k) => k,
+            Err(err) => {
+                tracing::error!("Gagal parse Google Service Account JSON: {err}");
+                return None;
+            }
+        };
+
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .ok()?;
+
+        tracing::info!(
+            client_email = %key.client_email,
+            root_folder_id = %root_folder_id,
+            has_impersonation = config.google_workspace_impersonate_email.is_some(),
+            "Google Drive Client aktif untuk penyimpanan bukti & pintasan"
+        );
+
+        Some(Self {
+            http,
+            key,
+            root_folder_id,
+            impersonate_email: config.google_workspace_impersonate_email.clone(),
+            token_cache: Arc::new(RwLock::new(None)),
+            folder_cache: Arc::new(RwLock::new(HashMap::new())),
+            folder_locks: Arc::new(Mutex::new(HashMap::new())),
+        })
+    }
+
+    async fn get_access_token(&self) -> Result<String, String> {
+        {
+            let guard = self.token_cache.read().await;
+            if let Some(ref cached) = *guard {
+                if Instant::now() + Duration::from_secs(120) < cached.expires_at {
+                    return Ok(cached.access_token.clone());
+                }
+            }
+        }
+
+        let now = chrono::Utc::now().timestamp().max(0) as usize;
+        let claims = GoogleJwtClaims {
+            iss: &self.key.client_email,
+            scope: DRIVE_SCOPE,
+            aud: &self.key.token_uri,
+            iat: now,
+            exp: now + 3500,
+            sub: self.impersonate_email.as_deref(),
+        };
+
+        let encoding_key = EncodingKey::from_rsa_pem(self.key.private_key.as_bytes())
+            .map_err(|e| format!("Private key RSA Google tidak valid: {e}"))?;
+
+        let assertion = jsonwebtoken::encode(&Header::new(Algorithm::RS256), &claims, &encoding_key)
+            .map_err(|e| format!("Gagal membuat JWT Google OAuth2: {e}"))?;
+
+        let res = self
+            .http
+            .post(&self.key.token_uri)
+            .form(&[
+                ("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"),
+                ("assertion", assertion.as_str()),
+            ])
+            .send()
+            .await
+            .map_err(|e| format!("Gagal menghubungi Google OAuth2: {e}"))?;
+
+        if !res.status().is_success() {
+            let status = res.status();
+            let text = res.text().await.unwrap_or_default();
+            return Err(format!("Google OAuth2 error ({status}): {text}"));
+        }
+
+        let tok: TokenResponse = res
+            .json()
+            .await
+            .map_err(|e| format!("Gagal membaca respons token Google: {e}"))?;
+
+        let expires_at = Instant::now() + Duration::from_secs(tok.expires_in.max(300));
+        {
+            let mut guard = self.token_cache.write().await;
+            *guard = Some(CachedToken {
+                access_token: tok.access_token.clone(),
+                expires_at,
+            });
+        }
+
+        Ok(tok.access_token)
+    }
+
+    async fn get_folder_lock(&self, parent_id: &str, name: &str) -> Arc<Mutex<()>> {
+        let key = (parent_id.to_string(), name.to_string());
+        let mut map = self.folder_locks.lock().await;
+        map.entry(key)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    /// Cari folder berdasarkan (parent_id, nama) di Shared Drive / My Drive; jika belum ada, buat baru.
+    async fn ensure_folder(&self, token: &str, parent_id: &str, raw_name: &str) -> Result<String, String> {
+        let name = sanitize_drive_name(raw_name, "UMUM");
+        let cache_key = (parent_id.to_string(), name.clone());
+
+        {
+            let guard = self.folder_cache.read().await;
+            if let Some(id) = guard.get(&cache_key) {
+                return Ok(id.clone());
+            }
+        }
+
+        let lock = self.get_folder_lock(parent_id, &name).await;
+        let _lock_guard = lock.lock().await;
+
+        // Cek ulang cache setelah mendapat lock
+        {
+            let guard = self.folder_cache.read().await;
+            if let Some(id) = guard.get(&cache_key) {
+                return Ok(id.clone());
+            }
+        }
+
+        let escaped = name.replace('\\', "\\\\").replace('\'', "\\'");
+        let query = format!(
+            "name = '{escaped}' and mimeType = '{FOLDER_MIME}' and '{parent_id}' in parents and trashed = false"
+        );
+
+        let list_res = self
+            .http
+            .get("https://www.googleapis.com/drive/v3/files")
+            .bearer_auth(token)
+            .query(&[
+                ("q", query.as_str()),
+                ("fields", "files(id,name)"),
+                ("pageSize", "1"),
+                ("supportsAllDrives", "true"),
+                ("includeItemsFromAllDrives", "true"),
+            ])
+            .send()
+            .await
+            .map_err(|e| format!("Gagal mencari folder '{name}' di Drive: {e}"))?;
+
+        if !list_res.status().is_success() {
+            let status = list_res.status();
+            let text = list_res.text().await.unwrap_or_default();
+            return Err(format!("Drive list folder '{name}' gagal ({status}): {text}"));
+        }
+
+        #[derive(Deserialize)]
+        struct FileItem {
+            id: String,
+        }
+        #[derive(Deserialize)]
+        struct ListResp {
+            #[serde(default)]
+            files: Vec<FileItem>,
+        }
+
+        let parsed: ListResp = list_res
+            .json()
+            .await
+            .map_err(|e| format!("Gagal parse hasil pencarian folder Drive: {e}"))?;
+
+        if let Some(existing) = parsed.files.into_iter().next() {
+            let mut guard = self.folder_cache.write().await;
+            guard.insert(cache_key, existing.id.clone());
+            return Ok(existing.id);
+        }
+
+        // Belum ada -> buat folder baru
+        let create_body = json!({
+            "name": name,
+            "mimeType": FOLDER_MIME,
+            "parents": [parent_id],
+        });
+
+        let create_res = self
+            .http
+            .post("https://www.googleapis.com/drive/v3/files")
+            .bearer_auth(token)
+            .query(&[("supportsAllDrives", "true"), ("fields", "id")])
+            .json(&create_body)
+            .send()
+            .await
+            .map_err(|e| format!("Gagal membuat folder '{name}' di Drive: {e}"))?;
+
+        if !create_res.status().is_success() {
+            let status = create_res.status();
+            let text = create_res.text().await.unwrap_or_default();
+            return Err(format!("Drive create folder '{name}' gagal ({status}): {text}"));
+        }
+
+        let created: FileItem = create_res
+            .json()
+            .await
+            .map_err(|e| format!("Gagal parse folder baru Drive: {e}"))?;
+
+        {
+            let mut guard = self.folder_cache.write().await;
+            guard.insert(cache_key, created.id.clone());
+        }
+
+        Ok(created.id)
+    }
+
+    async fn ensure_path(&self, token: &str, segments: &[String]) -> Result<(String, String), String> {
+        let mut parent = self.root_folder_id.clone();
+        let mut clean_segments = Vec::with_capacity(segments.len());
+        for seg in segments {
+            let clean = sanitize_drive_name(seg, "UMUM");
+            parent = self.ensure_folder(token, &parent, &clean).await?;
+            clean_segments.push(clean);
+        }
+        Ok((parent, clean_segments.join("/")))
+    }
+
+    /// Buat pintasan (Google Drive Shortcut = 0 byte storage) di folder tujuan bila belum ada.
+    async fn ensure_shortcut(
+        &self,
+        token: &str,
+        target_file_id: &str,
+        parent_folder_id: &str,
+        shortcut_name: &str,
+    ) -> Result<(), String> {
+        let clean_name = sanitize_drive_name(shortcut_name, "BUKTI.jpg");
+        let escaped = clean_name.replace('\\', "\\\\").replace('\'', "\\'");
+        let query = format!(
+            "name = '{escaped}' and mimeType = '{SHORTCUT_MIME}' and '{parent_folder_id}' in parents and trashed = false"
+        );
+
+        let check_res = self
+            .http
+            .get("https://www.googleapis.com/drive/v3/files")
+            .bearer_auth(token)
+            .query(&[
+                ("q", query.as_str()),
+                ("fields", "files(id,shortcutDetails)"),
+                ("pageSize", "1"),
+                ("supportsAllDrives", "true"),
+                ("includeItemsFromAllDrives", "true"),
+            ])
+            .send()
+            .await;
+
+        if let Ok(res) = check_res {
+            if res.status().is_success() {
+                if let Ok(val) = res.json::<serde_json::Value>().await {
+                    if let Some(arr) = val.get("files").and_then(|v| v.as_array()) {
+                        if let Some(first) = arr.first() {
+                            let existing_target = first
+                                .get("shortcutDetails")
+                                .and_then(|d| d.get("targetId"))
+                                .and_then(|t| t.as_str());
+                            if existing_target == Some(target_file_id) {
+                                return Ok(());
+                            }
+                            // Jika nama sama tapi target lama -> hapus shortcut lama agar diganti yang baru
+                            if let Some(old_id) = first.get("id").and_then(|i| i.as_str()) {
+                                let _ = self
+                                    .http
+                                    .delete(format!(
+                                        "https://www.googleapis.com/drive/v3/files/{old_id}"
+                                    ))
+                                    .bearer_auth(token)
+                                    .query(&[("supportsAllDrives", "true")])
+                                    .send()
+                                    .await;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let body = json!({
+            "name": clean_name,
+            "mimeType": SHORTCUT_MIME,
+            "parents": [parent_folder_id],
+            "shortcutDetails": {
+                "targetId": target_file_id
+            }
+        });
+
+        let res = self
+            .http
+            .post("https://www.googleapis.com/drive/v3/files")
+            .bearer_auth(token)
+            .query(&[("supportsAllDrives", "true"), ("fields", "id")])
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| format!("Gagal membuat shortcut '{clean_name}': {e}"))?;
+
+        if !res.status().is_success() {
+            let status = res.status();
+            let text = res.text().await.unwrap_or_default();
+            return Err(format!("Drive create shortcut gagal ({status}): {text}"));
+        }
+
+        Ok(())
+    }
+
+    /// Upload gambar terkompresi ke folder utama `01_ARSIP_TANGGAL/YYYY/MM_Bulan/YYYY-MM-DD/`
+    /// lalu membuat 4 jalur pintasan (0 byte storage) secara paralel agar mudah dicari:
+    /// - `02_BY_AM_AC_TOKO/{AM}/{AC}/{KODE - NAMA TOKO}/`
+    /// - `03_BY_CABANG/{CABANG}/{KODE - NAMA TOKO}/`
+    /// - `04_BY_KATEGORI/{STATUS}/{KATEGORI}/{YYYY-MM}/`
+    /// - `05_BY_PIC_HO/{PIC}/{YYYY-MM}/{STATUS}/`
+    pub async fn upload_proof_with_shortcuts(
+        &self,
+        ctx: &ProofDriveContext,
+        image_bytes: Vec<u8>,
+        mime_type: &str,
+        existing_file_id: Option<&str>,
+    ) -> Result<DriveUploadResult, String> {
+        let token = self.get_access_token().await?;
+
+        let ext = match mime_type {
+            "image/png" => "png",
+            "image/webp" => "webp",
+            _ => "jpg",
+        };
+
+        let ymd_compact = ctx.tanggal.format("%Y%m%d").to_string();
+        let year_str = ctx.tanggal.format("%Y").to_string();
+        let month_folder = format_indo_month_folder(ctx.tanggal.month());
+        let ym_str = ctx.tanggal.format("%Y-%m").to_string();
+        let date_str = ctx.tanggal.format("%Y-%m-%d").to_string();
+
+        let kode_toko = sanitize_token(ctx.kode_toko.as_deref(), "TOKO");
+        let ship_clean = sanitize_token(Some(&ctx.shipment), "SHIPMENT");
+        let status_folder = normalize_status_folder(&ctx.status_pesanan);
+        let status_short = status_folder.replace(' ', "-");
+
+        let file_name = format!("{ymd_compact}_{kode_toko}_{ship_clean}_{status_short}.{ext}");
+
+        // 1. Pastikan folder penyimpanan utama berdasarkan tanggal
+        let primary_segments = vec![
+            "01_ARSIP_TANGGAL".to_string(),
+            year_str,
+            month_folder,
+            date_str,
+        ];
+        let (primary_folder_id, primary_folder_path) =
+            self.ensure_path(&token, &primary_segments).await?;
+
+        // Jika sudah pernah upload untuk shipment ini -> timpa isi file yang sama (hemat kuota & semua shortcut tetap valid!)
+        let uploaded: UploadedFileInternal = if let Some(old_id) = existing_file_id.filter(|s| !s.trim().is_empty()) {
+            let patch_res = self
+                .http
+                .patch(format!(
+                    "https://www.googleapis.com/upload/drive/v3/files/{old_id}"
+                ))
+                .bearer_auth(&token)
+                .query(&[
+                    ("uploadType", "media"),
+                    ("supportsAllDrives", "true"),
+                    ("fields", "id,webViewLink"),
+                ])
+                .header(reqwest::header::CONTENT_TYPE, mime_type)
+                .body(image_bytes.clone())
+                .send()
+                .await;
+
+            match patch_res {
+                Ok(res) if res.status().is_success() => res
+                    .json::<UploadedFileInternal>()
+                    .await
+                    .map_err(|e| format!("Gagal parse update file Drive: {e}"))?,
+                _ => {
+                    // Fallback buat file baru jika file lama sudah dihapus manual di Drive
+                    self.create_new_media_file(
+                        &token,
+                        &primary_folder_id,
+                        &file_name,
+                        mime_type,
+                        image_bytes,
+                    )
+                    .await?
+                }
+            }
+        } else {
+            self.create_new_media_file(
+                &token,
+                &primary_folder_id,
+                &file_name,
+                mime_type,
+                image_bytes,
+            )
+            .await?
+        };
+
+        let file_id = uploaded.id;
+        let web_view_link = uploaded.web_view_link.unwrap_or_else(|| {
+            format!("https://drive.google.com/file/d/{file_id}/view")
+        });
+        let primary_path = format!("{primary_folder_path}/{file_name}");
+
+        // 2. Siapkan 4 jalur pintasan rapi (0 byte kuota penyimpanan!)
+        let am_folder = format!(
+            "AM - {}",
+            sanitize_drive_name(ctx.nama_am.as_deref().unwrap_or(""), "TANPA_AM")
+        );
+        let ac_folder = format!(
+            "AC - {}",
+            sanitize_drive_name(ctx.nama_ac.as_deref().unwrap_or(""), "TANPA_AC")
+        );
+        let store_folder = match ctx
+            .nama_toko
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(nm) => sanitize_drive_name(&format!("{kode_toko} - {nm}"), &kode_toko),
+            None => kode_toko.clone(),
+        };
+        let cabang_folder = sanitize_drive_name(
+            ctx.cabang.as_deref().unwrap_or(""),
+            "TANPA_CABANG",
+        );
+        let pic_folder = sanitize_drive_name(
+            ctx.pic.as_deref().unwrap_or(""),
+            "BELUM_DIPETAKAN",
+        );
+
+        let path_hierarki = vec![
+            "02_BY_AM_AC_TOKO".to_string(),
+            am_folder,
+            ac_folder,
+            store_folder.clone(),
+        ];
+        let path_cabang = vec![
+            "03_BY_CABANG".to_string(),
+            cabang_folder,
+            store_folder,
+        ];
+        let mut path_kategori = vec![
+            "04_BY_KATEGORI".to_string(),
+            status_folder.clone(),
+        ];
+        if let Some(kat) = ctx
+            .kategori_alasan
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            path_kategori.push(sanitize_drive_name(kat, "LAINNYA"));
+        }
+        path_kategori.push(ym_str.clone());
+
+        let path_pic = vec![
+            "05_BY_PIC_HO".to_string(),
+            pic_folder,
+            ym_str,
+            status_folder,
+        ];
+
+        // Jalankan pembuatan 4 pintasan secara paralel (best-effort per pintasan, tidak membatalkan file utama)
+        let (r1, r2, r3, r4) = tokio::join!(
+            self.create_shortcut_at_path(&token, &file_id, &path_hierarki, &file_name),
+            self.create_shortcut_at_path(&token, &file_id, &path_cabang, &file_name),
+            self.create_shortcut_at_path(&token, &file_id, &path_kategori, &file_name),
+            self.create_shortcut_at_path(&token, &file_id, &path_pic, &file_name),
+        );
+
+        let mut shortcut_paths = Vec::with_capacity(4);
+        for res in [r1, r2, r3, r4] {
+            match res {
+                Ok(p) => shortcut_paths.push(p),
+                Err(err) => tracing::warn!("Pintasan Google Drive dilewati: {err}"),
+            }
+        }
+
+        Ok(DriveUploadResult {
+            file_id,
+            file_name,
+            web_view_link,
+            primary_path,
+            shortcut_paths,
+        })
+    }
+
+    async fn create_new_media_file(
+        &self,
+        token: &str,
+        parent_folder_id: &str,
+        file_name: &str,
+        mime_type: &str,
+        image_bytes: Vec<u8>,
+    ) -> Result<UploadedFileInternal, String> {
+        let meta_json = json!({
+            "name": file_name,
+            "parents": [parent_folder_id],
+        })
+        .to_string();
+
+        let meta_part = multipart::Part::text(meta_json)
+            .mime_str("application/json; charset=UTF-8")
+            .map_err(|e| format!("Multipart metadata error: {e}"))?;
+
+        let media_part = multipart::Part::bytes(image_bytes)
+            .file_name(file_name.to_string())
+            .mime_str(mime_type)
+            .map_err(|e| format!("Multipart media error: {e}"))?;
+
+        let form = multipart::Form::new()
+            .part("metadata", meta_part)
+            .part("file", media_part);
+
+        let res = self
+            .http
+            .post("https://www.googleapis.com/upload/drive/v3/files")
+            .bearer_auth(token)
+            .query(&[
+                ("uploadType", "multipart"),
+                ("supportsAllDrives", "true"),
+                ("fields", "id,webViewLink"),
+            ])
+            .multipart(form)
+            .send()
+            .await
+            .map_err(|e| format!("Gagal mengunggah file ke Google Drive: {e}"))?;
+
+        if !res.status().is_success() {
+            let status = res.status();
+            let text = res.text().await.unwrap_or_default();
+            return Err(format!("Upload Google Drive ditolak ({status}): {text}"));
+        }
+
+        res.json::<UploadedFileInternal>()
+            .await
+            .map_err(|e| format!("Gagal parse respons upload Google Drive: {e}"))
+    }
+
+    async fn create_shortcut_at_path(
+        &self,
+        token: &str,
+        target_file_id: &str,
+        segments: &[String],
+        shortcut_name: &str,
+    ) -> Result<String, String> {
+        let (folder_id, folder_path) = self.ensure_path(token, segments).await?;
+        self.ensure_shortcut(token, target_file_id, &folder_id, shortcut_name)
+            .await?;
+        Ok(format!("{folder_path}/{shortcut_name}"))
+    }
+
+    /// Unduh binary gambar dari Google Drive untuk proxy pratinjau aman di web HO & TemPad.
+    pub async fn download_file_bytes(&self, file_id: &str) -> Result<(Vec<u8>, String), String> {
+        let clean_id = file_id.trim();
+        if clean_id.is_empty()
+            || !clean_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return Err("Format Google Drive file ID tidak valid.".to_string());
+        }
+
+        let token = self.get_access_token().await?;
+        let res = self
+            .http
+            .get(format!(
+                "https://www.googleapis.com/drive/v3/files/{clean_id}"
+            ))
+            .bearer_auth(&token)
+            .query(&[("alt", "media"), ("supportsAllDrives", "true")])
+            .send()
+            .await
+            .map_err(|e| format!("Gagal mengambil file dari Google Drive: {e}"))?;
+
+        if !res.status().is_success() {
+            let status = res.status();
+            return Err(format!("File bukti tidak ditemukan di Drive ({status})"));
+        }
+
+        let content_type = res
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("image/jpeg")
+            .to_string();
+
+        let bytes = res
+            .bytes()
+            .await
+            .map_err(|e| format!("Gagal membaca isi gambar dari Drive: {e}"))?
+            .to_vec();
+
+        Ok((bytes, content_type))
+    }
+}
+
+#[derive(Deserialize)]
+struct UploadedFileInternal {
+    id: String,
+    #[serde(rename = "webViewLink")]
+    web_view_link: Option<String>,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct ProofAuthRow {
+    pub tanggal: NaiveDate,
+    pub tipe: String,
+    pub shipment: String,
+    pub has_image: bool,
+    pub approved_without_image: bool,
+    pub approved_by: Option<String>,
+    pub drive_file_id: Option<String>,
+    pub drive_file_name: Option<String>,
+    pub drive_web_view_link: Option<String>,
+    pub drive_primary_path: Option<String>,
+    pub drive_shortcut_paths: Value,
+    pub image_size_bytes: Option<i32>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl ProofAuthRow {
+    pub fn key(&self) -> String {
+        format!(
+            "{}|{}|{}",
+            self.tanggal.format("%Y-%m-%d"),
+            self.tipe.trim(),
+            self.shipment.trim()
+        )
+    }
+
+    pub fn to_json(&self) -> Value {
+        let image_proxy_url = self
+            .drive_file_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+            .map(|id| format!("/api/proofs/image/{id}"));
+        let shortcut_paths: Vec<String> = self
+            .drive_shortcut_paths
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        json!({
+            "hasImage": self.has_image,
+            "approvedWithoutImage": self.approved_without_image,
+            "approvedBy": self.approved_by,
+            "driveFileId": self.drive_file_id,
+            "driveFileName": self.drive_file_name,
+            "driveWebViewLink": self.drive_web_view_link,
+            "imageProxyUrl": image_proxy_url,
+            "drivePrimaryPath": self.drive_primary_path,
+            "driveShortcutPaths": shortcut_paths,
+            "imageSizeBytes": self.image_size_bytes,
+            "updatedAt": self.updated_at.to_rfc3339(),
+        })
+    }
+}
+
+/// Membuat tabel `public.ticket_proof_authorizations` secara idempoten saat startup/saat dibutuhkan.
+pub async fn ensure_proof_table(pool: &DbPool) -> Result<(), String> {
+    let ddl = r#"
+        CREATE TABLE IF NOT EXISTS public.ticket_proof_authorizations (
+          id BIGSERIAL PRIMARY KEY,
+          tanggal DATE NOT NULL,
+          tipe TEXT NOT NULL,
+          shipment TEXT NOT NULL,
+          kode_toko TEXT,
+          nama_toko TEXT,
+          cabang TEXT,
+          nama_ac TEXT,
+          nama_am TEXT,
+          pic TEXT,
+          status_pesanan TEXT,
+          kategori_alasan TEXT,
+          has_image BOOLEAN NOT NULL DEFAULT FALSE,
+          approved_without_image BOOLEAN NOT NULL DEFAULT FALSE,
+          approved_by TEXT,
+          drive_file_id TEXT,
+          drive_file_name TEXT,
+          drive_web_view_link TEXT,
+          drive_primary_path TEXT,
+          drive_shortcut_paths JSONB NOT NULL DEFAULT '[]'::jsonb,
+          image_size_bytes INTEGER,
+          actor_role TEXT,
+          actor_name TEXT,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          CONSTRAINT uq_ticket_proof_day_tipe_ship UNIQUE (tanggal, tipe, shipment)
+        )
+    "#;
+    sqlx::query(ddl)
+        .execute(pool)
+        .await
+        .map_err(|e| format!("ensure_proof_table: {e}"))?;
+
+    let _ = sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_ticket_proof_tanggal ON public.ticket_proof_authorizations (tanggal DESC, updated_at DESC)",
+    )
+    .execute(pool)
+    .await;
+
+    Ok(())
+}
+
+/// Ambil map metadata bukti berdasarkan key `YYYY-MM-DD|TIPE|SHIPMENT` untuk daftar tanggal.
+pub async fn fetch_proofs_map(
+    pool: &DbPool,
+    dates: &[NaiveDate],
+) -> HashMap<String, ProofAuthRow> {
+    if dates.is_empty() {
+        return HashMap::new();
+    }
+    let rows = sqlx::query_as::<_, ProofAuthRow>(
+        r#"
+        SELECT
+          tanggal, tipe, shipment, has_image, approved_without_image, approved_by,
+          drive_file_id, drive_file_name, drive_web_view_link, drive_primary_path,
+          drive_shortcut_paths, image_size_bytes, updated_at
+        FROM public.ticket_proof_authorizations
+        WHERE tanggal = ANY($1)
+        "#,
+    )
+    .bind(dates)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+
+    rows.into_iter().map(|r| (r.key(), r)).collect()
+}
+
+/// Decode Base64 / Data URL gambar terkompresi dan validasi magic bytes + batas ukuran (maks 2 MB).
+pub fn decode_and_validate_image(raw: &str) -> Result<(Vec<u8>, &'static str), String> {
+    use base64::Engine as _;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Data gambar kosong.".to_string());
+    }
+
+    let b64_payload = if let Some(idx) = trimmed.find(";base64,") {
+        &trimmed[idx + ";base64,".len()..]
+    } else {
+        trimmed
+    };
+
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64_payload.trim())
+        .map_err(|_| "Format base64 gambar tidak valid.".to_string())?;
+
+    if bytes.is_empty() {
+        return Err("File gambar kosong.".to_string());
+    }
+    if bytes.len() > 2 * 1024 * 1024 {
+        return Err(
+            "Ukuran gambar setelah kompresi melebihi 2 MB. Coba pilih gambar yang lebih kecil."
+                .to_string(),
+        );
+    }
+
+    // Validasi magic bytes asli agar aman dari file non-gambar
+    let mime = if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        "image/jpeg"
+    } else if bytes.len() >= 8
+        && bytes[0] == 0x89
+        && bytes[1] == 0x50
+        && bytes[2] == 0x4E
+        && bytes[3] == 0x47
+    {
+        "image/png"
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else {
+        return Err("Format gambar harus JPG, PNG, atau WEBP yang valid.".to_string());
+    };
+
+    Ok((bytes, mime))
+}
+
+fn format_indo_month_folder(month: u32) -> String {
+    let name = match month {
+        1 => "Januari",
+        2 => "Februari",
+        3 => "Maret",
+        4 => "April",
+        5 => "Mei",
+        6 => "Juni",
+        7 => "Juli",
+        8 => "Agustus",
+        9 => "September",
+        10 => "Oktober",
+        11 => "November",
+        12 => "Desember",
+        _ => "Bulan",
+    };
+    format!("{month:02}_{name}")
+}
+
+fn normalize_status_folder(raw: &str) -> String {
+    let upper = raw.trim().to_uppercase();
+    if upper.contains("REQ BATAL") || upper == "SUDAH BATAL" {
+        "REQ BATAL".to_string()
+    } else if upper.contains("TIDAK BISA POD") || upper == "SUDAH DIKIRIM" {
+        "TIDAK BISA POD".to_string()
+    } else if upper.contains("DC BELUM") {
+        "DC BELUM KIRIM".to_string()
+    } else if upper.contains("AKAN DIKIRIM") {
+        "AKAN DIKIRIM".to_string()
+    } else if upper.contains("SELESAI") {
+        "SELESAI KIRIM".to_string()
+    } else if upper.is_empty() {
+        "UMUM".to_string()
+    } else {
+        sanitize_drive_name(&upper, "UMUM")
+    }
+}
+
+fn sanitize_token(raw: Option<&str>, fallback: &str) -> String {
+    let cleaned: String = raw
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('-');
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.chars().take(48).collect()
+    }
+}
+
+fn sanitize_drive_name(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\'' | '\n' | '\r' | '\t' => ' ',
+            _ => c,
+        })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        fallback.to_string()
+    } else {
+        collapsed.chars().take(80).collect()
+    }
+}
