@@ -725,18 +725,96 @@ pub struct LookupStoresQuery {
     pub cabang: Option<String>,
 }
 
-/// GET /api/lookup/stores
+#[derive(FromRow)]
+struct PublicStoreSuggestionRow {
+    kode_toko: String,
+    nama_toko: String,
+    cabang: Option<String>,
+    tipe_toko: Option<String>,
+    nama_ac: Option<String>,
+    nama_am: Option<String>,
+}
+
+/// GET /api/lookup/stores (RAM <0.3ms + fallback SQL bila RAM masih warmup)
 pub async fn lookup_stores(
     State(state): State<AppState>,
     Query(q): Query<LookupStoresQuery>,
 ) -> Json<Value> {
-    let raw_q = q.q.as_deref().unwrap_or("");
-    let cache = state.cache.read().await;
-    let stores: Vec<Value> = cache
-        .search_stores(raw_q, q.cabang.as_deref(), 12)
+    let raw_q = q.q.as_deref().unwrap_or("").trim();
+    if raw_q.is_empty() {
+        return Json(json!({ "ok": true, "stores": [] }));
+    }
+
+    let (ram_empty, ram_matches): (bool, Vec<Value>) = {
+        let cache = state.cache.read().await;
+        let is_empty = cache.stores.is_empty();
+        let list = cache
+            .search_stores(raw_q, q.cabang.as_deref(), 15)
+            .into_iter()
+            .map(|s| {
+                json!({
+                    "kode_toko": s.kode_toko,
+                    "nama_toko": s.nama_toko,
+                    "cabang": s.cabang,
+                    "tipe_toko": s.tipe_toko,
+                    "nama_ac": s.nama_ac,
+                    "nama_am": s.nama_am,
+                })
+            })
+            .collect();
+        (is_empty, list)
+    };
+
+    if !ram_empty {
+        return Json(json!({ "ok": true, "stores": ram_matches }));
+    }
+
+    // Fallback SQL cepat jika MasterCache masih warmup
+    let prefix_pat = format!("{}%", raw_q.to_uppercase());
+    let contain_pat = format!("%{}%", raw_q.to_lowercase());
+    let cab_opt = q
+        .cabang
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_uppercase());
+
+    let sql_rows = if let Some(cab) = cab_opt {
+        sqlx::query_as::<_, PublicStoreSuggestionRow>(
+            r#"
+            SELECT kode_toko, nama_toko, cabang, tipe_toko, nama_ac, nama_am
+            FROM public.master_toko
+            WHERE UPPER(TRIM(COALESCE(cabang, ''))) = $3
+              AND (UPPER(kode_toko) LIKE $1 OR LOWER(nama_toko) LIKE $2)
+            ORDER BY CASE WHEN UPPER(kode_toko) LIKE $1 THEN 0 ELSE 1 END, kode_toko ASC
+            LIMIT 15
+            "#,
+        )
+        .bind(&prefix_pat)
+        .bind(&contain_pat)
+        .bind(&cab)
+        .fetch_all(&state.pool)
+        .await
+    } else {
+        sqlx::query_as::<_, PublicStoreSuggestionRow>(
+            r#"
+            SELECT kode_toko, nama_toko, cabang, tipe_toko, nama_ac, nama_am
+            FROM public.master_toko
+            WHERE UPPER(kode_toko) LIKE $1 OR LOWER(nama_toko) LIKE $2
+            ORDER BY CASE WHEN UPPER(kode_toko) LIKE $1 THEN 0 ELSE 1 END, kode_toko ASC
+            LIMIT 15
+            "#,
+        )
+        .bind(&prefix_pat)
+        .bind(&contain_pat)
+        .fetch_all(&state.pool)
+        .await
+    };
+
+    let stores: Vec<Value> = sql_rows
+        .unwrap_or_default()
         .into_iter()
         .map(|s| {
-            // Kolom publik aman saja (tanpa no_toko/no_ac/no_am)
             json!({
                 "kode_toko": s.kode_toko,
                 "nama_toko": s.nama_toko,
@@ -756,28 +834,111 @@ pub struct LookupSupervisorsQuery {
     pub q: Option<String>,
     pub cabang: Option<String>,
     pub role: Option<String>,
+    pub all: Option<String>,
 }
 
-/// GET /api/lookup/supervisors — dari indeks RAM pre-agregasi (<0.1ms, bebas limit 1500!)
+#[derive(FromRow)]
+struct SqlSupListRow {
+    nama: String,
+    cabang: Option<String>,
+    store_count: i64,
+}
+
+/// GET /api/lookup/supervisors — dari indeks RAM pre-agregasi (<0.1ms) + support ?all=1 & SQL fallback
 pub async fn lookup_supervisors(
     State(state): State<AppState>,
     Query(q): Query<LookupSupervisorsQuery>,
 ) -> Json<Value> {
-    let raw_q = q.q.as_deref().unwrap_or("");
+    let raw_q = q.q.as_deref().unwrap_or("").trim();
+    let allow_all = q.all.as_deref() == Some("1");
     let role_filter = match q.role.as_deref().map(|s| s.trim().to_uppercase()).as_deref() {
         Some("AC") => "AC",
         Some("AM") => "AM",
         _ => "ALL",
     };
 
-    let cache = state.cache.read().await;
-    let supervisors: Vec<Value> = cache
-        .search_supervisors(raw_q, q.cabang.as_deref(), role_filter, 20)
-        .into_iter()
-        .map(|s| json!(s))
-        .collect();
+    let (ram_empty, ram_matches): (bool, Vec<Value>) = {
+        let cache = state.cache.read().await;
+        let is_empty = cache.supervisors.is_empty();
+        let limit = if allow_all { 3000 } else { 25 };
+        let list = cache
+            .search_supervisors(raw_q, q.cabang.as_deref(), role_filter, limit, allow_all)
+            .into_iter()
+            .map(|s| json!(s))
+            .collect();
+        (is_empty, list)
+    };
 
-    Json(json!({ "ok": true, "supervisors": supervisors }))
+    if !ram_empty {
+        return Json(json!({ "ok": true, "supervisors": ram_matches }));
+    }
+
+    // Fallback SQL jika RAM MasterCache masih warmup
+    if !allow_all && raw_q.is_empty() && q.cabang.as_deref().map(str::trim).unwrap_or("").is_empty() {
+        return Json(json!({ "ok": true, "supervisors": [] }));
+    }
+
+    let like_pat = format!("%{}%", raw_q.to_lowercase());
+    let mut list: Vec<Value> = Vec::new();
+    let limit = if allow_all { 2000_i64 } else { 25_i64 };
+
+    if role_filter != "AM" {
+        if let Ok(rows) = sqlx::query_as::<_, SqlSupListRow>(
+            r#"
+            SELECT TRIM(nama_ac) AS nama, COALESCE(NULLIF(TRIM(cabang), ''), '-') AS cabang, COUNT(*)::BIGINT AS store_count
+            FROM public.master_toko
+            WHERE nama_ac IS NOT NULL AND TRIM(nama_ac) <> ''
+              AND ($1 = '%%' OR LOWER(nama_ac) LIKE $1)
+            GROUP BY TRIM(nama_ac), COALESCE(NULLIF(TRIM(cabang), ''), '-')
+            ORDER BY TRIM(nama_ac) ASC
+            LIMIT $2
+            "#,
+        )
+        .bind(&like_pat)
+        .bind(limit)
+        .fetch_all(&state.pool)
+        .await
+        {
+            for r in rows {
+                list.push(json!({
+                    "role": "AC",
+                    "nama": r.nama,
+                    "cabang": r.cabang.unwrap_or_else(|| "-".to_string()),
+                    "store_count": r.store_count,
+                }));
+            }
+        }
+    }
+
+    if role_filter != "AC" {
+        if let Ok(rows) = sqlx::query_as::<_, SqlSupListRow>(
+            r#"
+            SELECT TRIM(nama_am) AS nama, COALESCE(NULLIF(TRIM(cabang), ''), '-') AS cabang, COUNT(*)::BIGINT AS store_count
+            FROM public.master_toko
+            WHERE nama_am IS NOT NULL AND TRIM(nama_am) <> ''
+              AND ($1 = '%%' OR LOWER(nama_am) LIKE $1)
+            GROUP BY TRIM(nama_am), COALESCE(NULLIF(TRIM(cabang), ''), '-')
+            ORDER BY TRIM(nama_am) ASC
+            LIMIT $2
+            "#,
+        )
+        .bind(&like_pat)
+        .bind(limit)
+        .fetch_all(&state.pool)
+        .await
+        {
+            for r in rows {
+                list.push(json!({
+                    "role": "AM",
+                    "nama": r.nama,
+                    "cabang": r.cabang.unwrap_or_else(|| "-".to_string()),
+                    "store_count": r.store_count,
+                }));
+            }
+        }
+    }
+
+    Json(json!({ "ok": true, "supervisors": list }))
 }
 
 // ============================================================================

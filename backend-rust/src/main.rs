@@ -161,37 +161,51 @@ async fn main() {
             }
         };
 
-    // Background task 1: Muat master_toko (21k+) & refresh periodik MasterCache
+    // Background task 1: Muat master_toko (21k+) & refresh periodik MasterCache (retry cepat 5s bila gagal)
     {
         let pool_bg = pool.clone();
         let cache_bg = cache.clone();
         let tickets_bg = tickets.clone();
         let interval_secs = config.cache_refresh_seconds;
         tokio::spawn(async move {
-            let init_res = if core_ready {
-                tokio::time::timeout(Duration::from_secs(45), cache_bg.refresh_stores(&pool_bg))
-                    .await
-            } else {
-                tokio::time::timeout(Duration::from_secs(45), cache_bg.refresh_all(&pool_bg)).await
-            };
+            for attempt in 1..=6 {
+                let init_res = if core_ready {
+                    tokio::time::timeout(Duration::from_secs(90), cache_bg.refresh_stores(&pool_bg))
+                        .await
+                } else {
+                    tokio::time::timeout(Duration::from_secs(90), cache_bg.refresh_all(&pool_bg))
+                        .await
+                };
 
-            match init_res {
-                Ok(Ok(())) => {
-                    tickets_bg.mark_db_healthy(true, None).await;
-                    let g = cache_bg.read().await;
-                    tracing::info!(
-                        users = g.users.len(),
-                        branches = g.branches.len(),
-                        dropdowns = g.dropdowns.len(),
-                        stores = g.stores.len(),
-                        supervisors = g.supervisors.len(),
-                        "RAM MasterCache penuh siap"
-                    );
+                match init_res {
+                    Ok(Ok(())) => {
+                        tickets_bg.mark_db_healthy(true, None).await;
+                        let g = cache_bg.read().await;
+                        let stores_loaded = !g.stores.is_empty();
+                        tracing::info!(
+                            attempt,
+                            users = g.users.len(),
+                            branches = g.branches.len(),
+                            dropdowns = g.dropdowns.len(),
+                            stores = g.stores.len(),
+                            supervisors = g.supervisors.len(),
+                            "RAM MasterCache penuh siap"
+                        );
+                        if stores_loaded {
+                            break;
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        tracing::warn!(attempt, "Gagal memuat MasterCache awal: {err}");
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            attempt,
+                            "Timeout memuat MasterCache awal (>90s), akan dicoba ulang..."
+                        );
+                    }
                 }
-                Ok(Err(err)) => tracing::warn!("Gagal memuat MasterCache awal: {err}"),
-                Err(_) => tracing::warn!(
-                    "Timeout memuat MasterCache awal (>45s), akan dicoba ulang di background"
-                ),
+                tokio::time::sleep(Duration::from_secs(5)).await;
             }
 
             let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));

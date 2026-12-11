@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import {
   ArrowRight,
@@ -13,11 +13,16 @@ import {
   Loader2,
   Search,
   Smartphone,
+  Sparkles,
   Store,
   Trash2,
   X,
 } from "lucide-react";
-import { clearDeviceCacheByPrefix } from "@/lib/device-cache";
+import {
+  clearDeviceCacheByPrefix,
+  readDeviceCache,
+  writeDeviceCache,
+} from "@/lib/device-cache";
 import {
   buildFullDirectUrl,
   buildSupervisorDirectPath,
@@ -52,6 +57,10 @@ interface BranchOption {
   region: string | null;
 }
 
+const SUP_INDEX_CACHE_KEY = "tempad:lookup:supervisors_all_v1";
+const SUP_INDEX_TTL_MS = 15 * 60 * 1000;
+const BRANCH_CACHE_KEY = "tempad:lookup:branches_v1";
+
 function getWibGreeting(): string {
   try {
     const h = Number(
@@ -76,6 +85,34 @@ function ensureTrailingSlash(path: string): string {
   return `${path}/`;
 }
 
+function filterStoresLocally(
+  pool: StoreSuggestion[],
+  query: string
+): StoreSuggestion[] {
+  const clean = query.trim();
+  if (!clean) return [];
+  const lower = clean.toLowerCase();
+  const upper = clean.toUpperCase();
+  const codeOnly = clean.length === 1;
+  const out: Array<[number, StoreSuggestion]> = [];
+
+  for (const s of pool) {
+    const codeU = s.kode_toko.toUpperCase();
+    if (codeU === upper) {
+      out.push([0, s]);
+    } else if (codeU.startsWith(upper)) {
+      out.push([1, s]);
+    } else if (
+      !codeOnly &&
+      (codeU.includes(upper) || s.nama_toko.toLowerCase().includes(lower))
+    ) {
+      out.push([2, s]);
+    }
+  }
+  out.sort((a, b) => a[0] - b[0] || a[1].kode_toko.localeCompare(b[1].kode_toko));
+  return out.slice(0, 15).map((x) => x[1]);
+}
+
 export function RoleEntrySelector() {
   const searchParams = useSearchParams();
   const prefillToko = searchParams.get("toko")?.trim().toUpperCase() || "";
@@ -93,13 +130,15 @@ export function RoleEntrySelector() {
   const [recentList, setRecentList] = useState<RecentSelection[]>([]);
   const [greeting, setGreeting] = useState("Selamat Datang");
 
-  // State pencarian Anak Toko
+  // Pencarian Anak Toko (instant client-side query cache + 40ms network fetch)
   const [storeQuery, setStoreQuery] = useState(prefillToko);
   const [storeResults, setStoreResults] = useState<StoreSuggestion[]>([]);
   const [loadingStores, setLoadingStores] = useState(false);
+  const storeSearchCacheRef = useRef<Map<string, StoreSuggestion[]>>(new Map());
 
-  // State pencarian AC / AM
+  // Pencarian AC / AM (100% instan dari indeks AC/AM di memori + cache 15 menit)
   const [branches, setBranches] = useState<BranchOption[]>([]);
+  const [allSupervisors, setAllSupervisors] = useState<SupervisorSuggestion[]>([]);
   const [selectedCabang, setSelectedCabang] = useState("");
   const [supervisorRoleFilter, setSupervisorRoleFilter] = useState<
     "ALL" | "AC" | "AM"
@@ -119,11 +158,52 @@ export function RoleEntrySelector() {
     const id = setTimeout(() => {
       setRecentList(readRecentSelections());
       setGreeting(getWibGreeting());
+
+      // Preload indeks AC/AM & cabang sejak awal halaman terbuka agar saran langsung 0ms!
+      const cachedBranches = readDeviceCache<BranchOption[]>(
+        BRANCH_CACHE_KEY,
+        SUP_INDEX_TTL_MS
+      );
+      if (cachedBranches?.length) setBranches(cachedBranches);
+
+      const cachedSups = readDeviceCache<SupervisorSuggestion[]>(
+        SUP_INDEX_CACHE_KEY,
+        SUP_INDEX_TTL_MS
+      );
+      if (cachedSups?.length) setAllSupervisors(cachedSups);
     }, 0);
     return () => clearTimeout(id);
   }, []);
 
-  // Auto-redirect jika sesi masih aktif (kecuali sedang ganti akun atau dari fallback pencarian)
+  // Refresh background indeks AC/AM & cabang di awal
+  useEffect(() => {
+    let active = true;
+    fetch("/api/lookup/branches")
+      .then((r) => r.json())
+      .then((d) => {
+        if (active && d?.ok && Array.isArray(d.branches) && d.branches.length > 0) {
+          setBranches(d.branches);
+          writeDeviceCache(BRANCH_CACHE_KEY, d.branches);
+        }
+      })
+      .catch(() => {});
+
+    fetch("/api/lookup/supervisors?all=1")
+      .then((r) => r.json())
+      .then((d) => {
+        if (active && d?.ok && Array.isArray(d.supervisors) && d.supervisors.length > 0) {
+          setAllSupervisors(d.supervisors);
+          writeDeviceCache(SUP_INDEX_CACHE_KEY, d.supervisors);
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Auto-redirect jika sesi masih aktif
   useEffect(() => {
     if (isGantiMode || prefillToko || prefillQuery || prefillMode) return;
     let cancelled = false;
@@ -140,26 +220,31 @@ export function RoleEntrySelector() {
     };
   }, [isGantiMode, prefillToko, prefillQuery, prefillMode]);
 
-  useEffect(() => {
-    if (mode !== "AC_AM" || branches.length > 0) return;
-    let active = true;
-    fetch("/api/lookup/branches")
-      .then((res) => res.json())
-      .then((data) => {
-        if (active && data.ok && Array.isArray(data.branches)) {
-          setBranches(data.branches);
-        }
-      })
-      .catch(() => {});
-    return () => {
-      active = false;
-    };
-  }, [mode, branches.length]);
-
+  // Rekomendasi Toko super cepat (mulai 1 karakter, client cache 0ms + 40ms fetch)
   useEffect(() => {
     if (mode !== "TOKO") return;
     const trimmed = storeQuery.trim();
-    if (trimmed.length < 2) return;
+    if (!trimmed) return;
+
+    const normKey = trimmed.toUpperCase();
+    const exactCached = storeSearchCacheRef.current.get(normKey);
+    if (exactCached) {
+      const id = setTimeout(() => {
+        setStoreResults(exactCached);
+        setLoadingStores(false);
+      }, 0);
+      return () => clearTimeout(id);
+    }
+
+    // Cek prefix cache yang sudah ada agar hasil langsung muncul 0ms sambil tunggu server
+    for (let len = normKey.length - 1; len >= 1; len--) {
+      const prefixCached = storeSearchCacheRef.current.get(normKey.slice(0, len));
+      if (prefixCached && prefixCached.length < 15) {
+        const refined = filterStoresLocally(prefixCached, trimmed);
+        setTimeout(() => setStoreResults(refined), 0);
+        break;
+      }
+    }
 
     const controller = new AbortController();
     const timer = setTimeout(async () => {
@@ -172,7 +257,11 @@ export function RoleEntrySelector() {
         );
         const data = await res.json();
         if (data.ok) {
-          setStoreResults(data.stores ?? []);
+          const list = (data.stores ?? []) as StoreSuggestion[];
+          if (list.length > 0) {
+            storeSearchCacheRef.current.set(normKey, list);
+          }
+          setStoreResults(list);
         } else {
           setErrorMsg(data.error || "Gagal mencari toko.");
         }
@@ -183,7 +272,7 @@ export function RoleEntrySelector() {
       } finally {
         setLoadingStores(false);
       }
-    }, 180);
+    }, 45);
 
     return () => {
       clearTimeout(timer);
@@ -191,10 +280,42 @@ export function RoleEntrySelector() {
     };
   }, [mode, storeQuery]);
 
+  // Filter 0ms di memori jika indeks semua AC/AM sudah termuat!
+  const instantSupervisors = useMemo(() => {
+    if (mode !== "AC_AM" || allSupervisors.length === 0) return null;
+    const needle = supervisorQuery.trim().toLowerCase();
+    if (!selectedCabang && needle.length === 0) return [];
+
+    const filtered = allSupervisors.filter((s) => {
+      if (supervisorRoleFilter !== "ALL" && s.role !== supervisorRoleFilter) {
+        return false;
+      }
+      if (selectedCabang && s.cabang.toUpperCase() !== selectedCabang.toUpperCase()) {
+        return false;
+      }
+      if (needle && !s.nama.toLowerCase().includes(needle)) {
+        return false;
+      }
+      return true;
+    });
+
+    filtered.sort((a, b) => {
+      if (needle) {
+        const aStarts = a.nama.toLowerCase().startsWith(needle) ? 0 : 1;
+        const bStarts = b.nama.toLowerCase().startsWith(needle) ? 0 : 1;
+        if (aStarts !== bStarts) return aStarts - bStarts;
+      }
+      return a.role.localeCompare(b.role) || a.nama.localeCompare(b.nama);
+    });
+
+    return filtered.slice(0, 25);
+  }, [mode, allSupervisors, supervisorQuery, selectedCabang, supervisorRoleFilter]);
+
+  // Fallback query ke API jika indeks lokal belum termuat (mis. cold-start awal)
   useEffect(() => {
-    if (mode !== "AC_AM") return;
+    if (mode !== "AC_AM" || instantSupervisors !== null) return;
     const trimmed = supervisorQuery.trim();
-    if (!selectedCabang && trimmed.length < 2) return;
+    if (!selectedCabang && trimmed.length === 0) return;
 
     const controller = new AbortController();
     const timer = setTimeout(async () => {
@@ -224,13 +345,15 @@ export function RoleEntrySelector() {
       } finally {
         setLoadingSupervisors(false);
       }
-    }, 180);
+    }, 50);
 
     return () => {
       clearTimeout(timer);
       controller.abort();
     };
-  }, [mode, supervisorQuery, selectedCabang, supervisorRoleFilter]);
+  }, [mode, instantSupervisors, supervisorQuery, selectedCabang, supervisorRoleFilter]);
+
+  const displayedSupervisors = instantSupervisors ?? supervisorResults;
 
   function showError(msg: string) {
     setErrorMsg(msg);
@@ -241,7 +364,7 @@ export function RoleEntrySelector() {
 
   function handleStoreQueryChange(value: string) {
     setStoreQuery(value);
-    if (value.trim().length < 2) {
+    if (!value.trim()) {
       setStoreResults([]);
       setLoadingStores(false);
     }
@@ -249,7 +372,7 @@ export function RoleEntrySelector() {
 
   function handleSupervisorQueryChange(value: string) {
     setSupervisorQuery(value);
-    if (!selectedCabang && value.trim().length < 2) {
+    if (!selectedCabang && !value.trim()) {
       setSupervisorResults([]);
       setLoadingSupervisors(false);
     }
@@ -257,7 +380,7 @@ export function RoleEntrySelector() {
 
   function handleCabangChange(value: string) {
     setSelectedCabang(value);
-    if (!value && supervisorQuery.trim().length < 2) {
+    if (!value && !supervisorQuery.trim()) {
       setSupervisorResults([]);
       setLoadingSupervisors(false);
     }
@@ -368,10 +491,7 @@ export function RoleEntrySelector() {
       void enterAsToko({ kode_toko: item.kode_toko }, busyKey);
       return;
     }
-    if (
-      (item.type === "AC" || item.type === "AM") &&
-      item.supervisor_name
-    ) {
+    if ((item.type === "AC" || item.type === "AM") && item.supervisor_name) {
       void enterAsSupervisor(
         {
           role: item.type,
@@ -382,7 +502,6 @@ export function RoleEntrySelector() {
       );
       return;
     }
-    // Fallback terakhir: buka direct path jika ada
     if (item.directPath) {
       setSubmittingKey(busyKey);
       window.location.assign(item.directPath);
@@ -404,7 +523,7 @@ export function RoleEntrySelector() {
         </p>
       </div>
 
-      {/* Error Banner (auto-scroll ke layar bila gagal) */}
+      {/* Error Banner */}
       {errorMsg && (
         <div
           ref={errorBoxRef}
@@ -539,7 +658,7 @@ export function RoleEntrySelector() {
         </button>
       </section>
 
-      {/* Panel Pencarian Toko */}
+      {/* Panel Pencarian & Rekomendasi Toko */}
       {mode === "TOKO" && (
         <section className="rounded-2xl border border-slate-200/90 bg-white p-4 shadow-xs">
           <div className="flex items-center justify-between gap-2">
@@ -564,7 +683,13 @@ export function RoleEntrySelector() {
               type="text"
               value={storeQuery}
               onChange={(e) => handleStoreQueryChange(e.target.value)}
-              placeholder="Ketik kode (misal: 2S77) atau nama toko..."
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && storeResults.length === 1) {
+                  e.preventDefault();
+                  void enterAsToko(storeResults[0]);
+                }
+              }}
+              placeholder="Ketik 1–4 karakter (misal: 1AJX) atau nama..."
               autoFocus
               className="min-h-[48px] w-full rounded-xl border border-slate-300 bg-slate-50/50 py-2.5 pl-10 pr-10 text-base font-semibold text-slate-900 placeholder:text-sm placeholder:font-normal placeholder:text-slate-400 focus:border-[#00529B] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#00529B]/20"
             />
@@ -580,88 +705,100 @@ export function RoleEntrySelector() {
             )}
           </div>
 
-          {loadingStores && (
+          {loadingStores && storeResults.length === 0 && (
             <div className="mt-3 flex items-center gap-2 text-xs font-semibold text-slate-500">
               <Loader2 className="h-4 w-4 animate-spin text-[#00529B]" aria-hidden="true" />
-              <span>Mencari toko...</span>
+              <span>Memuat rekomendasi toko...</span>
             </div>
           )}
 
           {!loadingStores &&
-            storeQuery.trim().length >= 2 &&
+            storeQuery.trim().length >= 1 &&
             storeResults.length === 0 && (
               <p className="mt-3 rounded-xl border border-dashed border-slate-200 bg-slate-50 px-3.5 py-3 text-xs text-slate-600">
                 Toko <strong>&ldquo;{storeQuery.trim()}&rdquo;</strong> tidak
-                ditemukan. Periksa kembali kode toko Anda.
+                ditemukan. Periksa kembali kode 4 karakter toko Anda.
               </p>
             )}
 
-          {!loadingStores && storeResults.length > 0 && (
-            <div className="mt-3 space-y-2">
-              {storeResults.map((store) => {
-                const key = `TOKO:${store.kode_toko}`;
-                const isBusy = submittingKey === key;
-                const directPath = buildTokoDirectPath(store.kode_toko);
-                return (
-                  <div
-                    key={store.kode_toko}
-                    className="flex items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50/60 p-1.5 transition hover:border-[#00529B]/60 hover:bg-blue-50/35"
-                  >
-                    <button
-                      type="button"
-                      disabled={Boolean(submittingKey)}
-                      onClick={() => void enterAsToko(store, key)}
-                      className="flex min-h-[52px] min-w-0 flex-1 items-center justify-between gap-2.5 rounded-lg px-2.5 py-1.5 text-left active:scale-[0.99] disabled:opacity-60"
+          {storeResults.length > 0 && (
+            <div className="mt-3 space-y-1.5">
+              <div className="flex items-center justify-between px-1 text-[11px] font-bold text-slate-400">
+                <span className="inline-flex items-center gap-1">
+                  <Sparkles className="h-3 w-3 text-[#00529B]" aria-hidden="true" />
+                  Rekomendasi Toko ({storeResults.length})
+                </span>
+                {loadingStores && (
+                  <Loader2 className="h-3 w-3 animate-spin text-[#00529B]" aria-hidden="true" />
+                )}
+              </div>
+
+              <div className="max-h-72 space-y-1.5 overflow-y-auto pr-0.5">
+                {storeResults.map((store) => {
+                  const key = `TOKO:${store.kode_toko}`;
+                  const isBusy = submittingKey === key;
+                  const directPath = buildTokoDirectPath(store.kode_toko);
+                  return (
+                    <div
+                      key={store.kode_toko}
+                      className="flex items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50/60 p-1.5 transition hover:border-[#00529B]/60 hover:bg-blue-50/35"
                     >
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-2">
-                          <span className="shrink-0 rounded-md bg-[#00529B] px-2 py-0.5 font-mono text-xs font-extrabold text-white">
-                            {store.kode_toko}
-                          </span>
-                          <p className="truncate text-sm font-bold text-slate-900">
-                            {store.nama_toko}
+                      <button
+                        type="button"
+                        disabled={Boolean(submittingKey)}
+                        onClick={() => void enterAsToko(store, key)}
+                        className="flex min-h-[50px] min-w-0 flex-1 items-center justify-between gap-2.5 rounded-lg px-2.5 py-1.5 text-left active:scale-[0.99] disabled:opacity-60"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-2">
+                            <span className="shrink-0 rounded-md bg-[#00529B] px-2 py-0.5 font-mono text-xs font-extrabold text-white">
+                              {store.kode_toko}
+                            </span>
+                            <p className="truncate text-sm font-bold text-slate-900">
+                              {store.nama_toko}
+                            </p>
+                          </div>
+                          <p className="mt-0.5 truncate text-xs text-slate-500">
+                            {store.cabang || "-"}
+                            {store.nama_ac ? ` • AC: ${store.nama_ac}` : ""}
                           </p>
                         </div>
-                        <p className="mt-0.5 truncate text-xs text-slate-500">
-                          {store.cabang || "-"}
-                          {store.nama_ac ? ` • AC: ${store.nama_ac}` : ""}
-                        </p>
-                      </div>
 
-                      <span className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg bg-[#00529B] px-3 text-xs font-bold text-white">
-                        {isBusy ? (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                        <span className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg bg-[#00529B] px-3 text-xs font-bold text-white">
+                          {isBusy ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                          ) : (
+                            <>
+                              Masuk
+                              <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+                            </>
+                          )}
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => copyDirectLink(key, directPath)}
+                        title={`Salin link khusus ${directPath}`}
+                        aria-label={`Salin link khusus toko ${store.kode_toko}`}
+                        className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-500 hover:border-[#00529B] hover:text-[#00529B]"
+                      >
+                        {copiedLinkKey === key ? (
+                          <Check className="h-4 w-4 text-emerald-600" aria-hidden="true" />
                         ) : (
-                          <>
-                            Masuk
-                            <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
-                          </>
+                          <Link2 className="h-4 w-4" aria-hidden="true" />
                         )}
-                      </span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => copyDirectLink(key, directPath)}
-                      title={`Salin link khusus ${directPath}`}
-                      aria-label={`Salin link khusus toko ${store.kode_toko}`}
-                      className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-500 hover:border-[#00529B] hover:text-[#00529B]"
-                    >
-                      {copiedLinkKey === key ? (
-                        <Check className="h-4 w-4 text-emerald-600" aria-hidden="true" />
-                      ) : (
-                        <Link2 className="h-4 w-4" aria-hidden="true" />
-                      )}
-                    </button>
-                  </div>
-                );
-              })}
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
             </div>
           )}
         </section>
       )}
 
-      {/* Panel Pencarian AC / AM */}
+      {/* Panel Pencarian & Rekomendasi AC / AM (0ms instan di memori!) */}
       {mode === "AC_AM" && (
         <section className="rounded-2xl border border-slate-200/90 bg-white p-4 shadow-xs">
           <div className="flex items-center justify-between gap-2">
@@ -687,6 +824,12 @@ export function RoleEntrySelector() {
                 type="text"
                 value={supervisorQuery}
                 onChange={(e) => handleSupervisorQueryChange(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && displayedSupervisors.length === 1) {
+                    e.preventDefault();
+                    void enterAsSupervisor(displayedSupervisors[0]);
+                  }
+                }}
                 placeholder="Ketik nama AC atau AM..."
                 autoFocus
                 className="min-h-[44px] w-full rounded-xl border border-slate-300 bg-slate-50/50 py-2 pl-10 pr-9 text-sm font-semibold text-slate-900 placeholder:font-normal placeholder:text-slate-400 focus:border-[#107C41] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#107C41]/20"
@@ -747,92 +890,101 @@ export function RoleEntrySelector() {
             ))}
           </div>
 
-          {loadingSupervisors && (
+          {loadingSupervisors && displayedSupervisors.length === 0 && (
             <div className="mt-3 flex items-center gap-2 text-xs font-semibold text-slate-500">
               <Loader2 className="h-4 w-4 animate-spin text-[#107C41]" aria-hidden="true" />
-              <span>Mencari nama AC / AM...</span>
+              <span>Memuat rekomendasi AC / AM...</span>
             </div>
           )}
 
           {!loadingSupervisors &&
-            (selectedCabang || supervisorQuery.trim().length >= 2) &&
-            supervisorResults.length === 0 && (
+            (selectedCabang || supervisorQuery.trim().length >= 1) &&
+            displayedSupervisors.length === 0 && (
               <p className="mt-3 rounded-xl border border-dashed border-slate-200 bg-slate-50 px-3.5 py-3 text-xs text-slate-600">
                 Nama AC/AM tidak ditemukan. Coba kata kunci atau cabang lain.
               </p>
             )}
 
-          {!loadingSupervisors && supervisorResults.length > 0 && (
-            <div className="mt-3 space-y-2">
-              {supervisorResults.map((sup) => {
-                const key = `${sup.role}:${sup.cabang}:${sup.nama}`;
-                const isBusy = submittingKey === key;
-                const directPath = buildSupervisorDirectPath(sup.role, sup.nama);
-                return (
-                  <div
-                    key={key}
-                    className="flex items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50/60 p-1.5 transition hover:border-[#107C41]/60 hover:bg-emerald-50/35"
-                  >
-                    <button
-                      type="button"
-                      disabled={Boolean(submittingKey)}
-                      onClick={() => void enterAsSupervisor(sup, key)}
-                      className="flex min-h-[52px] min-w-0 flex-1 items-center justify-between gap-2.5 rounded-lg px-2.5 py-1.5 text-left active:scale-[0.99] disabled:opacity-60"
+          {displayedSupervisors.length > 0 && (
+            <div className="mt-3 space-y-1.5">
+              <div className="flex items-center justify-between px-1 text-[11px] font-bold text-slate-400">
+                <span className="inline-flex items-center gap-1">
+                  <Sparkles className="h-3 w-3 text-[#107C41]" aria-hidden="true" />
+                  Rekomendasi AC/AM ({displayedSupervisors.length})
+                </span>
+              </div>
+
+              <div className="max-h-72 space-y-1.5 overflow-y-auto pr-0.5">
+                {displayedSupervisors.map((sup) => {
+                  const key = `${sup.role}:${sup.cabang}:${sup.nama}`;
+                  const isBusy = submittingKey === key;
+                  const directPath = buildSupervisorDirectPath(sup.role, sup.nama);
+                  return (
+                    <div
+                      key={key}
+                      className="flex items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50/60 p-1.5 transition hover:border-[#107C41]/60 hover:bg-emerald-50/35"
                     >
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-2">
-                          <span
-                            className={`shrink-0 rounded-md px-2 py-0.5 text-[11px] font-extrabold ${
-                              sup.role === "AC"
-                                ? "bg-blue-100 text-blue-800"
-                                : "bg-amber-100 text-amber-800"
-                            }`}
-                          >
-                            {sup.role}
-                          </span>
-                          <p className="truncate text-sm font-bold text-slate-900">
-                            {sup.nama}
+                      <button
+                        type="button"
+                        disabled={Boolean(submittingKey)}
+                        onClick={() => void enterAsSupervisor(sup, key)}
+                        className="flex min-h-[50px] min-w-0 flex-1 items-center justify-between gap-2.5 rounded-lg px-2.5 py-1.5 text-left active:scale-[0.99] disabled:opacity-60"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-2">
+                            <span
+                              className={`shrink-0 rounded-md px-2 py-0.5 text-[11px] font-extrabold ${
+                                sup.role === "AC"
+                                  ? "bg-blue-100 text-blue-800"
+                                  : "bg-amber-100 text-amber-800"
+                              }`}
+                            >
+                              {sup.role}
+                            </span>
+                            <p className="truncate text-sm font-bold text-slate-900">
+                              {sup.nama}
+                            </p>
+                          </div>
+                          <p className="mt-0.5 truncate text-xs text-slate-500">
+                            {sup.cabang} • {sup.store_count} toko
                           </p>
                         </div>
-                        <p className="mt-0.5 truncate text-xs text-slate-500">
-                          {sup.cabang} • {sup.store_count} toko
-                        </p>
-                      </div>
 
-                      <span className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg bg-[#107C41] px-3 text-xs font-bold text-white">
-                        {isBusy ? (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                        <span className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg bg-[#107C41] px-3 text-xs font-bold text-white">
+                          {isBusy ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                          ) : (
+                            <>
+                              Buka
+                              <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+                            </>
+                          )}
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => copyDirectLink(key, directPath)}
+                        title={`Salin link khusus ${directPath}`}
+                        aria-label={`Salin link khusus ${sup.role} ${sup.nama}`}
+                        className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-500 hover:border-[#107C41] hover:text-[#107C41]"
+                      >
+                        {copiedLinkKey === key ? (
+                          <Check className="h-4 w-4 text-emerald-600" aria-hidden="true" />
                         ) : (
-                          <>
-                            Buka
-                            <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
-                          </>
+                          <Link2 className="h-4 w-4" aria-hidden="true" />
                         )}
-                      </span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => copyDirectLink(key, directPath)}
-                      title={`Salin link khusus ${directPath}`}
-                      aria-label={`Salin link khusus ${sup.role} ${sup.nama}`}
-                      className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-500 hover:border-[#107C41] hover:text-[#107C41]"
-                    >
-                      {copiedLinkKey === key ? (
-                        <Check className="h-4 w-4 text-emerald-600" aria-hidden="true" />
-                      ) : (
-                        <Link2 className="h-4 w-4" aria-hidden="true" />
-                      )}
-                    </button>
-                  </div>
-                );
-              })}
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
             </div>
           )}
         </section>
       )}
 
-      {/* Riwayat Terakhir Dibuka — Diperbaiki & Selalu Responsif Ditekan */}
+      {/* Riwayat Terakhir Dibuka */}
       {recentList.length > 0 && (
         <section className="overflow-hidden rounded-2xl border border-slate-200/90 bg-white shadow-xs">
           <div className="flex items-center justify-between gap-2 border-b border-slate-100 bg-slate-50/80 px-4 py-2.5">

@@ -1,30 +1,35 @@
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
 use futures_core::future::BoxFuture;
 use futures_core::stream::BoxStream;
+use futures_core::Stream;
 use sqlx::{
-    database::Database,
     error::BoxDynError,
-    postgres::{PgPool, PgQueryResult, PgRow, PgStatement, PgTypeInfo},
-    Describe, Either, Error, Execute, Executor, Postgres, Transaction,
+    postgres::{PgArguments, PgPool, PgQueryResult, PgRow, PgStatement, PgTypeInfo},
+    Arguments, Describe, Either, Error, Execute, Executor, Postgres, Transaction,
 };
 
-/// Wrapper `Execute` yang selalu menonaktifkan named prepared statement (`persistent = false`)
-/// agar kompatibel 100% dengan Supabase PgBouncer Transaction Pooler (port 6543).
-pub struct Unprepared<E>(pub E);
+struct ExtractedQuery<'q> {
+    sql: &'q str,
+    args: Option<PgArguments>,
+}
 
-impl<'q, DB: Database, E: Execute<'q, DB>> Execute<'q, DB> for Unprepared<E> {
+impl<'q> Execute<'q, Postgres> for ExtractedQuery<'q> {
     #[inline]
     fn sql(&self) -> &'q str {
-        self.0.sql()
+        self.sql
     }
 
     #[inline]
-    fn statement(&self) -> Option<&DB::Statement<'q>> {
+    fn statement(&self) -> Option<&PgStatement<'q>> {
         None
     }
 
     #[inline]
-    fn take_arguments(&mut self) -> Result<Option<DB::Arguments<'q>>, BoxDynError> {
-        self.0.take_arguments()
+    fn take_arguments(&mut self) -> Result<Option<PgArguments>, BoxDynError> {
+        Ok(self.args.take())
     }
 
     #[inline]
@@ -33,9 +38,42 @@ impl<'q, DB: Database, E: Execute<'q, DB>> Execute<'q, DB> for Unprepared<E> {
     }
 }
 
-/// Pool wrapper yang memaksa semua query memakai `StatementId::UNNAMED`
-/// sehingga tidak pernah memicu error `prepared statement "sqlx_s_1" already exists`
-/// pada Supabase Transaction Pooler.
+struct FutureVecStream<'e, T> {
+    fut: Option<Pin<Box<dyn Future<Output = Result<Vec<T>, Error>> + Send + 'e>>>,
+    items: std::vec::IntoIter<T>,
+    ready: bool,
+}
+
+impl<'e, T: Unpin> Stream for FutureVecStream<'e, T> {
+    type Item = Result<T, Error>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        if !this.ready {
+            if let Some(fut) = this.fut.as_mut() {
+                match fut.as_mut().poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok(vec)) => {
+                        this.fut = None;
+                        this.items = vec.into_iter();
+                        this.ready = true;
+                    }
+                    Poll::Ready(Err(err)) => {
+                        this.fut = None;
+                        this.ready = true;
+                        return Poll::Ready(Some(Err(err)));
+                    }
+                }
+            }
+        }
+        Poll::Ready(this.items.next().map(Ok))
+    }
+}
+
+/// Pool wrapper yang aman 100% di Supabase PgBouncer Transaction Pooler (port 6543):
+/// - Query tanpa parameter memakai Simple Query (`args = None`), 1 RTT & tanpa prepared statement.
+/// - Query berparameter dijalankan di dalam 1 transaksi `BEGIN..COMMIT` agar PgBouncer tidak pernah
+///   menukar koneksi server Postgres di antara `Parse(UNNAMED)` dan `Bind(UNNAMED)`.
 #[derive(Clone, Debug)]
 pub struct DbPool(pub PgPool);
 
@@ -54,24 +92,99 @@ impl<'c> Executor<'c> for &'c DbPool {
 
     fn fetch_many<'e, 'q: 'e, E>(
         self,
-        query: E,
+        mut query: E,
     ) -> BoxStream<'e, Result<Either<PgQueryResult, PgRow>, Error>>
     where
         'c: 'e,
         E: 'q + Execute<'q, Self::Database>,
     {
-        (&self.0).fetch_many(Unprepared(query))
+        let sql = query.sql();
+        let args_res = match query.take_arguments() {
+            Ok(Some(args)) if args.len() > 0 => Ok(Some(args)),
+            Ok(_) => Ok(None),
+            Err(e) => Err(Error::Encode(e)),
+        };
+
+        match args_res {
+            Ok(None) => (&self.0).fetch_many(ExtractedQuery { sql, args: None }),
+            Ok(Some(args)) => {
+                let pool = self.0.clone();
+                let fut: Pin<Box<dyn Future<Output = Result<Vec<Either<PgQueryResult, PgRow>>, Error>> + Send + 'e>> =
+                    Box::pin(async move {
+                        let mut tx = pool.begin().await?;
+                        let res = (&mut *tx)
+                            .fetch_all(ExtractedQuery {
+                                sql,
+                                args: Some(args),
+                            })
+                            .await;
+                        match res {
+                            Ok(rows) => {
+                                tx.commit().await?;
+                                Ok(rows.into_iter().map(Either::Right).collect())
+                            }
+                            Err(err) => {
+                                let _ = tx.rollback().await;
+                                Err(err)
+                            }
+                        }
+                    });
+                Box::pin(FutureVecStream {
+                    fut: Some(fut),
+                    items: Vec::new().into_iter(),
+                    ready: false,
+                })
+            }
+            Err(err) => {
+                let fut: Pin<Box<dyn Future<Output = Result<Vec<Either<PgQueryResult, PgRow>>, Error>> + Send + 'e>> =
+                    Box::pin(async move { Err(err) });
+                Box::pin(FutureVecStream {
+                    fut: Some(fut),
+                    items: Vec::new().into_iter(),
+                    ready: false,
+                })
+            }
+        }
     }
 
     fn fetch_optional<'e, 'q: 'e, E>(
         self,
-        query: E,
+        mut query: E,
     ) -> BoxFuture<'e, Result<Option<PgRow>, Error>>
     where
         'c: 'e,
         E: 'q + Execute<'q, Self::Database>,
     {
-        (&self.0).fetch_optional(Unprepared(query))
+        let sql = query.sql();
+        let args_res = match query.take_arguments() {
+            Ok(Some(args)) if args.len() > 0 => Ok(Some(args)),
+            Ok(_) => Ok(None),
+            Err(e) => Err(Error::Encode(e)),
+        };
+
+        match args_res {
+            Ok(None) => (&self.0).fetch_optional(ExtractedQuery { sql, args: None }),
+            Ok(Some(args)) => Box::pin(async move {
+                let mut tx = self.0.begin().await?;
+                let res = (&mut *tx)
+                    .fetch_optional(ExtractedQuery {
+                        sql,
+                        args: Some(args),
+                    })
+                    .await;
+                match res {
+                    Ok(opt) => {
+                        tx.commit().await?;
+                        Ok(opt)
+                    }
+                    Err(err) => {
+                        let _ = tx.rollback().await;
+                        Err(err)
+                    }
+                }
+            }),
+            Err(err) => Box::pin(async move { Err(err) }),
+        }
     }
 
     fn prepare_with<'e, 'q: 'e>(
@@ -88,7 +201,7 @@ impl<'c> Executor<'c> for &'c DbPool {
     fn describe<'e, 'q: 'e>(
         self,
         sql: &'q str,
-    ) -> BoxFuture<'e, Result<Describe<Postgres>, Error>>
+    ) -> BoxFuture<'e, Result<Describe<Self::Database>, Error>>
     where
         'c: 'e,
     {

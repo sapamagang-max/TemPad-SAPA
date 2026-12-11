@@ -232,13 +232,15 @@ impl MasterCacheData {
         })
     }
 
-    /// Pencarian instan (<0.5ms) di 21.964+ toko langsung dari RAM
+    /// Pencarian instan (<0.5ms) di 21.964+ toko langsung dari RAM (mulai 1 karakter untuk kode toko)
     pub fn search_stores(&self, query: &str, cabang: Option<&str>, limit: usize) -> Vec<&MasterTokoRow> {
-        let needle = query.trim().to_lowercase();
-        let needle_upper = query.trim().to_uppercase();
-        if needle.len() < 2 {
+        let trimmed = query.trim();
+        let needle = trimmed.to_lowercase();
+        let needle_upper = trimmed.to_uppercase();
+        if needle.is_empty() {
             return Vec::new();
         }
+        let single_char_code_only = needle.len() == 1;
         let cabang_upper = cabang
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -258,8 +260,9 @@ impl MasterCacheData {
                 matches.push((0, store));
             } else if code_upper.starts_with(&needle_upper) {
                 matches.push((1, store));
-            } else if code_upper.contains(&needle_upper)
-                || store.nama_toko.to_lowercase().contains(&needle)
+            } else if !single_char_code_only
+                && (code_upper.contains(&needle_upper)
+                    || store.nama_toko.to_lowercase().contains(&needle))
             {
                 matches.push((2, store));
             }
@@ -276,10 +279,11 @@ impl MasterCacheData {
         cabang: Option<&str>,
         role_filter: &str,
         limit: usize,
+        allow_all: bool,
     ) -> Vec<&SupervisorEntry> {
         let needle = query.trim().to_lowercase();
         let cabang_clean = cabang.map(str::trim).filter(|s| !s.is_empty());
-        if cabang_clean.is_none() && needle.len() < 2 {
+        if !allow_all && cabang_clean.is_none() && needle.is_empty() {
             return Vec::new();
         }
 

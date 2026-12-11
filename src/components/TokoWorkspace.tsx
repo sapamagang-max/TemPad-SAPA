@@ -16,7 +16,6 @@ import {
   Search,
   Send,
   UserCheck,
-  X,
 } from "lucide-react";
 import type {
   DropdownOptionsMap,
@@ -164,11 +163,9 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
   );
   const [editingProfile, setEditingProfile] = useState(true);
 
-  // Draft lokal per order & bottom-sheet reason picker
+  // Draft lokal per order & inline dropdown picker (tidak menutupi layar HP)
   const [drafts, setDrafts] = useState<Record<number, OrderEditDraft>>({});
-  const [pickerTicket, setPickerTicket] = useState<MonitoringTicket | null>(
-    null
-  );
+  const [openPickerId, setOpenPickerId] = useState<number | null>(null);
   const [pickerSearch, setPickerSearch] = useState("");
   const [copiedId, setCopiedId] = useState<number | null>(null);
 
@@ -176,20 +173,25 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
   const motorTouchedRef = useRef<boolean>(false);
   const profileCollapsedInitRef = useRef<boolean>(false);
 
-  // Close bottom sheet on Escape & lock scroll while open
+  // Tutup inline dropdown saat klik di luar kartu atau tekan Esc (tanpa kunci scroll layar)
   useEffect(() => {
-    if (!pickerTicket) return;
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
-    function handleEsc(e: KeyboardEvent) {
-      if (e.key === "Escape") setPickerTicket(null);
+    if (openPickerId === null) return;
+    function handleOutside(e: MouseEvent) {
+      const target = e.target as HTMLElement | null;
+      if (!target?.closest(`[data-order-picker="${openPickerId}"]`)) {
+        setOpenPickerId(null);
+      }
     }
+    function handleEsc(e: KeyboardEvent) {
+      if (e.key === "Escape") setOpenPickerId(null);
+    }
+    document.addEventListener("mousedown", handleOutside);
     document.addEventListener("keydown", handleEsc);
     return () => {
-      document.body.style.overflow = prevOverflow;
+      document.removeEventListener("mousedown", handleOutside);
       document.removeEventListener("keydown", handleEsc);
     };
-  }, [pickerTicket]);
+  }, [openPickerId]);
 
   useEffect(() => {
     const syncId = setTimeout(() => {
@@ -732,22 +734,9 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
     namaPejabat.trim() && jumlahPersonil.trim() !== ""
   );
 
-  const pickerChoices = useMemo(() => {
-    if (!pickerTicket) return [];
-    const draft = drafts[pickerTicket.id];
-    const currentCat = draft?.category ?? pickerTicket.grouping?.trim() ?? "";
-    const base =
-      currentCat && !groupingOptions.includes(currentCat)
-        ? [currentCat, ...groupingOptions]
-        : groupingOptions;
-    const q = pickerSearch.trim().toLowerCase();
-    if (!q) return base;
-    return base.filter((c) => c.toLowerCase().includes(q));
-  }, [pickerTicket, drafts, groupingOptions, pickerSearch]);
-
-  function openReasonSheet(ticket: MonitoringTicket) {
+  function toggleOrderDropdown(ticketId: number) {
     setPickerSearch("");
-    setPickerTicket(ticket);
+    setOpenPickerId((prev) => (prev === ticketId ? null : ticketId));
   }
 
   return (
@@ -1184,9 +1173,21 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
               const compactSla = formatCompactSla(ticket.sla);
               const displayJam = formatJamColon(ticket.last_jam ?? ticket.jam);
 
+              const isDropdownOpen = openPickerId === ticket.id;
+              const baseChoices =
+                activeCategory && !groupingOptions.includes(activeCategory)
+                  ? [activeCategory, ...groupingOptions]
+                  : groupingOptions;
+              const dropdownChoices = pickerSearch.trim()
+                ? baseChoices.filter((c) =>
+                    c.toLowerCase().includes(pickerSearch.trim().toLowerCase())
+                  )
+                : baseChoices;
+
               return (
                 <article
                   key={ticket.id}
+                  data-order-picker={ticket.id}
                   className={`space-y-2.5 rounded-2xl border p-3.5 shadow-2xs transition-colors ${
                     hasLocalFill
                       ? "border-[#00529B] bg-blue-50/30"
@@ -1246,24 +1247,111 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
                     </span>
                   </div>
 
-                  {/* Row 3: Thumb-friendly Reason Selector Button */}
-                  <button
-                    type="button"
-                    onClick={() => openReasonSheet(ticket)}
-                    className={`flex min-h-[46px] w-full items-center justify-between gap-2 rounded-xl border px-3.5 py-2 text-left text-sm transition active:scale-[0.99] ${
-                      activeCategory
-                        ? "border-[#00529B]/40 bg-[#00529B]/[0.06] font-bold text-slate-900"
-                        : "border-slate-300 bg-slate-50 font-semibold text-slate-500"
-                    }`}
-                  >
-                    <span className="truncate">
-                      {activeCategory || "Pilih alasan keterlambatan..."}
-                    </span>
-                    <ChevronDown
-                      className="h-4 w-4 shrink-0 text-slate-400"
-                      aria-hidden="true"
-                    />
-                  </button>
+                  {/* Row 3: Modern Inline Reason Dropdown (Tanpa Menutup Layar HP) */}
+                  <div className="space-y-2">
+                    <button
+                      type="button"
+                      onClick={() => toggleOrderDropdown(ticket.id)}
+                      aria-expanded={isDropdownOpen}
+                      className={`flex min-h-[46px] w-full items-center justify-between gap-2 rounded-xl border px-3.5 py-2 text-left text-sm transition active:scale-[0.99] ${
+                        isDropdownOpen
+                          ? "border-[#00529B] bg-white ring-2 ring-[#00529B]/20 font-bold text-slate-900"
+                          : activeCategory
+                            ? "border-[#00529B]/40 bg-[#00529B]/[0.06] font-bold text-slate-900"
+                            : "border-slate-300 bg-slate-50 font-semibold text-slate-500 hover:bg-white"
+                      }`}
+                    >
+                      <span className="truncate">
+                        {activeCategory || "Pilih alasan keterlambatan..."}
+                      </span>
+                      <ChevronDown
+                        className={`h-4 w-4 shrink-0 text-slate-400 transition-transform duration-150 ${
+                          isDropdownOpen ? "rotate-180 text-[#00529B]" : ""
+                        }`}
+                        aria-hidden="true"
+                      />
+                    </button>
+
+                    {isDropdownOpen && (
+                      <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-lg shadow-slate-900/10 ring-1 ring-slate-900/5">
+                        {baseChoices.length > 7 && (
+                          <div className="border-b border-slate-100 bg-slate-50/70 p-2">
+                            <div className="relative">
+                              <Search
+                                className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400"
+                                aria-hidden="true"
+                              />
+                              <input
+                                type="text"
+                                value={pickerSearch}
+                                onChange={(e) => setPickerSearch(e.target.value)}
+                                placeholder="Cari alasan..."
+                                className="h-9 w-full rounded-lg border border-slate-200 bg-white pl-8 pr-3 text-xs font-semibold text-slate-900 focus:border-[#00529B] focus:outline-none"
+                              />
+                            </div>
+                          </div>
+                        )}
+
+                        <div className="max-h-56 divide-y divide-slate-100 overflow-y-auto p-1">
+                          {dropdownChoices.length === 0 ? (
+                            <p className="py-4 text-center text-xs font-semibold text-slate-500">
+                              Alasan tidak ditemukan.
+                            </p>
+                          ) : (
+                            dropdownChoices.map((label) => {
+                              const selected = activeCategory === label;
+                              return (
+                                <button
+                                  key={label}
+                                  type="button"
+                                  onClick={() => {
+                                    updateOrderDraft(ticket, { category: label });
+                                    setOpenPickerId(null);
+                                  }}
+                                  className={`flex min-h-[42px] w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-xs font-bold transition ${
+                                    selected
+                                      ? "bg-blue-50 text-[#00529B]"
+                                      : "text-slate-700 hover:bg-slate-50 active:bg-slate-100"
+                                  }`}
+                                >
+                                  <span className="leading-snug">{label}</span>
+                                  <span
+                                    className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full border ${
+                                      selected
+                                        ? "border-[#00529B] bg-[#00529B] text-white"
+                                        : "border-slate-300 bg-white"
+                                    }`}
+                                  >
+                                    {selected && (
+                                      <Check className="h-3 w-3" aria-hidden="true" />
+                                    )}
+                                  </span>
+                                </button>
+                              );
+                            })
+                          )}
+                        </div>
+
+                        {activeCategory && (
+                          <div className="border-t border-slate-100 bg-slate-50 p-1.5">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                updateOrderDraft(ticket, {
+                                  category: "",
+                                  note: "",
+                                });
+                                setOpenPickerId(null);
+                              }}
+                              className="min-h-[36px] w-full rounded-lg text-xs font-bold text-red-600 hover:bg-red-50"
+                            >
+                              Kosongkan Pilihan
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
 
                   {/* Optional Note */}
                   {(activeCategory || activeNote) && (
@@ -1297,115 +1385,6 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
           </div>
         )}
       </form>
-
-      {/* Bottom Sheet Pemilih Alasan (Ramah Jempol HP) */}
-      {pickerTicket && (
-        <div
-          className="fixed inset-0 z-50 flex items-end justify-center bg-slate-950/45 backdrop-blur-[1px] sm:items-center"
-          onClick={() => setPickerTicket(null)}
-          role="dialog"
-          aria-modal="true"
-          aria-label="Pilih Alasan Keterlambatan"
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="flex max-h-[82dvh] w-full max-w-lg flex-col overflow-hidden rounded-t-3xl bg-white shadow-2xl sm:rounded-2xl"
-          >
-            {/* Drag Handle & Header */}
-            <div className="border-b border-slate-100 px-4 pt-2.5 pb-3">
-              <div className="mx-auto mb-2.5 h-1 w-10 rounded-full bg-slate-300 sm:hidden" />
-              <div className="flex items-center justify-between gap-2">
-                <div className="min-w-0">
-                  <p className="text-sm font-extrabold text-slate-900">
-                    Pilih Alasan Keterlambatan
-                  </p>
-                  <p className="truncate font-mono text-xs text-slate-500">
-                    {pickerTicket.shipment} • {pickerTicket.nama_konsumen || "-"}
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setPickerTicket(null)}
-                  aria-label="Tutup pilihan alasan"
-                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-slate-100 text-slate-600 active:bg-slate-200"
-                >
-                  <X className="h-4.5 w-4.5" aria-hidden="true" />
-                </button>
-              </div>
-
-              {groupingOptions.length > 6 && (
-                <div className="relative mt-2.5">
-                  <Search
-                    className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400"
-                    aria-hidden="true"
-                  />
-                  <input
-                    type="text"
-                    value={pickerSearch}
-                    onChange={(e) => setPickerSearch(e.target.value)}
-                    placeholder="Cari alasan..."
-                    className="min-h-[42px] w-full rounded-xl border border-slate-200 bg-slate-50 pl-9 pr-3 text-sm font-medium text-slate-900 focus:border-[#00529B] focus:bg-white focus:outline-none"
-                  />
-                </div>
-              )}
-            </div>
-
-            {/* Pilihan Daftar */}
-            <div className="flex-1 space-y-1.5 overflow-y-auto p-3.5">
-              {pickerChoices.length === 0 ? (
-                <p className="py-6 text-center text-xs font-semibold text-slate-500">
-                  Alasan tidak ditemukan.
-                </p>
-              ) : (
-                pickerChoices.map((label) => {
-                  const currentVal =
-                    drafts[pickerTicket.id]?.category ??
-                    pickerTicket.grouping?.trim() ??
-                    "";
-                  const selected = currentVal === label;
-                  return (
-                    <button
-                      key={label}
-                      type="button"
-                      onClick={() => {
-                        updateOrderDraft(pickerTicket, { category: label });
-                        setPickerTicket(null);
-                      }}
-                      className={`flex min-h-[48px] w-full items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-left text-sm font-bold transition active:scale-[0.99] ${
-                        selected
-                          ? "border-[#00529B] bg-blue-50 text-[#00529B]"
-                          : "border-slate-200 bg-white text-slate-800 hover:bg-slate-50"
-                      }`}
-                    >
-                      <span>{label}</span>
-                      {selected && (
-                        <Check className="h-4.5 w-4.5 shrink-0 text-[#00529B]" aria-hidden="true" />
-                      )}
-                    </button>
-                  );
-                })
-              )}
-            </div>
-
-            {/* Footer Bottom Sheet */}
-            {(drafts[pickerTicket.id]?.category ||
-              pickerTicket.grouping?.trim()) && (
-              <div className="safe-bottom-bar border-t border-slate-100 bg-slate-50 px-4 pt-2.5">
-                <button
-                  type="button"
-                  onClick={() => {
-                    updateOrderDraft(pickerTicket, { category: "", note: "" });
-                    setPickerTicket(null);
-                  }}
-                  className="min-h-[42px] w-full rounded-xl border border-red-200 bg-white text-xs font-bold text-red-600 active:bg-red-50"
-                >
-                  Batalkan Pilihan untuk Order Ini
-                </button>
-              </div>
-            )}
-          </div>
-        </div>
-      )}
 
       {/* Sticky Bottom Action Bar Khusus HP (dengan safe-area) */}
       <div className="safe-bottom-bar fixed inset-x-0 bottom-0 z-30 border-t border-slate-200/90 bg-white/95 pt-2.5 backdrop-blur-md">
