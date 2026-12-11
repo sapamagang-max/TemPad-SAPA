@@ -112,7 +112,7 @@ pub fn get_sla_priority_score(sla: Option<&str>) -> i32 {
 pub fn is_ticket_done(status: &str) -> bool {
     matches!(
         status.trim().to_lowercase().as_str(),
-        "selesai" | "done" | "closed"
+        "selesai" | "done" | "closed" | "sudah batal" | "sudah dikirim"
     )
 }
 

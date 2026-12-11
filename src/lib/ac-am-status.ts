@@ -6,7 +6,9 @@ export type AcOrderStatus =
   | "AKAN DIKIRIM"
   | "SELESAI KIRIM"
   | "BARANG DARI DC BELUM DIKIRIM"
-  | "BARANG SUDAH DITERIMA TIDAK BISA POD";
+  | "BARANG SUDAH DITERIMA TIDAK BISA POD"
+  | "SUDAH BATAL"
+  | "SUDAH DIKIRIM";
 
 export interface AcOrderStatusMeta {
   value: Exclude<AcOrderStatus, "">;
@@ -74,10 +76,31 @@ const TAG_AKAN_DIKIRIM = "[AKAN DIKIRIM]";
 const TAG_DC_BELUM = "[BARANG DARI DC BELUM DIKIRIM]";
 const TAG_TIDAK_POD = "[BARANG SUDAH DITERIMA TIDAK BISA POD]";
 
+export const PROCESSED_STATUS_METAS: Record<
+  "SUDAH BATAL" | "SUDAH DIKIRIM",
+  AcOrderStatusMeta
+> = {
+  "SUDAH BATAL": {
+    value: "SUDAH BATAL",
+    label: "SUDAH BATAL",
+    pillClass: "bg-purple-700 text-white border-purple-900",
+    needsCategory: "REQ_BATAL",
+  },
+  "SUDAH DIKIRIM": {
+    value: "SUDAH DIKIRIM",
+    label: "SUDAH DIKIRIM",
+    pillClass: "bg-emerald-700 text-white border-emerald-900",
+    needsCategory: "NONE",
+  },
+};
+
 export function getAcStatusMeta(
   value: AcOrderStatus
 ): AcOrderStatusMeta | null {
   if (!value) return null;
+  if (value === "SUDAH BATAL" || value === "SUDAH DIKIRIM") {
+    return PROCESSED_STATUS_METAS[value];
+  }
   return AC_ORDER_STATUS_OPTIONS.find((o) => o.value === value) ?? null;
 }
 
@@ -92,6 +115,28 @@ export function parseTicketToAcSpreadsheet(ticket: MonitoringTicket): {
   const rawKendala = ticket.kendala?.trim() ?? "";
   const rawStatus = ticket.status.trim().toLowerCase();
   const rawGrouping = ticket.grouping?.trim() ?? "";
+
+  if (rawStatus === "sudah batal") {
+    const cleanDesc = rawKendala.startsWith(TAG_REQ_BATAL)
+      ? rawKendala.slice(TAG_REQ_BATAL.length).trim()
+      : rawKendala;
+    return {
+      statusPesanan: "SUDAH BATAL",
+      kategoriAlasan: rawGrouping,
+      deskripsi: cleanDesc,
+    };
+  }
+
+  if (rawStatus === "sudah dikirim") {
+    const cleanDesc = rawKendala.startsWith(TAG_TIDAK_POD)
+      ? rawKendala.slice(TAG_TIDAK_POD.length).trim()
+      : rawKendala;
+    return {
+      statusPesanan: "SUDAH DIKIRIM",
+      kategoriAlasan: rawGrouping,
+      deskripsi: cleanDesc,
+    };
+  }
 
   if (rawKendala.startsWith(TAG_REQ_BATAL)) {
     return {
@@ -204,6 +249,18 @@ export function buildSistemSapaPayloadFromAcSheet(input: {
       return {
         status: "Eskalasi Pusat Bantuan",
         grouping: "Kendala Aplikasi / Sistem",
+        kendala: desc ? `${TAG_TIDAK_POD} ${desc}` : TAG_TIDAK_POD,
+      };
+    case "SUDAH BATAL":
+      return {
+        status: "Sudah Batal",
+        grouping: cat || null,
+        kendala: desc ? `${TAG_REQ_BATAL} ${desc}` : TAG_REQ_BATAL,
+      };
+    case "SUDAH DIKIRIM":
+      return {
+        status: "Sudah Dikirim",
+        grouping: cat || null,
         kendala: desc ? `${TAG_TIDAK_POD} ${desc}` : TAG_TIDAK_POD,
       };
     default:

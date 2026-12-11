@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertCircle,
   ArrowDown,
   ArrowUp,
   ArrowUpDown,
@@ -9,10 +10,13 @@ import {
   ChevronDown,
   Copy,
   GripVertical,
+  Image as ImageIcon,
   Loader2,
   Plus,
   Save,
   Search,
+  ShieldCheck,
+  Upload,
 } from "lucide-react";
 import {
   AC_ORDER_STATUS_OPTIONS,
@@ -28,6 +32,12 @@ import {
   type SheetColumnId,
   type SheetLayoutPrefs,
 } from "@/lib/sheet-layout";
+import {
+  EMPTY_PROOF_DRAFT,
+  hasValidProofAuthorization,
+  ProofAuthorizationDrawer,
+  type ProofAuthorizationDraft,
+} from "@/components/ProofAuthorizationDrawer";
 import { SlaBadge } from "@/components/SlaBadge";
 import { SyncSourceBadge } from "@/components/SyncSourceBadge";
 import type { DropdownOptionItem, MonitoringTicket } from "@/types/database";
@@ -74,6 +84,31 @@ interface AcAmSpreadsheetProps {
   ) => Promise<void>;
   caption?: string;
   showFormulaBar?: boolean;
+  referenceDate?: string;
+  supervisorName?: string;
+}
+
+const PROOF_SESSION_KEY = "tempad_sapa_ac_proof_auth_v1";
+
+function readSessionProofs(): Record<number, ProofAuthorizationDraft> {
+  if (typeof window === "undefined") return {};
+  try {
+    const raw = window.sessionStorage.getItem(PROOF_SESSION_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<number, ProofAuthorizationDraft>;
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeSessionProofs(map: Record<number, ProofAuthorizationDraft>) {
+  if (typeof window === "undefined") return;
+  try {
+    window.sessionStorage.setItem(PROOF_SESSION_KEY, JSON.stringify(map));
+  } catch {
+    // Abaikan jika kuota sessionStorage penuh
+  }
 }
 
 const ROW_NUM_COL_WIDTH = 44;
@@ -106,8 +141,15 @@ export function AcAmSpreadsheet({
   onSaveRow,
   caption = "Spreadsheet Pendingan AC/AM",
   showFormulaBar = true,
+  referenceDate,
+  supervisorName,
 }: AcAmSpreadsheetProps) {
   const [drafts, setDrafts] = useState<Record<number, SheetRowDraft>>({});
+  const [proofs, setProofs] = useState<Record<number, ProofAuthorizationDraft>>(
+    () => readSessionProofs()
+  );
+  const [drawerTicketId, setDrawerTicketId] = useState<number | null>(null);
+  const [validationBanner, setValidationBanner] = useState<string | null>(null);
   const [savingIds, setSavingIds] = useState<Record<number, boolean>>({});
   const [savedIds, setSavedIds] = useState<Record<number, boolean>>({});
   const [savingAll, setSavingAll] = useState(false);
@@ -371,10 +413,42 @@ export function AcAmSpreadsheet({
     });
   }
 
-  async function saveSingleRow(ticket: MonitoringTicket) {
+  function isTicketFromYesterday(ticket: MonitoringTicket): boolean {
+    return Boolean(referenceDate && ticket.tanggal && ticket.tanggal < referenceDate);
+  }
+
+  function updateTicketProof(
+    ticketId: number,
+    nextProof: ProofAuthorizationDraft
+  ) {
+    setProofs((prev) => {
+      const next = { ...prev, [ticketId]: nextProof };
+      writeSessionProofs(next);
+      return next;
+    });
+    setValidationBanner(null);
+  }
+
+  async function saveSingleRow(
+    ticket: MonitoringTicket,
+    overrideProof?: ProofAuthorizationDraft
+  ) {
     const row = getRowValues(ticket);
     if (!row.statusPesanan) return;
 
+    const currentProof = overrideProof ?? proofs[ticket.id];
+    if (
+      row.statusPesanan === "REQ BATAL" &&
+      !hasValidProofAuthorization(currentProof)
+    ) {
+      setValidationBanner(
+        `Shipment ${ticket.shipment} (REQ BATAL) wajib melampirkan Bukti Gambar atau mencentang Persetujuan Otorisasi terlebih dahulu.`
+      );
+      setDrawerTicketId(ticket.id);
+      return;
+    }
+
+    setValidationBanner(null);
     setSavingIds((prev) => ({ ...prev, [ticket.id]: true }));
     try {
       const payload = buildSistemSapaPayloadFromAcSheet(row);
@@ -397,6 +471,24 @@ export function AcAmSpreadsheet({
 
   async function saveAllDirtyRows() {
     if (dirtyTickets.length === 0) return;
+
+    const missingProofTicket = dirtyTickets.find((t) => {
+      const row = getRowValues(t);
+      return (
+        row.statusPesanan === "REQ BATAL" &&
+        !hasValidProofAuthorization(proofs[t.id])
+      );
+    });
+
+    if (missingProofTicket) {
+      setValidationBanner(
+        `Shipment ${missingProofTicket.shipment} berstatus REQ BATAL dan wajib memiliki Bukti Gambar atau Centang Persetujuan sebelum disimpan.`
+      );
+      setDrawerTicketId(missingProofTicket.id);
+      return;
+    }
+
+    setValidationBanner(null);
     setSavingAll(true);
     try {
       for (const ticket of dirtyTickets) {
@@ -473,6 +565,14 @@ export function AcAmSpreadsheet({
         return row.statusPesanan || "(Belum dipilih)";
       case "kategori_alasan":
         return row.kategoriAlasan || "";
+      case "bukti_otorisasi": {
+        const pf = proofs[activeTicketForFormula.id];
+        if (pf?.imageDataUrl) return `Gambar: ${pf.imageName ?? "Terlampir"}`;
+        if (pf?.approvedWithoutImage) return "Disetujui (Persetujuan AC/AM)";
+        return row.statusPesanan === "REQ BATAL"
+          ? "Wajib Upload Bukti / Centang Persetujuan"
+          : "Opsional (Klik untuk melampirkan)";
+      }
       case "deskripsi":
         return row.deskripsi;
       case "jam":
@@ -497,7 +597,7 @@ export function AcAmSpreadsheet({
       default:
         return "";
     }
-  }, [activeCell, activeTicketForFormula, drafts]);
+  }, [activeCell, activeTicketForFormula, drafts, proofs]);
 
   const cellPaddingClass =
     layoutPrefs.density === "compact"
@@ -522,13 +622,26 @@ export function AcAmSpreadsheet({
   ) {
     const statusMeta = getAcStatusMeta(row.statusPesanan);
     const needsCategory = statusMeta?.needsCategory ?? "NONE";
+    const isYesterday = isTicketFromYesterday(ticket);
+    const showYesterdayOnShipment =
+      isYesterday && !visibleColumns.includes("kode_toko");
 
     switch (colId) {
       case "kode_toko":
         return (
           <div className={cellPaddingClass}>
-            <div className={`font-mono font-bold text-slate-900 ${textWrapClass}`}>
-              {ticket.kode_toko || "-"}
+            <div className="flex flex-wrap items-center gap-1">
+              <span className={`font-mono font-bold text-slate-900 ${textWrapClass}`}>
+                {ticket.kode_toko || "-"}
+              </span>
+              {isYesterday && (
+                <span
+                  title={`Data hari sebelumnya (${ticket.tanggal})`}
+                  className="inline-flex shrink-0 items-center rounded border border-amber-400 bg-amber-100 px-1.5 py-0.25 text-[10px] font-extrabold tracking-tight text-amber-900"
+                >
+                  Kemarin
+                </span>
+              )}
             </div>
             {layoutPrefs.density !== "compact" &&
               (ticket.updated_by || ticket.status !== "Belum") && (
@@ -555,12 +668,22 @@ export function AcAmSpreadsheet({
       case "shipment":
         return (
           <div className={`${cellPaddingClass} flex items-center justify-between gap-1`}>
-            <span
-              className={`min-w-0 font-mono font-semibold text-slate-900 ${textWrapClass}`}
-              title={ticket.shipment}
-            >
-              {ticket.shipment}
-            </span>
+            <div className="flex min-w-0 items-center gap-1">
+              <span
+                className={`min-w-0 font-mono font-semibold text-slate-900 ${textWrapClass}`}
+                title={ticket.shipment}
+              >
+                {ticket.shipment}
+              </span>
+              {showYesterdayOnShipment && (
+                <span
+                  title={`Data hari sebelumnya (${ticket.tanggal})`}
+                  className="inline-flex shrink-0 items-center rounded border border-amber-400 bg-amber-100 px-1.5 py-0.25 text-[10px] font-extrabold text-amber-900"
+                >
+                  Kemarin
+                </span>
+              )}
+            </div>
             <button
               type="button"
               onClick={(e) => {
@@ -715,6 +838,77 @@ export function AcAmSpreadsheet({
           </div>
         );
 
+      case "bukti_otorisasi": {
+        const proof = proofs[ticket.id];
+        const isReqBatal = row.statusPesanan === "REQ BATAL";
+        const hasImage = Boolean(proof?.imageDataUrl);
+        const hasApproval = Boolean(proof?.approvedWithoutImage);
+        const isValid = hasImage || hasApproval;
+        const missingRequired = isReqBatal && !isValid;
+
+        return (
+          <div className="p-0.5">
+            <button
+              type="button"
+              data-proof-trigger={ticket.id}
+              data-missing-proof={missingRequired ? "true" : undefined}
+              onClick={(e) => {
+                e.stopPropagation();
+                setActiveCell({
+                  ticketId: ticket.id,
+                  colId: "bukti_otorisasi",
+                  rowNumber,
+                  colLetter,
+                });
+                setDrawerTicketId(ticket.id);
+              }}
+              className={`flex min-h-[30px] w-full items-center justify-between gap-1.5 rounded-md border px-2 py-1 text-left text-[11px] font-bold transition focus-visible:outline-2 focus-visible:outline-[#1A73E8] ${
+                missingRequired
+                  ? "border-red-400 bg-red-50 text-red-700 hover:bg-red-100"
+                  : hasImage
+                    ? "border-blue-300 bg-blue-50 text-[#00529B] hover:bg-blue-100"
+                    : hasApproval
+                      ? "border-emerald-300 bg-emerald-50 text-[#107C41] hover:bg-emerald-100"
+                      : "border-slate-200 bg-slate-50/80 text-slate-600 hover:border-slate-300 hover:bg-slate-100"
+              }`}
+            >
+              <span className="inline-flex min-w-0 items-center gap-1.5 truncate">
+                {missingRequired ? (
+                  <>
+                    <Upload className="h-3.5 w-3.5 shrink-0 text-red-600" aria-hidden="true" />
+                    <span className="truncate">Wajib Upload / Acc</span>
+                  </>
+                ) : hasImage ? (
+                  <>
+                    <ImageIcon className="h-3.5 w-3.5 shrink-0 text-[#00529B]" aria-hidden="true" />
+                    <span className="truncate">
+                      {hasApproval ? "Foto + Acc" : "Bukti Terlampir"}
+                    </span>
+                  </>
+                ) : hasApproval ? (
+                  <>
+                    <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-[#107C41]" aria-hidden="true" />
+                    <span className="truncate">Disetujui (Acc)</span>
+                  </>
+                ) : (
+                  <>
+                    <Upload className="h-3.5 w-3.5 shrink-0 text-slate-400" aria-hidden="true" />
+                    <span className="truncate font-semibold text-slate-500">
+                      Upload Bukti
+                    </span>
+                  </>
+                )}
+              </span>
+              {missingRequired && (
+                <span className="shrink-0 rounded bg-red-600 px-1 py-0.25 text-[9px] font-black text-white">
+                  WAJIB
+                </span>
+              )}
+            </button>
+          </div>
+        );
+      }
+
       case "deskripsi":
         return (
           <div className="p-0.5">
@@ -842,6 +1036,26 @@ export function AcAmSpreadsheet({
               )}
             </div>
           )}
+        </div>
+      )}
+
+      {/* Banner Validasi Wajib Bukti REQ BATAL */}
+      {validationBanner && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-red-300 bg-red-50 px-3.5 py-2 text-xs font-bold text-red-800"
+        >
+          <span className="inline-flex items-center gap-2">
+            <AlertCircle className="h-4 w-4 shrink-0 text-red-600" aria-hidden="true" />
+            <span>{validationBanner}</span>
+          </span>
+          <button
+            type="button"
+            onClick={() => setValidationBanner(null)}
+            className="rounded px-2 py-0.5 text-[11px] font-extrabold text-red-700 hover:bg-red-100"
+          >
+            Tutup
+          </button>
         </div>
       )}
 
@@ -1057,16 +1271,21 @@ export function AcAmSpreadsheet({
               const isDirty = Boolean(drafts[ticket.id]);
               const isSaving = Boolean(savingIds[ticket.id]);
               const isSaved = Boolean(savedIds[ticket.id]);
+              const isYesterday = isTicketFromYesterday(ticket);
               const rowBg = isDirty
                 ? "bg-amber-50/70"
-                : rowIdx % 2 === 1
-                  ? "bg-slate-50/45"
-                  : "bg-white";
+                : isYesterday
+                  ? "bg-amber-50/35"
+                  : rowIdx % 2 === 1
+                    ? "bg-slate-50/45"
+                    : "bg-white";
               const stickyBg = isDirty
                 ? "bg-[#FFFBEB]"
-                : rowIdx % 2 === 1
-                  ? "bg-[#F8FAFC]"
-                  : "bg-white";
+                : isYesterday
+                  ? "bg-[#FFFDF2]"
+                  : rowIdx % 2 === 1
+                    ? "bg-[#F8FAFC]"
+                    : "bg-white";
 
               return (
                 <tr
@@ -1323,6 +1542,39 @@ export function AcAmSpreadsheet({
             )}
         </div>
       )}
+
+      {/* Side Drawer Kanan: Upload Bukti Gambar / Centang Persetujuan Otorisasi */}
+      {(() => {
+        const drawerTicket =
+          drawerTicketId !== null
+            ? sortedTickets.find((t) => t.id === drawerTicketId) ?? null
+            : null;
+        const drawerRow = drawerTicket ? getRowValues(drawerTicket) : null;
+        return (
+          <ProofAuthorizationDrawer
+            key={drawerTicket ? `proof-${drawerTicket.id}` : "proof-closed"}
+            open={Boolean(drawerTicket)}
+            ticket={drawerTicket}
+            statusPesanan={drawerRow?.statusPesanan ?? ""}
+            isYesterday={drawerTicket ? isTicketFromYesterday(drawerTicket) : false}
+            supervisorName={supervisorName}
+            initialProof={
+              drawerTicket
+                ? proofs[drawerTicket.id] ?? EMPTY_PROOF_DRAFT
+                : EMPTY_PROOF_DRAFT
+            }
+            onClose={() => setDrawerTicketId(null)}
+            onApply={(nextProof, saveRowImmediately) => {
+              if (!drawerTicket) return;
+              updateTicketProof(drawerTicket.id, nextProof);
+              setDrawerTicketId(null);
+              if (saveRowImmediately) {
+                void saveSingleRow(drawerTicket, nextProof);
+              }
+            }}
+          />
+        );
+      })()}
     </div>
   );
 }

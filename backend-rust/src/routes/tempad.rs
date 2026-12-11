@@ -181,8 +181,11 @@ fn sort_tempad_tickets(tickets: &mut [TempadTicketDto], is_toko: bool) {
         });
     } else {
         tickets.sort_by(|a, b| {
-            parse_jam_to_minutes(&b.last_jam)
-                .cmp(&parse_jam_to_minutes(&a.last_jam))
+            b.tanggal
+                .cmp(&a.tanggal)
+                .then_with(|| {
+                    parse_jam_to_minutes(&b.last_jam).cmp(&parse_jam_to_minutes(&a.last_jam))
+                })
                 .then_with(|| {
                     a.nama_ac
                         .as_deref()
@@ -1713,6 +1716,8 @@ pub struct AcAmSummaryQuery {
     pub tanggal: Option<String>,
     #[serde(rename = "showSampaiTujuan")]
     pub show_sampai_tujuan: Option<String>,
+    #[serde(rename = "includeYesterday")]
+    pub include_yesterday: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1754,9 +1759,17 @@ pub async fn ac_am_summary(
     };
 
     let tanggal = parse_date_or_today(q.tanggal.as_deref());
+    let yesterday = shift_date(tanggal, -1);
+    let include_yesterday = q.include_yesterday.as_deref() != Some("0");
     let show_sampai = q.show_sampai_tujuan.as_deref() != Some("0");
 
-    let rows = fetch_scoped_snapshot_tickets(&state, &session, &[tanggal], None).await?;
+    let target_dates = if include_yesterday {
+        vec![tanggal, yesterday]
+    } else {
+        vec![tanggal]
+    };
+
+    let rows = fetch_scoped_snapshot_tickets(&state, &session, &target_dates, None).await?;
 
     let mut hidden_count = 0usize;
     let mut tickets = Vec::with_capacity(rows.len());
@@ -1885,6 +1898,8 @@ pub async fn ac_am_summary(
     Ok(Json(json!({
         "ok": true,
         "tanggal": tanggal.format("%Y-%m-%d").to_string(),
+        "yesterdayTanggal": yesterday.format("%Y-%m-%d").to_string(),
+        "includeYesterday": include_yesterday,
         "latestAvailableDate": latest_available_date,
         "hiddenSampaiTujuanCount": hidden_count,
         "totalSupervisedStores": total_supervised_stores.max(stores.len()),

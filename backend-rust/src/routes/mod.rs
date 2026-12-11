@@ -90,6 +90,12 @@ pub fn ho_router(state: AppState) -> Router {
         .route("/auth/setup-admin", post(ho_auth::setup_admin))
         // Home Bento (100% RAM Rust <0.5ms)
         .route("/home/bento", get(ho_home::bento))
+        // Menu Khusus Real-Time Pengajuan REQ BATAL & TIDAK BISA POD (Semua PIC)
+        .route("/special-requests", get(ho_monitoring::list_special_requests))
+        .route(
+            "/special-requests/{id}/process",
+            post(ho_monitoring::process_special_request),
+        )
         // Monitoring & Tickets (100% RAM Rust <1ms)
         .route("/monitoring/init", get(ho_monitoring::init_data))
         .route("/monitoring/grouped", get(ho_monitoring::grouped))

@@ -14,13 +14,13 @@ use crate::{
     auth::require_ho_session,
     error::HoError,
     models::{
-        clean_opt_str, normalize_jam_sort_key, normalize_phone, parse_date_or_today,
+        clean_opt_str, normalize_jam_sort_key, normalize_phone, parse_date_or_today, shift_date,
         today_string_wib, MonitoringTicketDto, SnapshotTicketRow, SubmissionLogRow, WaTemplateRow,
     },
     routes::{ho_auth::normalize_preferences_json, AppState},
     ticket_cache::{
-        compute_ac_recap, compute_group_detail, compute_pic_recap, compute_store_recap,
-        compute_tickets_page, TicketFilter,
+        compute_ac_recap, compute_group_detail, compute_pic_recap, compute_special_requests,
+        compute_store_recap, compute_tickets_page, SpecialRequestKind, TicketFilter,
     },
 };
 
@@ -963,4 +963,306 @@ pub async fn patch_profile(
     Ok(Json(
         build_profile_directory_payload(&state, &session.user_id).await,
     ))
+}
+
+// ============================================================================
+// Menu Khusus Real-Time: Pengajuan REQ BATAL & BARANG SUDAH DITERIMA TIDAK BISA POD
+// Dapat diakses oleh SEMUA PIC & Super Admin
+// ============================================================================
+
+#[derive(Deserialize)]
+pub struct SpecialRequestsQuery {
+    pub tanggal: Option<String>,
+    #[serde(rename = "includeYesterday")]
+    pub include_yesterday: Option<String>,
+    pub kind: Option<String>,
+    pub state: Option<String>,
+    pub pic: Option<String>,
+    pub q: Option<String>,
+    pub fresh: Option<String>,
+}
+
+/// GET /api/special-requests — daftar pengajuan REQ BATAL & TIDAK BISA POD dari AC/AM (RAM < 1ms)
+pub async fn list_special_requests(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Query(q): Query<SpecialRequestsQuery>,
+) -> Result<Json<Value>, HoError> {
+    let _session = require_ho_session(&jar, &state.config.ho_auth_secret)?;
+    let tanggal = parse_date_or_today(q.tanggal.as_deref());
+    let yesterday = shift_date(tanggal, -1);
+    let include_yesterday = q.include_yesterday.as_deref() != Some("0");
+    let fresh = q.fresh.as_deref() == Some("1");
+
+    let today_day = state
+        .tickets
+        .get_day(&state.pool, tanggal, fresh)
+        .await
+        .map_err(|e| HoError::internal("memuat data pengajuan AC/AM hari ini", e))?;
+
+    let yesterday_day = if include_yesterday {
+        state
+            .tickets
+            .get_day(&state.pool, yesterday, fresh)
+            .await
+            .ok()
+    } else {
+        None
+    };
+
+    let (summary, all_items) = match yesterday_day.as_deref() {
+        Some(yday) => compute_special_requests(&[(&today_day, false), (yday, true)]),
+        None => compute_special_requests(&[(&today_day, false)]),
+    };
+
+    let kind_filter = q
+        .kind
+        .as_deref()
+        .map(|s| s.trim().to_uppercase())
+        .unwrap_or_else(|| "ALL".to_string());
+    let state_filter = q
+        .state
+        .as_deref()
+        .map(|s| s.trim().to_uppercase())
+        .unwrap_or_else(|| "ALL".to_string());
+    let pic_filter = opt_filter(q.pic.as_deref());
+    let search_lower = q
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_lowercase());
+
+    let filtered: Vec<_> = all_items
+        .into_iter()
+        .filter(|item| {
+            match kind_filter.as_str() {
+                "REQ_BATAL" => {
+                    if item.request_kind != SpecialRequestKind::ReqBatal {
+                        return false;
+                    }
+                }
+                "TIDAK_BISA_POD" => {
+                    if item.request_kind != SpecialRequestKind::TidakBisaPod {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+
+            match state_filter.as_str() {
+                "PENDING" => {
+                    if item.is_processed {
+                        return false;
+                    }
+                }
+                "PROCESSED" => {
+                    if !item.is_processed {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+
+            if let Some(ref pf) = pic_filter {
+                let item_pic = item.pic.as_deref().map(str::trim).unwrap_or("");
+                if pf == "Belum Dipetakan" {
+                    if !item_pic.is_empty() {
+                        return false;
+                    }
+                } else if !item_pic.eq_ignore_ascii_case(pf) {
+                    return false;
+                }
+            }
+
+            if let Some(ref needle) = search_lower {
+                let hit = item.shipment.to_lowercase().contains(needle)
+                    || item
+                        .kode_toko
+                        .as_deref()
+                        .map(|s| s.to_lowercase().contains(needle))
+                        .unwrap_or(false)
+                    || item
+                        .nama_toko
+                        .as_deref()
+                        .map(|s| s.to_lowercase().contains(needle))
+                        .unwrap_or(false)
+                    || item
+                        .cabang
+                        .as_deref()
+                        .map(|s| s.to_lowercase().contains(needle))
+                        .unwrap_or(false)
+                    || item
+                        .nama_konsumen
+                        .as_deref()
+                        .map(|s| s.to_lowercase().contains(needle))
+                        .unwrap_or(false)
+                    || item
+                        .nama_ac
+                        .as_deref()
+                        .map(|s| s.to_lowercase().contains(needle))
+                        .unwrap_or(false)
+                    || item
+                        .nama_am
+                        .as_deref()
+                        .map(|s| s.to_lowercase().contains(needle))
+                        .unwrap_or(false)
+                    || item.clean_kendala.to_lowercase().contains(needle);
+                if !hit {
+                    return false;
+                }
+            }
+
+            true
+        })
+        .collect();
+
+    let active_pics: Vec<String> = {
+        let cache = state.cache.read().await;
+        cache
+            .users
+            .iter()
+            .filter(|u| u.is_active)
+            .map(|u| u.nama.clone())
+            .collect()
+    };
+
+    Ok(Json(json!({
+        "ok": true,
+        "tanggal": tanggal.format("%Y-%m-%d").to_string(),
+        "yesterdayTanggal": yesterday.format("%Y-%m-%d").to_string(),
+        "includeYesterday": include_yesterday,
+        "summary": summary,
+        "items": filtered,
+        "activePics": active_pics,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct ProcessSpecialRequestBody {
+    pub action: String,
+    pub note: Option<String>,
+}
+
+/// POST /api/special-requests/{id}/process — proses REQ BATAL -> "Sudah Batal" atau TIDAK BISA POD -> "Sudah Dikirim"
+pub async fn process_special_request(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path(id): Path<i64>,
+    Json(body): Json<ProcessSpecialRequestBody>,
+) -> Result<Json<Value>, HoError> {
+    let session = require_ho_session(&jar, &state.config.ho_auth_secret)?;
+    if id <= 0 {
+        return Err(HoError::bad_request(
+            "ID Pesanan Tidak Valid",
+            "Nomor ID pesanan tidak valid untuk diproses.",
+            "Muat ulang halaman lalu coba kembali.",
+        ));
+    }
+
+    let action = body.action.trim().to_uppercase();
+    let next_status = match action.as_str() {
+        "MARK_SUDAH_BATAL" => "Sudah Batal",
+        "MARK_SUDAH_DIKIRIM" => "Sudah Dikirim",
+        "REOPEN" => "Eskalasi Pusat Bantuan",
+        _ => {
+            return Err(HoError::bad_request(
+                "Aksi Tidak Dikenali",
+                "Pilih aksi proses yang valid (Sudah Batal, Sudah Dikirim, atau Buka Ulang).",
+                "Gunakan tombol aksi pada baris pesanan.",
+            ));
+        }
+    };
+
+    let target: Option<(i64, NaiveDate, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT id, tanggal, tipe, shipment, kendala FROM public.monitoring_tickets WHERE id = $1 LIMIT 1",
+    )
+    .bind(id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|e| HoError::internal("mencari pesanan pengajuan", e))?;
+
+    let Some((_, tanggal, tipe, shipment, existing_kendala)) = target else {
+        return Err(HoError::not_found(
+            "Pesanan Tidak Ditemukan",
+            "Data pesanan ini sudah tidak tersedia di database.",
+        ));
+    };
+
+    // Pertahankan tag awal di kolom kendala + tambahkan catatan opsional PIC bila diisi
+    let next_kendala = match clean_opt_str(body.note) {
+        Some(note_txt) => {
+            let base = existing_kendala.as_deref().map(str::trim).unwrap_or("");
+            if base.is_empty() {
+                Some(note_txt)
+            } else {
+                Some(format!("{base} | PIC {}: {note_txt}", session.nama))
+            }
+        }
+        None => existing_kendala,
+    };
+
+    let now = chrono::Utc::now();
+    let updated_rows = sqlx::query_as::<_, SnapshotTicketRow>(
+        r#"
+        UPDATE public.monitoring_tickets
+        SET
+          status = $1,
+          kendala = $2,
+          updated_by = $3,
+          updated_at = $4
+        WHERE tanggal = $5 AND tipe = $6 AND shipment = $7
+        RETURNING
+          id, tanggal, jam, tipe, shipment,
+          kode_toko, nama_toko, cabang, region, nama_konsumen, payment,
+          status_order_pusat, order_type, ship_date, ship_hour, sla,
+          nama_ac, no_ac, nama_am, no_am, pod_ac, apv_am, pic,
+          status, kondisi_motor, jumlah_personil, nama_pejabat, kendala, "grouping",
+          status_konfirmasi_toko, input_pusat_bantuan, kategori_pusat_bantuan,
+          input_admin_tools, gli, updated_by, updated_at,
+          jam AS first_jam, jam AS last_jam, 1 AS jam_count, ARRAY[jam] AS jam_history
+        "#,
+    )
+    .bind(next_status)
+    .bind(&next_kendala)
+    .bind(&session.nama)
+    .bind(now)
+    .bind(tanggal)
+    .bind(&tipe)
+    .bind(&shipment)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|e| HoError::internal("memproses status pengajuan AC/AM", e))?;
+
+    let mut jams: Vec<String> = updated_rows.iter().map(|r| r.jam.clone()).collect();
+    jams.sort_by(|a, b| normalize_jam_sort_key(a).cmp(&normalize_jam_sort_key(b)));
+    jams.dedup();
+    let first_jam = jams.first().cloned();
+    let last_jam = jams.last().cloned();
+    let jam_count = jams.len() as i32;
+
+    let mut target_row = updated_rows
+        .iter()
+        .max_by(|a, b| {
+            normalize_jam_sort_key(&a.jam)
+                .cmp(&normalize_jam_sort_key(&b.jam))
+                .then_with(|| a.id.cmp(&b.id))
+        })
+        .cloned()
+        .ok_or_else(|| HoError::internal("memproses status pengajuan AC/AM", "Baris tidak kembali"))?;
+
+    target_row.first_jam = first_jam;
+    target_row.last_jam = last_jam;
+    target_row.jam_count = Some(jam_count);
+    target_row.jam_history = Some(jams);
+
+    state.tickets.upsert_ticket_in_ram(target_row.clone()).await;
+
+    Ok(Json(json!({
+        "ok": true,
+        "status": next_status,
+        "shipment": shipment,
+        "updatedBy": session.nama,
+        "updatedAt": now.to_rfc3339(),
+    })))
 }

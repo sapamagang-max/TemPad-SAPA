@@ -56,6 +56,7 @@ interface AcSummaryCachePayload {
   tickets?: MonitoringTicket[];
   totalSupervisedStores?: number;
   latestAvailableDate?: string | null;
+  yesterdayTanggal?: string | null;
   hiddenSampaiTujuanCount?: number;
 }
 
@@ -64,7 +65,7 @@ function getAcSummaryCacheKey(
   targetDate: string,
   includeSampaiTujuan: boolean
 ): string {
-  return `tempad:ac:v2:${session.role}:${session.cabang}:${session.supervisor_name}:${targetDate}:${includeSampaiTujuan ? "all" : "nosampai"}`;
+  return `tempad:ac:v3:${session.role}:${session.cabang}:${session.supervisor_name}:${targetDate}:${includeSampaiTujuan ? "all" : "nosampai"}:with-yesterday`;
 }
 
 interface AcOptionsState {
@@ -77,7 +78,7 @@ const EMPTY_AC_OPTIONS: AcOptionsState = {
   alasan_req_batal: [],
 };
 
-type QuickStatusFilter = "ALL" | "BELUM" | "REQ_BATAL" | "KIRIM";
+type QuickStatusFilter = "ALL" | "BELUM" | "REQ_BATAL" | "KIRIM" | "KEMARIN";
 
 interface AcAmWorkspaceProps {
   session: SupervisorSession;
@@ -186,6 +187,7 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
       const params = new URLSearchParams({
         tanggal: targetDate,
         showSampaiTujuan: includeSampaiTujuan ? "1" : "0",
+        includeYesterday: "1",
       });
       const res = await fetch(`/api/ac-am/summary?${params.toString()}`);
       const data = await res.json();
@@ -356,7 +358,7 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
         const s = t.status.trim().toLowerCase();
         if ((s === "" || s === "belum") && !t.updated_by?.trim()) {
           belum += 1;
-        } else if (s === "selesai" || s === "done" || s === "closed") {
+        } else if (isTicketDone(t.status)) {
           selesai += 1;
         } else {
           proses += 1;
@@ -392,7 +394,10 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
 
     const updated: MonitoringTicket = data.ticket;
     const nextTickets = tickets.map((row) =>
-      row.shipment === updated.shipment && row.tipe === updated.tipe
+      row.id === updated.id ||
+      (row.tanggal === updated.tanggal &&
+        row.shipment === updated.shipment &&
+        row.tipe === updated.tipe)
         ? {
             ...row,
             ...updated,
@@ -423,19 +428,22 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
     let belum = 0;
     let reqBatal = 0;
     let kirim = 0;
+    let kemarin = 0;
     for (const t of tickets) {
+      if (t.tanggal && t.tanggal < tanggal) kemarin += 1;
       const parsed = parseTicketToAcSpreadsheet(t);
       if (!parsed.statusPesanan) belum += 1;
       else if (parsed.statusPesanan === "REQ BATAL") reqBatal += 1;
       else if (
         parsed.statusPesanan === "AKAN DIKIRIM" ||
-        parsed.statusPesanan === "SELESAI KIRIM"
+        parsed.statusPesanan === "SELESAI KIRIM" ||
+        parsed.statusPesanan === "SUDAH DIKIRIM"
       ) {
         kirim += 1;
       }
     }
-    return { total: tickets.length, belum, reqBatal, kirim };
-  }, [tickets]);
+    return { total: tickets.length, belum, reqBatal, kirim, kemarin };
+  }, [tickets, tanggal]);
 
   const pendingStoreCount = useMemo(
     () => stores.filter((s) => s.total_active > 0).length,
@@ -452,6 +460,9 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
         return false;
       }
 
+      if (quickFilter === "KEMARIN" && !(t.tanggal && t.tanggal < tanggal)) {
+        return false;
+      }
       const parsed = parseTicketToAcSpreadsheet(t);
       if (quickFilter === "BELUM" && parsed.statusPesanan !== "") return false;
       if (quickFilter === "REQ_BATAL" && parsed.statusPesanan !== "REQ BATAL") {
@@ -460,7 +471,8 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
       if (
         quickFilter === "KIRIM" &&
         parsed.statusPesanan !== "AKAN DIKIRIM" &&
-        parsed.statusPesanan !== "SELESAI KIRIM"
+        parsed.statusPesanan !== "SELESAI KIRIM" &&
+        parsed.statusPesanan !== "SUDAH DIKIRIM"
       ) {
         return false;
       }
@@ -472,7 +484,7 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
       }
       return true;
     });
-  }, [tickets, selectedStoreCode, quickFilter, searchQuery]);
+  }, [tickets, selectedStoreCode, quickFilter, searchQuery, tanggal]);
 
   const filteredPendingStores = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -567,6 +579,10 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
             return parsed.statusPesanan;
           case "kategori_alasan":
             return parsed.kategoriAlasan;
+          case "bukti_otorisasi":
+            return parsed.statusPesanan === "REQ BATAL"
+              ? "Otorisasi AC/AM"
+              : "";
           case "deskripsi":
             return parsed.deskripsi;
           case "jam":
@@ -683,6 +699,9 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
                       { id: "BELUM", label: `Belum ${counts.belum}` },
                       { id: "REQ_BATAL", label: `Batal ${counts.reqBatal}` },
                       { id: "KIRIM", label: `Kirim ${counts.kirim}` },
+                      ...(counts.kemarin > 0
+                        ? [{ id: "KEMARIN" as const, label: `Kemarin ${counts.kemarin}` }]
+                        : []),
                     ] as const
                   ).map((chip) => (
                     <button
@@ -867,6 +886,8 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
                   onChangeLayoutPrefs={updateLayoutPrefs}
                   onAddReqBatalOption={handleAddReqBatalOption}
                   onSaveRow={handleSaveRow}
+                  referenceDate={tanggal}
+                  supervisorName={session.supervisor_name}
                 />
               ) : (
                 <div className="border-b border-slate-200 bg-emerald-50/40 p-8 text-center text-sm font-semibold text-emerald-800">
@@ -905,6 +926,8 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
                       onSaveRow={handleSaveRow}
                       caption="Pesanan Sudah Diselesaikan"
                       showFormulaBar={false}
+                      referenceDate={tanggal}
+                      supervisorName={session.supervisor_name}
                     />
                   )}
                 </div>

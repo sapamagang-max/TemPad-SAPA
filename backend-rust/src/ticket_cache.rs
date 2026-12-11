@@ -158,6 +158,183 @@ pub fn ticket_is_req_batal(kendala: Option<&str>) -> bool {
         .unwrap_or(false)
 }
 
+pub fn ticket_is_tidak_bisa_pod(kendala: Option<&str>) -> bool {
+    kendala
+        .map(|s| {
+            s.trim()
+                .to_uppercase()
+                .starts_with("[BARANG SUDAH DITERIMA TIDAK BISA POD]")
+        })
+        .unwrap_or(false)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum SpecialRequestKind {
+    ReqBatal,
+    TidakBisaPod,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpecialRequestSummary {
+    pub req_batal_pending: i64,
+    pub req_batal_done: i64,
+    pub req_batal_total: i64,
+    pub tidak_pod_pending: i64,
+    pub tidak_pod_done: i64,
+    pub tidak_pod_total: i64,
+    pub total_pending: i64,
+    pub total_all: i64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SpecialRequestItemDto {
+    pub id: i64,
+    pub tanggal: String,
+    pub is_yesterday: bool,
+    pub jam: String,
+    pub tipe: String,
+    pub shipment: String,
+    pub kode_toko: Option<String>,
+    pub nama_toko: Option<String>,
+    pub cabang: Option<String>,
+    pub nama_konsumen: Option<String>,
+    pub sla: Option<String>,
+    pub nama_ac: Option<String>,
+    pub nama_am: Option<String>,
+    pub pic: Option<String>,
+    pub status: String,
+    pub grouping: Option<String>,
+    pub kendala: Option<String>,
+    pub clean_kendala: String,
+    pub updated_by: Option<String>,
+    pub updated_at: String,
+    pub request_kind: SpecialRequestKind,
+    pub is_processed: bool,
+    pub expected_done_status: &'static str,
+    pub source_kind: &'static str,
+}
+
+pub fn classify_special_request(
+    t: &SnapshotTicketRow,
+) -> Option<(SpecialRequestKind, bool, String)> {
+    let raw_kendala = t.kendala.as_deref().map(str::trim).unwrap_or("");
+    let upper_kendala = raw_kendala.to_uppercase();
+    let status_lower = t.status.trim().to_lowercase();
+
+    if upper_kendala.starts_with("[REQ BATAL]")
+        || status_lower == "req batal"
+        || status_lower == "sudah batal"
+    {
+        let clean = if upper_kendala.starts_with("[REQ BATAL]") {
+            raw_kendala["[REQ BATAL]".len()..].trim().to_string()
+        } else {
+            raw_kendala.to_string()
+        };
+        let is_processed = status_lower == "sudah batal";
+        return Some((SpecialRequestKind::ReqBatal, is_processed, clean));
+    }
+
+    const POD_PREFIX: &str = "[BARANG SUDAH DITERIMA TIDAK BISA POD]";
+    if upper_kendala.starts_with(POD_PREFIX) || status_lower == "sudah dikirim" {
+        let clean = if upper_kendala.starts_with(POD_PREFIX) {
+            raw_kendala[POD_PREFIX.len()..].trim().to_string()
+        } else {
+            raw_kendala.to_string()
+        };
+        let is_processed = status_lower == "sudah dikirim";
+        return Some((SpecialRequestKind::TidakBisaPod, is_processed, clean));
+    }
+
+    None
+}
+
+pub fn compute_special_requests(
+    days: &[(&CachedDay, bool)],
+) -> (SpecialRequestSummary, Vec<SpecialRequestItemDto>) {
+    let mut summary = SpecialRequestSummary::default();
+    let mut items: Vec<(DateTime<Utc>, SpecialRequestItemDto)> = Vec::new();
+
+    for &(day, is_yesterday) in days {
+        for t in &day.tickets {
+            let Some((kind, is_processed, clean_kendala)) = classify_special_request(t) else {
+                continue;
+            };
+
+            match kind {
+                SpecialRequestKind::ReqBatal => {
+                    summary.req_batal_total += 1;
+                    if is_processed {
+                        summary.req_batal_done += 1;
+                    } else {
+                        summary.req_batal_pending += 1;
+                    }
+                }
+                SpecialRequestKind::TidakBisaPod => {
+                    summary.tidak_pod_total += 1;
+                    if is_processed {
+                        summary.tidak_pod_done += 1;
+                    } else {
+                        summary.tidak_pod_pending += 1;
+                    }
+                }
+            }
+            summary.total_all += 1;
+            if !is_processed {
+                summary.total_pending += 1;
+            }
+
+            let expected_done_status = match kind {
+                SpecialRequestKind::ReqBatal => "Sudah Batal",
+                SpecialRequestKind::TidakBisaPod => "Sudah Dikirim",
+            };
+
+            items.push((
+                t.updated_at,
+                SpecialRequestItemDto {
+                    id: t.id,
+                    tanggal: t.tanggal.format("%Y-%m-%d").to_string(),
+                    is_yesterday,
+                    jam: t.last_jam.clone().unwrap_or_else(|| t.jam.clone()),
+                    tipe: t.tipe.clone(),
+                    shipment: t.shipment.clone(),
+                    kode_toko: t.kode_toko.clone(),
+                    nama_toko: t.nama_toko.clone(),
+                    cabang: t.cabang.clone(),
+                    nama_konsumen: t.nama_konsumen.clone(),
+                    sla: t.sla.clone(),
+                    nama_ac: t.nama_ac.clone(),
+                    nama_am: t.nama_am.clone(),
+                    pic: t.pic.clone(),
+                    status: t.status.clone(),
+                    grouping: t.grouping.clone(),
+                    kendala: t.kendala.clone(),
+                    clean_kendala,
+                    updated_by: t.updated_by.clone(),
+                    updated_at: t.updated_at.to_rfc3339(),
+                    request_kind: kind,
+                    is_processed,
+                    expected_done_status,
+                    source_kind: ticket_update_source(t.updated_by.as_deref()),
+                },
+            ));
+        }
+    }
+
+    // Urutkan: Menunggu proses paling atas, lalu waktu update terbaru di atas
+    items.sort_by(|a, b| {
+        a.1.is_processed
+            .cmp(&b.1.is_processed)
+            .then_with(|| b.0.cmp(&a.0))
+            .then_with(|| b.1.tanggal.cmp(&a.1.tanggal))
+            .then_with(|| b.1.id.cmp(&a.1.id))
+    });
+
+    let dto_list = items.into_iter().map(|(_, dto)| dto).collect();
+    (summary, dto_list)
+}
+
 fn compute_latest_pull_jam(tickets: &[SnapshotTicketRow]) -> Option<String> {
     let mut best: Option<(String, String)> = None;
     for t in tickets {
@@ -224,7 +401,14 @@ fn matches_source(t: &SnapshotTicketRow, source: &str) -> bool {
         "AC_AM" => src == "AC" || src == "AM",
         "TEMPAD" => src == "TOKO" || src == "AC" || src == "AM",
         "HO" => src == "HO",
-        "REQ_BATAL" => ticket_is_req_batal(t.kendala.as_deref()),
+        "REQ_BATAL" => {
+            ticket_is_req_batal(t.kendala.as_deref())
+                || t.status.trim().eq_ignore_ascii_case("sudah batal")
+        }
+        "TIDAK_BISA_POD" => {
+            ticket_is_tidak_bisa_pod(t.kendala.as_deref())
+                || t.status.trim().eq_ignore_ascii_case("sudah dikirim")
+        }
         "BELUM_LAPOR" => src == "NONE" && t.status.trim().eq_ignore_ascii_case("belum"),
         _ => true,
     }

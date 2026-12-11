@@ -30,5 +30,11 @@ export function getLastPhoneDigits(
  */
 export function isTicketDone(status: string | null | undefined): boolean {
   const s = (status ?? "").trim().toLowerCase();
-  return s === "selesai" || s === "done" || s === "closed";
+  return (
+    s === "selesai" ||
+    s === "done" ||
+    s === "closed" ||
+    s === "sudah batal" ||
+    s === "sudah dikirim"
+  );
 }

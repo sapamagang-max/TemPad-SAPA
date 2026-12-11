@@ -6,6 +6,7 @@ export type SheetColumnId =
   | "sla"
   | "status_pesanan"
   | "kategori_alasan"
+  | "bukti_otorisasi"
   | "deskripsi"
   | "aksi"
   | "jam"
@@ -105,6 +106,17 @@ export const SHEET_COLUMNS: SheetColumnDef[] = [
     maxWidth: 360,
     defaultVisible: true,
     sortable: true,
+    editable: true,
+  },
+  {
+    id: "bukti_otorisasi",
+    label: "Bukti / Otorisasi",
+    shortLabel: "Bukti",
+    defaultWidth: 172,
+    minWidth: 132,
+    maxWidth: 260,
+    defaultVisible: true,
+    sortable: false,
     editable: true,
   },
   {
@@ -232,7 +244,16 @@ export function readSheetLayoutPrefs(): SheetLayoutPrefs {
       }
     }
     for (const c of SHEET_COLUMNS) {
-      if (!order.includes(c.id)) order.push(c.id);
+      if (!order.includes(c.id)) {
+        if (c.id === "bukti_otorisasi") {
+          const descIdx = order.indexOf("deskripsi");
+          if (descIdx >= 0) {
+            order.splice(descIdx, 0, c.id);
+            continue;
+          }
+        }
+        order.push(c.id);
+      }
     }
 
     const hidden: SheetColumnId[] = Array.isArray(parsed.hidden)

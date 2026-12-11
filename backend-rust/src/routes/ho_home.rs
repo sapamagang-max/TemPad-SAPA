@@ -10,9 +10,9 @@ use uuid::Uuid;
 use crate::{
     auth::require_ho_session,
     error::HoError,
-    models::today_date_wib,
+    models::{shift_date, today_date_wib},
     routes::{ho_auth::normalize_preferences_json, AppState},
-    ticket_cache::compute_bento,
+    ticket_cache::{compute_bento, compute_special_requests},
 };
 
 #[derive(Deserialize)]
@@ -87,7 +87,18 @@ pub async fn bento(
         .await
         .map_err(|e| HoError::internal("memuat ringkasan Bento PIC", e))?;
 
+    let yesterday = shift_date(today, -1);
+    let yesterday_day = state
+        .tickets
+        .get_day(&state.pool, yesterday, false)
+        .await
+        .ok();
+
     let computed = compute_bento(&day, &normalized_pic);
+    let (special_requests_summary, _) = match yesterday_day.as_deref() {
+        Some(yday) => compute_special_requests(&[(&day, false), (yday, true)]),
+        None => compute_special_requests(&[(&day, false)]),
+    };
 
     let my_sla_breakdown: Vec<Value> = computed
         .my_sla_breakdown
@@ -168,6 +179,7 @@ pub async fn bento(
             "nationalPendingTickets": computed.national_pending_tickets,
             "myBranches": my_branches,
             "myTotalStores": my_total_stores,
+            "specialRequests": special_requests_summary,
         },
         "profile": my_profile,
         "user": session,
