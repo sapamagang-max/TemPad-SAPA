@@ -138,3 +138,40 @@ export interface SupervisorSession {
 }
 
 export type TempadSession = TokoSession | SupervisorSession;
+
+export interface BranchPicInfo {
+  cabang: string;
+  region: string | null;
+  koordinator: string | null;
+  pic_name: string | null;
+  pic_contact: PublicPicContact | null;
+}
+
+export interface DropdownOptionItem {
+  id: number;
+  label: string;
+  urutan: number;
+}
+
+export interface DropdownOptionsMap {
+  status: DropdownOptionItem[];
+  kondisi_motor: DropdownOptionItem[];
+  grouping: DropdownOptionItem[];
+  status_konfirmasi: DropdownOptionItem[];
+  alasan_req_batal?: DropdownOptionItem[];
+  alasan_pembatalan?: DropdownOptionItem[];
+}
+
+export interface AcStoreSummaryItem {
+  kode_toko: string;
+  nama_toko: string;
+  tipe_toko: "DS" | "REG" | null;
+  no_toko: string | null;
+  total_active: number;
+  belum_diisi: number;
+  dalam_proses: number;
+  selesai: number;
+  max_sla: string | null;
+  latest_jam: string | null;
+  last_updated_by: string | null;
+}

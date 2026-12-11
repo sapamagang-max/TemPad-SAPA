@@ -1,0 +1,222 @@
+use std::{env, path::Path};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppMode {
+    /// Mode lokal / VPS: jalankan HO dan TemPad di dua port sekaligus (HO_BIND & TEMPAD_BIND)
+    Dual,
+    /// Mode Railway / single-service HO: hanya jalankan Portal HO pada $PORT / BIND
+    Ho,
+    /// Mode Railway / single-service TemPad: hanya jalankan Portal TemPad pada $PORT / BIND
+    Tempad,
+    /// Mode Railway 1-service dengan 2 domain: routing otomatis berdasarkan HTTP Host header pada $PORT
+    Host,
+}
+
+impl AppMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Dual => "dual",
+            Self::Ho => "ho",
+            Self::Tempad => "tempad",
+            Self::Host => "host",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct AppConfig {
+    pub mode: AppMode,
+    pub database_url: String,
+    pub pg_max_connections: u32,
+    pub pg_min_connections: u32,
+    pub pg_statement_cache_capacity: usize,
+    pub ho_auth_secret: String,
+    pub tempad_auth_secret: String,
+    pub bind: String,
+    pub ho_bind: String,
+    pub tempad_bind: String,
+    pub ho_static_dir: String,
+    pub tempad_static_dir: String,
+    pub tempad_host: Option<String>,
+    pub cache_refresh_seconds: u64,
+    pub cookie_secure: bool,
+}
+
+impl AppConfig {
+    pub fn from_env() -> Result<Self, String> {
+        let database_url = env::var("DATABASE_URL")
+            .map_err(|_| "DATABASE_URL wajib diisi di environment / .env".to_string())?;
+        if database_url.trim().is_empty() {
+            return Err("DATABASE_URL tidak boleh kosong".to_string());
+        }
+
+        let ho_static_dir = env::var("HO_STATIC_DIR").unwrap_or_else(|_| "../out".to_string());
+        let tempad_static_dir =
+            env::var("TEMPAD_STATIC_DIR").unwrap_or_else(|_| "../../TemPad-SAPA/out".to_string());
+
+        let has_railway_port = env::var("PORT")
+            .ok()
+            .map(|p| !p.trim().is_empty())
+            .unwrap_or(false);
+
+        let mode = match env::var("APP_MODE")
+            .ok()
+            .as_deref()
+            .map(|s| s.trim().to_lowercase())
+            .as_deref()
+        {
+            Some("ho") => AppMode::Ho,
+            Some("tempad") => AppMode::Tempad,
+            Some("host") | Some("single") => AppMode::Host,
+            Some("dual") => AppMode::Dual,
+            Some(other) if !other.is_empty() => {
+                return Err(format!(
+                    "APP_MODE tidak dikenal: '{other}' (pilih: dual, ho, tempad, host)"
+                ));
+            }
+            _ => {
+                // Auto-deteksi Railway / PaaS saat variabel PORT diberikan oleh platform
+                if has_railway_port {
+                    let ho_exists = Path::new(&ho_static_dir).exists();
+                    let tempad_exists = Path::new(&tempad_static_dir).exists();
+                    if tempad_exists && !ho_exists {
+                        AppMode::Tempad
+                    } else {
+                        AppMode::Ho
+                    }
+                } else {
+                    AppMode::Dual
+                }
+            }
+        };
+
+        // Secret fallback: di mode TemPad-only cukup TEMPAD_AUTH_SECRET, di mode lain butuh HO_AUTH_SECRET (atau AUTH_SECRET)
+        let ho_secret_env = env::var("HO_AUTH_SECRET")
+            .or_else(|_| env::var("AUTH_SECRET"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let tempad_secret_env = env::var("TEMPAD_AUTH_SECRET")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let ho_auth_secret = match mode {
+            AppMode::Tempad => ho_secret_env
+                .or_else(|| tempad_secret_env.clone())
+                .ok_or_else(|| {
+                    "TEMPAD_AUTH_SECRET (atau AUTH_SECRET) wajib diisi (min 16 karakter)".to_string()
+                })?,
+            _ => ho_secret_env.ok_or_else(|| {
+                "HO_AUTH_SECRET (atau AUTH_SECRET) wajib diisi (min 16 karakter)".to_string()
+            })?,
+        };
+
+        if ho_auth_secret.len() < 16 {
+            return Err("HO_AUTH_SECRET / AUTH_SECRET minimal 16 karakter".to_string());
+        }
+
+        let tempad_auth_secret =
+            tempad_secret_env.unwrap_or_else(|| format!("{ho_auth_secret}_tempad"));
+        if tempad_auth_secret.len() < 16 {
+            return Err("TEMPAD_AUTH_SECRET minimal 16 karakter".to_string());
+        }
+
+        let pg_max_connections = env::var("PG_MAX_CONNECTIONS")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(15)
+            .clamp(2, 50);
+
+        let pg_min_connections = env::var("PG_MIN_CONNECTIONS")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(0)
+            .min(pg_max_connections);
+
+        // Default 0 agar aman untuk Supabase Transaction Pooler (PgBouncer port 6543)
+        let pg_statement_cache_capacity = env::var("PG_STATEMENT_CACHE_CAPACITY")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
+
+        let port_env = env::var("PORT")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+
+        let ho_bind = env::var("HO_BIND").unwrap_or_else(|_| {
+            if mode == AppMode::Ho {
+                if let Some(ref port) = port_env {
+                    return format!("0.0.0.0:{port}");
+                }
+            }
+            "0.0.0.0:8080".to_string()
+        });
+
+        let tempad_bind = env::var("TEMPAD_BIND").unwrap_or_else(|_| {
+            if mode == AppMode::Tempad {
+                if let Some(ref port) = port_env {
+                    return format!("0.0.0.0:{port}");
+                }
+            }
+            "0.0.0.0:8081".to_string()
+        });
+
+        let bind = env::var("BIND").unwrap_or_else(|_| {
+            if let Some(ref port) = port_env {
+                format!("0.0.0.0:{port}")
+            } else {
+                match mode {
+                    AppMode::Tempad => tempad_bind.clone(),
+                    _ => ho_bind.clone(),
+                }
+            }
+        });
+
+        let tempad_host = env::var("TEMPAD_HOST")
+            .ok()
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty());
+
+        // Di Railway/multi-service default lebih cepat (120 detik) agar perubahan cabang/toko dari HO cepat terlihat di TemPad
+        let default_refresh = match mode {
+            AppMode::Ho | AppMode::Tempad => 120,
+            _ => 300,
+        };
+        let cache_refresh_seconds = env::var("CACHE_REFRESH_SECONDS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(default_refresh)
+            .max(30);
+
+        // Auto-aktif HTTPS cookie saat berjalan di Railway jika COOKIE_SECURE tidak diset manual
+        let running_on_railway = env::var("RAILWAY_ENVIRONMENT").is_ok()
+            || env::var("RAILWAY_PUBLIC_DOMAIN").is_ok()
+            || env::var("RAILWAY_SERVICE_ID").is_ok();
+
+        let cookie_secure = match env::var("COOKIE_SECURE") {
+            Ok(v) => matches!(v.trim().to_lowercase().as_str(), "1" | "true" | "yes"),
+            Err(_) => running_on_railway,
+        };
+
+        Ok(Self {
+            mode,
+            database_url,
+            pg_max_connections,
+            pg_min_connections,
+            pg_statement_cache_capacity,
+            ho_auth_secret,
+            tempad_auth_secret,
+            bind,
+            ho_bind,
+            tempad_bind,
+            ho_static_dir,
+            tempad_static_dir,
+            tempad_host,
+            cache_refresh_seconds,
+            cookie_secure,
+        })
+    }
+}

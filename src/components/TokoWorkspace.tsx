@@ -13,7 +13,7 @@ import {
   RefreshCw,
   Send,
 } from "lucide-react";
-import type { DropdownOptionsMap } from "@/components/ReportDrawer";
+import type { DropdownOptionsMap } from "@/types/database";
 import { formatWibLongDate, shiftWibDate } from "@/lib/date";
 import { readDeviceCache, writeDeviceCache } from "@/lib/device-cache";
 import { isTicketDone } from "@/lib/utils";

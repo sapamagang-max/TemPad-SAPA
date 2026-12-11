@@ -31,6 +31,10 @@ yarn-error.log*
 # env files
 .env*
 !.env.example
+!backend-rust/.env.example
+
+# rust build artifacts
+/backend-rust/target/
 
 # vercel
 .vercel

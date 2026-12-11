@@ -17,7 +17,7 @@ import {
   parseTicketToAcSpreadsheet,
   type AcOrderStatus,
 } from "@/lib/ac-am-status";
-import type { DropdownOptionItem } from "@/components/ReportDrawer";
+import type { DropdownOptionItem } from "@/types/database";
 import { SyncSourceBadge } from "@/components/SyncSourceBadge";
 import type { MonitoringTicket } from "@/types/database";
 

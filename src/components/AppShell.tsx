@@ -11,8 +11,8 @@ import {
   Loader2,
   Store,
 } from "lucide-react";
-import type { BranchPicInfo } from "@/lib/pic-contact";
-import type { TempadSession } from "@/types/database";
+import { clearDeviceCacheByPrefix } from "@/lib/device-cache";
+import type { BranchPicInfo, TempadSession } from "@/types/database";
 
 interface AppShellProps {
   session: TempadSession;
@@ -29,8 +29,8 @@ export function AppShell({ session, branchInfo, children }: AppShellProps) {
     try {
       await fetch("/api/auth/logout", { method: "POST" });
     } finally {
-      router.push("/?ganti=1");
-      router.refresh();
+      clearDeviceCacheByPrefix("");
+      router.replace("/?ganti=1");
     }
   }
 

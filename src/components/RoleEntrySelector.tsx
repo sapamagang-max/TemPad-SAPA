@@ -13,6 +13,7 @@ import {
   X,
   ChevronRight,
 } from "lucide-react";
+import { clearDeviceCacheByPrefix } from "@/lib/device-cache";
 
 type SelectedRoleMode = "TOKO" | "AC_AM" | null;
 
@@ -85,6 +86,7 @@ export function RoleEntrySelector() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const prefillToko = searchParams.get("toko")?.trim().toUpperCase() || "";
+  const isGantiMode = searchParams.get("ganti") === "1";
 
   const [mode, setMode] = useState<SelectedRoleMode>(
     prefillToko ? "TOKO" : null
@@ -117,6 +119,22 @@ export function RoleEntrySelector() {
     }, 0);
     return () => clearTimeout(id);
   }, []);
+
+  // Auto-redirect jika sesi masih aktif (pengganti proxy.ts di mode static export)
+  useEffect(() => {
+    if (isGantiMode || prefillToko) return;
+    let cancelled = false;
+    fetch("/api/auth/me", { cache: "no-store" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (cancelled || !data?.ok || !data.session) return;
+        router.replace(data.session.role === "TOKO" ? "/toko" : "/ac-am");
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [isGantiMode, prefillToko, router]);
 
   useEffect(() => {
     if (mode !== "AC_AM" || branches.length > 0) return;
@@ -266,8 +284,8 @@ export function RoleEntrySelector() {
         kode_toko: data.session.kode_toko,
       });
 
+      clearDeviceCacheByPrefix("tempad:me");
       router.push(data.redirectTo || "/toko");
-      router.refresh();
     } catch {
       setErrorMsg("Tidak dapat terhubung ke server. Coba lagi.");
       setSubmittingKey(null);
@@ -307,6 +325,7 @@ export function RoleEntrySelector() {
         supervisor_name: data.session.supervisor_name,
       });
 
+      clearDeviceCacheByPrefix("tempad:me");
       router.push(data.redirectTo || "/ac-am");
       router.refresh();
     } catch {

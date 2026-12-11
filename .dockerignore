@@ -1,0 +1,14 @@
+.git
+.gitignore
+.DS_Store
+node_modules
+.next
+out
+backend-rust/target
+backend-rust/.env
+backend-rust/.env.*
+!backend-rust/.env.example
+.env
+.env.*
+!.env.example
+*.tsbuildinfo

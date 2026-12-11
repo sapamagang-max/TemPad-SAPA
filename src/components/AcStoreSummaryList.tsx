@@ -1,7 +1,7 @@
 "use client";
 
 import { ArrowRight, MessageCircle, Store } from "lucide-react";
-import type { AcStoreSummaryItem } from "@/app/api/ac-am/summary/route";
+import type { AcStoreSummaryItem } from "@/types/database";
 import { SlaBadge } from "@/components/SlaBadge";
 import { normalizePhoneDigits } from "@/lib/utils";
 

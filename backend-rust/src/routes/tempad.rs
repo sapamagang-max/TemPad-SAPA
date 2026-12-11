@@ -1,0 +1,1435 @@
+use std::collections::HashMap;
+
+use axum::{
+    extract::{Path, Query, State},
+    Json,
+};
+use axum_extra::extract::cookie::CookieJar;
+use chrono::NaiveDate;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sqlx::FromRow;
+
+use crate::{
+    auth::{
+        build_tempad_cookie, build_tempad_logout_cookie, create_tempad_token, get_tempad_session,
+        require_tempad_session, TempadSession,
+    },
+    error::TempadError,
+    models::{
+        clean_opt_str, get_sla_priority_score, is_sampai_tujuan, is_ticket_done,
+        parse_date_or_today, parse_jam_to_minutes, shift_date, today_string_wib,
+        DEFAULT_PEMBATALAN_CATEGORIES, DEFAULT_REQ_BATAL_CATEGORIES,
+    },
+    routes::AppState,
+};
+
+#[derive(Clone, Debug, Serialize, FromRow)]
+struct TempadTicketRow {
+    id: i64,
+    tanggal: NaiveDate,
+    jam: String,
+    tipe: String,
+    shipment: String,
+    kode_toko: Option<String>,
+    nama_toko: Option<String>,
+    cabang: Option<String>,
+    region: Option<String>,
+    nama_konsumen: Option<String>,
+    payment: Option<String>,
+    status_order_pusat: Option<String>,
+    order_type: Option<String>,
+    ship_date: Option<String>,
+    ship_hour: Option<String>,
+    sla: Option<String>,
+    nama_ac: Option<String>,
+    nama_am: Option<String>,
+    pic: Option<String>,
+    status: String,
+    kondisi_motor: Option<String>,
+    jumlah_personil: Option<i32>,
+    nama_pejabat: Option<String>,
+    kendala: Option<String>,
+    grouping: Option<String>,
+    status_konfirmasi_toko: Option<String>,
+    updated_by: Option<String>,
+    updated_at: chrono::DateTime<chrono::Utc>,
+    first_jam: Option<String>,
+    last_jam: Option<String>,
+    jam_count: Option<i32>,
+    jam_history: Option<Vec<String>>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct TempadTicketDto {
+    id: i64,
+    tanggal: String,
+    jam: String,
+    tipe: String,
+    shipment: String,
+    kode_toko: Option<String>,
+    nama_toko: Option<String>,
+    cabang: Option<String>,
+    region: Option<String>,
+    nama_konsumen: Option<String>,
+    payment: Option<String>,
+    status_order_pusat: Option<String>,
+    order_type: Option<String>,
+    ship_date: Option<String>,
+    ship_hour: Option<String>,
+    sla: Option<String>,
+    nama_ac: Option<String>,
+    nama_am: Option<String>,
+    pic: Option<String>,
+    status: String,
+    kondisi_motor: Option<String>,
+    jumlah_personil: Option<i32>,
+    nama_pejabat: Option<String>,
+    kendala: Option<String>,
+    grouping: Option<String>,
+    status_konfirmasi_toko: Option<String>,
+    updated_by: Option<String>,
+    updated_at: String,
+    first_jam: String,
+    last_jam: String,
+    jam_count: i32,
+    jam_history: Vec<String>,
+    previous_report_summary: Option<Value>,
+}
+
+impl TempadTicketDto {
+    fn from_row(r: TempadTicketRow) -> Self {
+        let history = r.jam_history.unwrap_or_else(|| vec![r.jam.clone()]);
+        let first_jam = r
+            .first_jam
+            .or_else(|| history.first().cloned())
+            .unwrap_or_else(|| r.jam.clone());
+        let last_jam = r
+            .last_jam
+            .or_else(|| history.last().cloned())
+            .unwrap_or_else(|| r.jam.clone());
+        let jam_count = r.jam_count.unwrap_or(history.len() as i32);
+
+        Self {
+            id: r.id,
+            tanggal: r.tanggal.format("%Y-%m-%d").to_string(),
+            jam: r.jam,
+            tipe: r.tipe,
+            shipment: r.shipment,
+            kode_toko: r.kode_toko,
+            nama_toko: r.nama_toko,
+            cabang: r.cabang,
+            region: r.region,
+            nama_konsumen: r.nama_konsumen,
+            payment: r.payment,
+            status_order_pusat: r.status_order_pusat,
+            order_type: r.order_type,
+            ship_date: r.ship_date,
+            ship_hour: r.ship_hour,
+            sla: r.sla,
+            nama_ac: r.nama_ac,
+            nama_am: r.nama_am,
+            pic: r.pic,
+            status: r.status,
+            kondisi_motor: r.kondisi_motor,
+            jumlah_personil: r.jumlah_personil,
+            nama_pejabat: r.nama_pejabat,
+            kendala: r.kendala,
+            grouping: r.grouping,
+            status_konfirmasi_toko: r.status_konfirmasi_toko,
+            updated_by: r.updated_by,
+            updated_at: r.updated_at.to_rfc3339(),
+            first_jam,
+            last_jam,
+            jam_count,
+            jam_history: history,
+            previous_report_summary: None,
+        }
+    }
+}
+
+fn is_unresponded(t: &TempadTicketDto) -> bool {
+    let s = t.status.trim().to_lowercase();
+    (s.is_empty() || s == "belum")
+        && t.updated_by
+            .as_deref()
+            .map(|u| u.trim().is_empty())
+            .unwrap_or(true)
+}
+
+fn sort_tempad_tickets(tickets: &mut [TempadTicketDto], is_toko: bool) {
+    if is_toko {
+        tickets.sort_by(|a, b| {
+            let a_unresp = if is_unresponded(a) { 0 } else { 1 };
+            let b_unresp = if is_unresponded(b) { 0 } else { 1 };
+            a_unresp
+                .cmp(&b_unresp)
+                .then_with(|| {
+                    let ad = if is_ticket_done(&a.status) { 1 } else { 0 };
+                    let bd = if is_ticket_done(&b.status) { 1 } else { 0 };
+                    ad.cmp(&bd)
+                })
+                .then_with(|| {
+                    get_sla_priority_score(b.sla.as_deref())
+                        .cmp(&get_sla_priority_score(a.sla.as_deref()))
+                })
+                .then_with(|| parse_jam_to_minutes(&b.last_jam).cmp(&parse_jam_to_minutes(&a.last_jam)))
+                .then_with(|| a.shipment.cmp(&b.shipment))
+        });
+    } else {
+        tickets.sort_by(|a, b| {
+            parse_jam_to_minutes(&b.last_jam)
+                .cmp(&parse_jam_to_minutes(&a.last_jam))
+                .then_with(|| {
+                    a.nama_ac
+                        .as_deref()
+                        .unwrap_or("")
+                        .cmp(b.nama_ac.as_deref().unwrap_or(""))
+                })
+                .then_with(|| {
+                    a.kode_toko
+                        .as_deref()
+                        .unwrap_or("")
+                        .cmp(b.kode_toko.as_deref().unwrap_or(""))
+                })
+                .then_with(|| a.shipment.cmp(&b.shipment))
+        });
+    }
+}
+
+/// GET /api/health
+pub async fn health(State(state): State<AppState>) -> Json<Value> {
+    let db_ok = sqlx::query_scalar::<_, i32>("SELECT 1")
+        .fetch_one(&state.pool)
+        .await
+        .is_ok();
+    let logs_ok = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*)::BIGINT FROM public.tempad_submission_logs LIMIT 1",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .is_ok();
+    let cache = state.cache.read().await;
+
+    Json(json!({
+        "ok": db_ok,
+        "engine": "rust-axum-sqlx",
+        "masterTokoCount": cache.stores.len(),
+        "logsReady": logs_ok,
+        "message": if logs_ok {
+            "Tabel tempad_submission_logs siap digunakan."
+        } else {
+            "Tabel tempad_submission_logs belum dibuat (jalankan supabase/012_tempad_logs.sql)."
+        }
+    }))
+}
+
+// ============================================================================
+// Auth / Session Selection (RAM-backed lookup -> <1ms!)
+// ============================================================================
+
+#[derive(Deserialize)]
+#[serde(tag = "role")]
+pub enum SelectSessionBody {
+    #[serde(rename = "TOKO")]
+    Toko {
+        kode_toko: String,
+        #[serde(default)]
+        actor_name: String,
+        #[serde(default)]
+        actor_position: String,
+    },
+    #[serde(rename = "AC")]
+    Ac {
+        cabang: String,
+        supervisor_name: String,
+    },
+    #[serde(rename = "AM")]
+    Am {
+        cabang: String,
+        supervisor_name: String,
+    },
+}
+
+/// POST /api/auth/select
+pub async fn select_session(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Json(body): Json<SelectSessionBody>,
+) -> Result<(CookieJar, Json<Value>), TempadError> {
+    let cache = state.cache.read().await;
+
+    let (session, redirect_to) = match body {
+        SelectSessionBody::Toko {
+            kode_toko,
+            actor_name,
+            actor_position,
+        } => {
+            let code = kode_toko.trim().to_uppercase();
+            if code.len() < 2 {
+                return Err(TempadError::bad_request("Kode toko minimal 2 karakter."));
+            }
+            let store = cache.get_store(&code).ok_or_else(|| {
+                TempadError::not_found(format!(
+                    "Kode toko \"{code}\" tidak ditemukan di master toko."
+                ))
+            })?;
+
+            let tipe_toko = match store.tipe_toko.as_deref() {
+                Some("DS") => Some("DS".to_string()),
+                Some("REG") => Some("REG".to_string()),
+                _ => None,
+            };
+
+            (
+                TempadSession::Toko {
+                    kode_toko: store.kode_toko.clone(),
+                    nama_toko: store.nama_toko.clone(),
+                    cabang: store
+                        .cabang
+                        .clone()
+                        .unwrap_or_else(|| "-".to_string()),
+                    tipe_toko,
+                    nama_ac: store.nama_ac.clone(),
+                    nama_am: store.nama_am.clone(),
+                    actor_name: actor_name.trim().chars().take(60).collect(),
+                    actor_position: actor_position.trim().chars().take(30).collect(),
+                },
+                "/toko",
+            )
+        }
+        SelectSessionBody::Ac {
+            cabang,
+            supervisor_name,
+        } => {
+            let cab = cabang.trim();
+            let sup = supervisor_name.trim();
+            if cab.is_empty() || sup.len() < 2 {
+                return Err(TempadError::bad_request("Cabang dan Nama AC wajib dipilih."));
+            }
+            let matched = cache
+                .supervisors
+                .iter()
+                .find(|s| {
+                    s.role == "AC"
+                        && s.nama.eq_ignore_ascii_case(sup)
+                        && (cab == "-" || s.cabang.eq_ignore_ascii_case(cab))
+                })
+                .ok_or_else(|| {
+                    TempadError::not_found(format!(
+                        "Nama AC \"{sup}\" tidak ditemukan di cabang {cab}."
+                    ))
+                })?;
+
+            (
+                TempadSession::Ac {
+                    cabang: matched.cabang.clone(),
+                    supervisor_name: matched.nama.clone(),
+                },
+                "/ac-am",
+            )
+        }
+        SelectSessionBody::Am {
+            cabang,
+            supervisor_name,
+        } => {
+            let cab = cabang.trim();
+            let sup = supervisor_name.trim();
+            if cab.is_empty() || sup.len() < 2 {
+                return Err(TempadError::bad_request("Cabang dan Nama AM wajib dipilih."));
+            }
+            let matched = cache
+                .supervisors
+                .iter()
+                .find(|s| {
+                    s.role == "AM"
+                        && s.nama.eq_ignore_ascii_case(sup)
+                        && (cab == "-" || s.cabang.eq_ignore_ascii_case(cab))
+                })
+                .ok_or_else(|| {
+                    TempadError::not_found(format!(
+                        "Nama AM \"{sup}\" tidak ditemukan di cabang {cab}."
+                    ))
+                })?;
+
+            (
+                TempadSession::Am {
+                    cabang: matched.cabang.clone(),
+                    supervisor_name: matched.nama.clone(),
+                },
+                "/ac-am",
+            )
+        }
+    };
+
+    drop(cache);
+
+    let token = create_tempad_token(&session, &state.config.tempad_auth_secret)
+        .map_err(TempadError::internal)?;
+    let jar = jar.add(build_tempad_cookie(token, state.config.cookie_secure));
+
+    Ok((
+        jar,
+        Json(json!({
+            "ok": true,
+            "redirectTo": redirect_to,
+            "session": session,
+        })),
+    ))
+}
+
+/// POST /api/auth/logout
+pub async fn logout(State(state): State<AppState>, jar: CookieJar) -> (CookieJar, Json<Value>) {
+    let jar = jar.add(build_tempad_logout_cookie(state.config.cookie_secure));
+    (jar, Json(json!({ "ok": true })))
+}
+
+/// GET /api/auth/me — 100% dari RAM cache (<0.1ms)
+pub async fn me(
+    State(state): State<AppState>,
+    jar: CookieJar,
+) -> Result<Json<Value>, TempadError> {
+    let Some(session) = get_tempad_session(&jar, &state.config.tempad_auth_secret) else {
+        return Err(TempadError::unauthorized(
+            "Belum ada toko atau AC/AM yang dipilih.",
+        ));
+    };
+
+    let cache = state.cache.read().await;
+    let branch_info = cache.get_branch_pic_info(session.cabang());
+
+    Ok(Json(json!({
+        "ok": true,
+        "session": session,
+        "branchInfo": branch_info,
+        "todayWib": today_string_wib(),
+    })))
+}
+
+// ============================================================================
+// Lookups (100% dari RAM Cache -> <0.5ms, 0 DB Queries!)
+// ============================================================================
+
+/// GET /api/lookup/branches
+pub async fn lookup_branches(State(state): State<AppState>) -> Json<Value> {
+    let cache = state.cache.read().await;
+    let mut branches: Vec<Value> = cache
+        .branches
+        .iter()
+        .map(|b| json!({ "cabang": b.cabang, "region": b.region }))
+        .collect();
+    branches.sort_by(|a, b| {
+        a.get("cabang")
+            .and_then(|v| v.as_str())
+            .cmp(&b.get("cabang").and_then(|v| v.as_str()))
+    });
+
+    Json(json!({ "ok": true, "branches": branches }))
+}
+
+#[derive(Deserialize)]
+pub struct LookupStoresQuery {
+    pub q: Option<String>,
+    pub cabang: Option<String>,
+}
+
+/// GET /api/lookup/stores
+pub async fn lookup_stores(
+    State(state): State<AppState>,
+    Query(q): Query<LookupStoresQuery>,
+) -> Json<Value> {
+    let raw_q = q.q.as_deref().unwrap_or("");
+    let cache = state.cache.read().await;
+    let stores: Vec<Value> = cache
+        .search_stores(raw_q, q.cabang.as_deref(), 12)
+        .into_iter()
+        .map(|s| {
+            // Kolom publik aman saja (tanpa no_toko/no_ac/no_am)
+            json!({
+                "kode_toko": s.kode_toko,
+                "nama_toko": s.nama_toko,
+                "cabang": s.cabang,
+                "tipe_toko": s.tipe_toko,
+                "nama_ac": s.nama_ac,
+                "nama_am": s.nama_am,
+            })
+        })
+        .collect();
+
+    Json(json!({ "ok": true, "stores": stores }))
+}
+
+#[derive(Deserialize)]
+pub struct LookupSupervisorsQuery {
+    pub q: Option<String>,
+    pub cabang: Option<String>,
+    pub role: Option<String>,
+}
+
+/// GET /api/lookup/supervisors — dari indeks RAM pre-agregasi (<0.1ms, bebas limit 1500!)
+pub async fn lookup_supervisors(
+    State(state): State<AppState>,
+    Query(q): Query<LookupSupervisorsQuery>,
+) -> Json<Value> {
+    let raw_q = q.q.as_deref().unwrap_or("");
+    let role_filter = match q.role.as_deref().map(|s| s.trim().to_uppercase()).as_deref() {
+        Some("AC") => "AC",
+        Some("AM") => "AM",
+        _ => "ALL",
+    };
+
+    let cache = state.cache.read().await;
+    let supervisors: Vec<Value> = cache
+        .search_supervisors(raw_q, q.cabang.as_deref(), role_filter, 20)
+        .into_iter()
+        .map(|s| json!(s))
+        .collect();
+
+    Json(json!({ "ok": true, "supervisors": supervisors }))
+}
+
+// ============================================================================
+// Dropdown Options (RAM-cached)
+// ============================================================================
+
+/// GET /api/options
+pub async fn get_options(State(state): State<AppState>) -> Json<Value> {
+    let cache = state.cache.read().await;
+
+    let mut status = Vec::new();
+    let mut kondisi_motor = Vec::new();
+    let mut grouping = Vec::new();
+    let mut status_konfirmasi = Vec::new();
+    let mut alasan_req_batal = Vec::new();
+    let mut alasan_pembatalan = Vec::new();
+
+    for opt in &cache.dropdowns {
+        if !opt.is_active {
+            continue;
+        }
+        let item = json!({
+            "id": opt.id,
+            "label": opt.label,
+            "urutan": opt.urutan,
+        });
+        match opt.kategori.as_str() {
+            "status" => status.push(item),
+            "kondisi_motor" => kondisi_motor.push(item),
+            "grouping" => grouping.push(item),
+            "status_konfirmasi" => status_konfirmasi.push(item),
+            "alasan_req_batal" => alasan_req_batal.push(item),
+            "alasan_pembatalan" => alasan_pembatalan.push(item),
+            _ => {}
+        }
+    }
+
+    if alasan_req_batal.is_empty() {
+        for (idx, lbl) in DEFAULT_REQ_BATAL_CATEGORIES.iter().enumerate() {
+            alasan_req_batal.push(json!({
+                "id": -((idx as i32) + 1),
+                "label": lbl,
+                "urutan": idx + 1,
+            }));
+        }
+    }
+
+    if alasan_pembatalan.is_empty() {
+        for (idx, lbl) in DEFAULT_PEMBATALAN_CATEGORIES.iter().enumerate() {
+            alasan_pembatalan.push(json!({
+                "id": -(100 + (idx as i32) + 1),
+                "label": lbl,
+                "urutan": idx + 1,
+            }));
+        }
+    }
+
+    Json(json!({
+        "ok": true,
+        "options": {
+            "status": status,
+            "kondisi_motor": kondisi_motor,
+            "grouping": grouping,
+            "status_konfirmasi": status_konfirmasi,
+            "alasan_req_batal": alasan_req_batal,
+            "alasan_pembatalan": alasan_pembatalan,
+        }
+    }))
+}
+
+#[derive(Deserialize)]
+pub struct CreateReqBatalBody {
+    pub label: String,
+}
+
+/// POST /api/options/req-batal
+pub async fn create_req_batal_option(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Json(body): Json<CreateReqBatalBody>,
+) -> Result<Json<Value>, TempadError> {
+    let _session = require_tempad_session(&jar, &state.config.tempad_auth_secret)?;
+    let label = body.label.trim();
+    if label.len() < 2 || label.len() > 80 {
+        return Err(TempadError::bad_request(
+            "Nama kategori alasan harus 2–80 karakter.",
+        ));
+    }
+
+    let existing: Vec<(i32, String, i32, bool)> = sqlx::query_as(
+        "SELECT id, label, urutan, is_active FROM public.dropdown_options WHERE kategori = 'alasan_req_batal' ORDER BY urutan ASC",
+    )
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|e| TempadError::internal(e.to_string()))?;
+
+    if existing.is_empty() {
+        for (idx, def_lbl) in DEFAULT_REQ_BATAL_CATEGORIES.iter().enumerate() {
+            let _ = sqlx::query(
+                "INSERT INTO public.dropdown_options (kategori, label, urutan, is_active) VALUES ('alasan_req_batal', $1, $2, true) ON CONFLICT (kategori, label) DO NOTHING",
+            )
+            .bind(*def_lbl)
+            .bind((idx + 1) as i32)
+            .execute(&state.pool)
+            .await;
+        }
+    }
+
+    if let Some((id, ex_label, urutan, is_active)) = existing
+        .iter()
+        .find(|(_, l, _, _)| l.trim().eq_ignore_ascii_case(label))
+    {
+        if !*is_active {
+            let _ = sqlx::query("UPDATE public.dropdown_options SET is_active = true WHERE id = $1")
+                .bind(*id)
+                .execute(&state.pool)
+                .await;
+            let _ = state.cache.refresh_dropdowns(&state.pool).await;
+        }
+        return Ok(Json(json!({
+            "ok": true,
+            "option": { "id": id, "label": ex_label, "urutan": urutan }
+        })));
+    }
+
+    let max_urutan = existing
+        .iter()
+        .map(|(_, _, u, _)| *u)
+        .max()
+        .unwrap_or(DEFAULT_REQ_BATAL_CATEGORIES.len() as i32)
+        .max(DEFAULT_REQ_BATAL_CATEGORIES.len() as i32);
+
+    let created: (i32, String, i32) = sqlx::query_as(
+        "INSERT INTO public.dropdown_options (kategori, label, urutan, is_active) VALUES ('alasan_req_batal', $1, $2, true) RETURNING id, label, urutan",
+    )
+    .bind(label)
+    .bind(max_urutan + 1)
+    .fetch_one(&state.pool)
+    .await
+    .map_err(|e| TempadError::internal(e.to_string()))?;
+
+    let _ = state.cache.refresh_dropdowns(&state.pool).await;
+
+    Ok(Json(json!({
+        "ok": true,
+        "option": { "id": created.0, "label": created.1, "urutan": created.2 }
+    })))
+}
+
+// ============================================================================
+// Tickets (membaca `monitoring_shipment_latest` berindeks -> <5ms!)
+// ============================================================================
+
+#[derive(Deserialize)]
+pub struct TempadTicketsQuery {
+    pub tanggal: Option<String>,
+    #[serde(rename = "includeYesterday")]
+    pub include_yesterday: Option<String>,
+    #[serde(rename = "showSampaiTujuan")]
+    pub show_sampai_tujuan: Option<String>,
+    pub kode_toko: Option<String>,
+}
+
+async fn fetch_scoped_snapshot_tickets(
+    state: &AppState,
+    session: &TempadSession,
+    dates: &[NaiveDate],
+    filter_kode_toko: Option<&str>,
+) -> Result<Vec<TempadTicketRow>, TempadError> {
+    match session {
+        TempadSession::Toko { kode_toko, .. } => sqlx::query_as::<_, TempadTicketRow>(
+            r#"
+            SELECT
+              latest_ticket_id AS id, tanggal, jam, tipe, shipment,
+              kode_toko, nama_toko, cabang, region, nama_konsumen, payment,
+              status_order_pusat, order_type, ship_date, ship_hour, sla,
+              nama_ac, nama_am, pic, status, kondisi_motor, jumlah_personil,
+              nama_pejabat, kendala, grouping, status_konfirmasi_toko,
+              updated_by, updated_at, first_jam, last_jam, jam_count, jam_history
+            FROM public.monitoring_shipment_latest
+            WHERE tanggal = ANY($1)
+              AND kode_toko = $2
+            "#,
+        )
+        .bind(dates)
+        .bind(kode_toko)
+        .fetch_all(&state.pool)
+        .await
+        .map_err(|e| TempadError::internal(e.to_string())),
+        TempadSession::Ac {
+            cabang,
+            supervisor_name,
+        } => {
+            let cab_opt = if cabang == "-" { None } else { Some(cabang.as_str()) };
+            sqlx::query_as::<_, TempadTicketRow>(
+                r#"
+                SELECT
+                  latest_ticket_id AS id, tanggal, jam, tipe, shipment,
+                  kode_toko, nama_toko, cabang, region, nama_konsumen, payment,
+                  status_order_pusat, order_type, ship_date, ship_hour, sla,
+                  nama_ac, nama_am, pic, status, kondisi_motor, jumlah_personil,
+                  nama_pejabat, kendala, grouping, status_konfirmasi_toko,
+                  updated_by, updated_at, first_jam, last_jam, jam_count, jam_history
+                FROM public.monitoring_shipment_latest
+                WHERE tanggal = ANY($1)
+                  AND ($2::TEXT IS NULL OR cabang = $2)
+                  AND LOWER(nama_ac) = LOWER($3)
+                  AND ($4::TEXT IS NULL OR kode_toko = $4)
+                "#,
+            )
+            .bind(dates)
+            .bind(cab_opt)
+            .bind(supervisor_name)
+            .bind(filter_kode_toko)
+            .fetch_all(&state.pool)
+            .await
+            .map_err(|e| TempadError::internal(e.to_string()))
+        }
+        TempadSession::Am {
+            cabang,
+            supervisor_name,
+        } => {
+            let cab_opt = if cabang == "-" { None } else { Some(cabang.as_str()) };
+            sqlx::query_as::<_, TempadTicketRow>(
+                r#"
+                SELECT
+                  latest_ticket_id AS id, tanggal, jam, tipe, shipment,
+                  kode_toko, nama_toko, cabang, region, nama_konsumen, payment,
+                  status_order_pusat, order_type, ship_date, ship_hour, sla,
+                  nama_ac, nama_am, pic, status, kondisi_motor, jumlah_personil,
+                  nama_pejabat, kendala, grouping, status_konfirmasi_toko,
+                  updated_by, updated_at, first_jam, last_jam, jam_count, jam_history
+                FROM public.monitoring_shipment_latest
+                WHERE tanggal = ANY($1)
+                  AND ($2::TEXT IS NULL OR cabang = $2)
+                  AND LOWER(nama_am) = LOWER($3)
+                  AND ($4::TEXT IS NULL OR kode_toko = $4)
+                "#,
+            )
+            .bind(dates)
+            .bind(cab_opt)
+            .bind(supervisor_name)
+            .bind(filter_kode_toko)
+            .fetch_all(&state.pool)
+            .await
+            .map_err(|e| TempadError::internal(e.to_string()))
+        }
+    }
+}
+
+async fn fetch_scoped_latest_date(state: &AppState, session: &TempadSession) -> Option<String> {
+    let date_opt: Option<NaiveDate> = match session {
+        TempadSession::Toko { kode_toko, .. } => sqlx::query_scalar(
+            "SELECT tanggal FROM public.monitoring_shipment_latest WHERE kode_toko = $1 ORDER BY tanggal DESC LIMIT 1",
+        )
+        .bind(kode_toko)
+        .fetch_optional(&state.pool)
+        .await
+        .ok()
+        .flatten(),
+        TempadSession::Ac {
+            cabang,
+            supervisor_name,
+        } => {
+            let cab_opt = if cabang == "-" { None } else { Some(cabang.as_str()) };
+            sqlx::query_scalar(
+                "SELECT tanggal FROM public.monitoring_shipment_latest WHERE ($1::TEXT IS NULL OR cabang = $1) AND LOWER(nama_ac) = LOWER($2) ORDER BY tanggal DESC LIMIT 1",
+            )
+            .bind(cab_opt)
+            .bind(supervisor_name)
+            .fetch_optional(&state.pool)
+            .await
+            .ok()
+            .flatten()
+        }
+        TempadSession::Am {
+            cabang,
+            supervisor_name,
+        } => {
+            let cab_opt = if cabang == "-" { None } else { Some(cabang.as_str()) };
+            sqlx::query_scalar(
+                "SELECT tanggal FROM public.monitoring_shipment_latest WHERE ($1::TEXT IS NULL OR cabang = $1) AND LOWER(nama_am) = LOWER($2) ORDER BY tanggal DESC LIMIT 1",
+            )
+            .bind(cab_opt)
+            .bind(supervisor_name)
+            .fetch_optional(&state.pool)
+            .await
+            .ok()
+            .flatten()
+        }
+    };
+    date_opt.map(|d| d.format("%Y-%m-%d").to_string())
+}
+
+/// GET /api/tickets
+pub async fn get_tickets(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Query(q): Query<TempadTicketsQuery>,
+) -> Result<Json<Value>, TempadError> {
+    let session = require_tempad_session(&jar, &state.config.tempad_auth_secret)?;
+    let tanggal = parse_date_or_today(q.tanggal.as_deref());
+    let yesterday = shift_date(tanggal, -1);
+    let include_yesterday = q.include_yesterday.as_deref() == Some("1");
+    let show_sampai = q.show_sampai_tujuan.as_deref() != Some("0");
+    let filter_kode = q
+        .kode_toko
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_uppercase());
+
+    let dates = if include_yesterday {
+        vec![tanggal, yesterday]
+    } else {
+        vec![tanggal]
+    };
+
+    let rows = fetch_scoped_snapshot_tickets(&state, &session, &dates, filter_kode.as_deref()).await?;
+
+    let mut today_tickets = Vec::new();
+    let mut yesterday_tickets = Vec::new();
+    let mut hidden_today = 0usize;
+    let mut hidden_yesterday = 0usize;
+
+    for row in rows {
+        let is_today = row.tanggal == tanggal;
+        if !show_sampai && is_sampai_tujuan(row.status_order_pusat.as_deref()) {
+            if is_today {
+                hidden_today += 1;
+            } else {
+                hidden_yesterday += 1;
+            }
+            continue;
+        }
+        let dto = TempadTicketDto::from_row(row);
+        if is_today {
+            today_tickets.push(dto);
+        } else {
+            yesterday_tickets.push(dto);
+        }
+    }
+
+    let is_toko = matches!(session, TempadSession::Toko { .. });
+    sort_tempad_tickets(&mut today_tickets, is_toko);
+    sort_tempad_tickets(&mut yesterday_tickets, is_toko);
+
+    let latest_available_date = if today_tickets.is_empty() && yesterday_tickets.is_empty() {
+        fetch_scoped_latest_date(&state, &session).await
+    } else {
+        None
+    };
+
+    Ok(Json(json!({
+        "ok": true,
+        "tanggal": tanggal.format("%Y-%m-%d").to_string(),
+        "yesterdayTanggal": yesterday.format("%Y-%m-%d").to_string(),
+        "latestAvailableDate": latest_available_date,
+        "hiddenSampaiTujuanCount": hidden_today,
+        "yesterdayHiddenSampaiTujuanCount": hidden_yesterday,
+        "tickets": today_tickets,
+        "yesterdayTickets": yesterday_tickets,
+    })))
+}
+
+// ============================================================================
+// Ownership Check + Single & Batch Atomic Updates
+// ============================================================================
+
+#[derive(FromRow)]
+struct OwnershipRow {
+    id: i64,
+    tanggal: NaiveDate,
+    tipe: String,
+    shipment: String,
+    kode_toko: Option<String>,
+    cabang: Option<String>,
+    nama_ac: Option<String>,
+    nama_am: Option<String>,
+    kondisi_motor: Option<String>,
+    jumlah_personil: Option<i32>,
+    nama_pejabat: Option<String>,
+    grouping: Option<String>,
+    kendala: Option<String>,
+}
+
+fn verify_ownership(ticket: &OwnershipRow, session: &TempadSession) -> bool {
+    match session {
+        TempadSession::Toko { kode_toko, .. } => ticket
+            .kode_toko
+            .as_deref()
+            .map(|k| k.trim().eq_ignore_ascii_case(kode_toko.trim()))
+            .unwrap_or(false),
+        TempadSession::Ac {
+            cabang,
+            supervisor_name,
+        } => {
+            let branch_ok = cabang == "-"
+                || ticket
+                    .cabang
+                    .as_deref()
+                    .map(|c| c.trim().eq_ignore_ascii_case(cabang.trim()))
+                    .unwrap_or(false);
+            let name_ok = ticket
+                .nama_ac
+                .as_deref()
+                .map(|n| n.trim().eq_ignore_ascii_case(supervisor_name.trim()))
+                .unwrap_or(false);
+            branch_ok && name_ok
+        }
+        TempadSession::Am {
+            cabang,
+            supervisor_name,
+        } => {
+            let branch_ok = cabang == "-"
+                || ticket
+                    .cabang
+                    .as_deref()
+                    .map(|c| c.trim().eq_ignore_ascii_case(cabang.trim()))
+                    .unwrap_or(false);
+            let name_ok = ticket
+                .nama_am
+                .as_deref()
+                .map(|n| n.trim().eq_ignore_ascii_case(supervisor_name.trim()))
+                .unwrap_or(false);
+            branch_ok && name_ok
+        }
+    }
+}
+
+/// Membedakan field absen (`None`) vs `Some(None)` (null eksplisit) vs `Some(Some(val))`
+fn deserialize_opt_nullable<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Some(Option::deserialize(deserializer)?))
+}
+
+#[derive(Deserialize)]
+pub struct UpdateTicketReport {
+    pub status: String,
+    #[serde(default, deserialize_with = "deserialize_opt_nullable")]
+    pub kondisi_motor: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_opt_nullable")]
+    pub jumlah_personil: Option<Option<i32>>,
+    #[serde(default, deserialize_with = "deserialize_opt_nullable")]
+    pub nama_pejabat: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_opt_nullable")]
+    pub kendala: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_opt_nullable")]
+    pub grouping: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_opt_nullable")]
+    pub status_konfirmasi_toko: Option<Option<String>>,
+}
+
+impl UpdateTicketReport {
+    fn validate(&self) -> Result<(), TempadError> {
+        if self.status.trim().is_empty() || self.status.trim().len() > 80 {
+            return Err(TempadError::bad_request("Status wajib dipilih."));
+        }
+        if let Some(Some(p)) = self.jumlah_personil {
+            if !(0..=99).contains(&p) {
+                return Err(TempadError::bad_request(
+                    "Jumlah personil harus angka bulat antara 0–99.",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+async fn apply_update_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    session: &TempadSession,
+    ticket: &OwnershipRow,
+    report: &UpdateTicketReport,
+) -> Result<TempadTicketDto, TempadError> {
+    let now = chrono::Utc::now();
+
+    let next_status = report.status.trim().to_string();
+    let default_konfirmasi = if matches!(session, TempadSession::Toko { .. }) {
+        "Sudah Chat / Telepon Toko"
+    } else {
+        "Sudah Follow Up AC/AM"
+    };
+    let next_konfirmasi = match &report.status_konfirmasi_toko {
+        Some(v) => clean_opt_str(v.clone()).unwrap_or_else(|| default_konfirmasi.to_string()),
+        None => default_konfirmasi.to_string(),
+    };
+
+    let (set_motor, val_motor) = match &report.kondisi_motor {
+        Some(v) => (true, clean_opt_str(v.clone())),
+        None => (false, None),
+    };
+    let (set_personil, val_personil) = match report.jumlah_personil {
+        Some(v) => (true, v),
+        None => (false, None),
+    };
+    let (set_pejabat, val_pejabat) = match &report.nama_pejabat {
+        Some(v) => (true, clean_opt_str(v.clone())),
+        None => (false, None),
+    };
+    let (set_kendala, val_kendala) = match &report.kendala {
+        Some(v) => (true, clean_opt_str(v.clone())),
+        None => (false, None),
+    };
+    let (set_grouping, val_grouping) = match &report.grouping {
+        Some(v) => (true, clean_opt_str(v.clone())),
+        None => (false, None),
+    };
+
+    let updated_by = session.build_updated_by(
+        val_pejabat
+            .as_deref()
+            .or(ticket.nama_pejabat.as_deref()),
+    );
+
+    let updated_rows = sqlx::query_as::<_, TempadTicketRow>(
+        r#"
+        UPDATE public.monitoring_tickets
+        SET
+          status = $1,
+          status_konfirmasi_toko = $2,
+          kondisi_motor = CASE WHEN $3 THEN $4 ELSE kondisi_motor END,
+          jumlah_personil = CASE WHEN $5 THEN $6 ELSE jumlah_personil END,
+          nama_pejabat = CASE WHEN $7 THEN $8 ELSE nama_pejabat END,
+          kendala = CASE WHEN $9 THEN $10 ELSE kendala END,
+          grouping = CASE WHEN $11 THEN $12 ELSE grouping END,
+          updated_by = $13,
+          updated_at = $14
+        WHERE tanggal = $15 AND tipe = $16 AND shipment = $17
+        RETURNING
+          id, tanggal, jam, tipe, shipment,
+          kode_toko, nama_toko, cabang, region, nama_konsumen, payment,
+          status_order_pusat, order_type, ship_date, ship_hour, sla,
+          nama_ac, nama_am, pic, status, kondisi_motor, jumlah_personil,
+          nama_pejabat, kendala, grouping, status_konfirmasi_toko,
+          updated_by, updated_at,
+          jam AS first_jam, jam AS last_jam, 1 AS jam_count, ARRAY[jam] AS jam_history
+        "#,
+    )
+    .persistent(false)
+    .bind(&next_status)
+    .bind(&next_konfirmasi)
+    .bind(set_motor)
+    .bind(&val_motor)
+    .bind(set_personil)
+    .bind(val_personil)
+    .bind(set_pejabat)
+    .bind(&val_pejabat)
+    .bind(set_kendala)
+    .bind(&val_kendala)
+    .bind(set_grouping)
+    .bind(&val_grouping)
+    .bind(&updated_by)
+    .bind(now)
+    .bind(ticket.tanggal)
+    .bind(&ticket.tipe)
+    .bind(&ticket.shipment)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(|e| TempadError::internal(e.to_string()))?;
+
+    let target = updated_rows
+        .iter()
+        .find(|r| r.id == ticket.id)
+        .or_else(|| updated_rows.last())
+        .cloned()
+        .ok_or_else(|| TempadError::internal("Tiket gagal diperbarui."))?;
+
+    // Catat log audit ke tempad_submission_logs (best-effort; jika tabel belum ada tidak membatalkan)
+    let (actor_name, actor_pos): (String, Option<String>) = match session {
+        TempadSession::Toko {
+            actor_name,
+            actor_position,
+            ..
+        } => {
+            let name = val_pejabat
+                .clone()
+                .or_else(|| {
+                    let t = actor_name.trim();
+                    if t.is_empty() {
+                        None
+                    } else {
+                        Some(t.to_string())
+                    }
+                })
+                .unwrap_or_else(|| "Tim Toko".to_string());
+            let pos = if actor_position.trim().is_empty() {
+                None
+            } else {
+                Some(actor_position.trim().to_string())
+            };
+            (name, pos)
+        }
+        TempadSession::Ac {
+            supervisor_name, ..
+        } => (supervisor_name.clone(), Some("AC".to_string())),
+        TempadSession::Am {
+            supervisor_name, ..
+        } => (supervisor_name.clone(), Some("AM".to_string())),
+    };
+
+    let kode_toko_log = ticket
+        .kode_toko
+        .clone()
+        .unwrap_or_else(|| match session {
+            TempadSession::Toko { kode_toko, .. } => kode_toko.clone(),
+            _ => "-".to_string(),
+        });
+
+    let _ = sqlx::query(
+        r#"
+        INSERT INTO public.tempad_submission_logs (
+          tanggal, shipment, kode_toko, actor_role, actor_name, actor_position,
+          submitted_status, submitted_kondisi_motor, submitted_jumlah_personil,
+          submitted_grouping, submitted_kendala
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+        "#,
+    )
+    .persistent(false)
+    .bind(ticket.tanggal)
+    .bind(&ticket.shipment)
+    .bind(&kode_toko_log)
+    .bind(session.role_str())
+    .bind(actor_name.chars().take(120).collect::<String>())
+    .bind(&actor_pos)
+    .bind(&next_status)
+    .bind(if set_motor { val_motor } else { ticket.kondisi_motor.clone() })
+    .bind(if set_personil { val_personil } else { ticket.jumlah_personil })
+    .bind(if set_grouping { val_grouping } else { ticket.grouping.clone() })
+    .bind(if set_kendala { val_kendala } else { ticket.kendala.clone() })
+    .execute(&mut **tx)
+    .await;
+
+    Ok(TempadTicketDto::from_row(target))
+}
+
+/// PATCH /api/tickets/{id}
+pub async fn patch_ticket(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path(id): Path<i64>,
+    Json(report): Json<UpdateTicketReport>,
+) -> Result<Json<Value>, TempadError> {
+    let session = require_tempad_session(&jar, &state.config.tempad_auth_secret)?;
+    if id <= 0 {
+        return Err(TempadError::bad_request("Nomor ID shipment tidak valid."));
+    }
+    report.validate()?;
+
+    let ticket = sqlx::query_as::<_, OwnershipRow>(
+        r#"
+        SELECT id, tanggal, tipe, shipment, kode_toko, cabang, nama_ac, nama_am,
+               kondisi_motor, jumlah_personil, nama_pejabat, grouping, kendala
+        FROM public.monitoring_tickets
+        WHERE id = $1
+        LIMIT 1
+        "#,
+    )
+    .bind(id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|e| TempadError::internal(e.to_string()))?
+    .ok_or_else(|| TempadError::not_found("Data shipment tidak ditemukan."))?;
+
+    if !verify_ownership(&ticket, &session) {
+        return Err(TempadError::forbidden(
+            "Anda tidak memiliki akses untuk mengubah shipment milik toko lain.",
+        ));
+    }
+
+    let mut tx = state
+        .pool
+        .begin()
+        .await
+        .map_err(|e| TempadError::internal(e.to_string()))?;
+
+    let updated = apply_update_in_tx(&mut tx, &session, &ticket, &report).await?;
+
+    tx.commit()
+        .await
+        .map_err(|e| TempadError::internal(e.to_string()))?;
+
+    Ok(Json(json!({ "ok": true, "ticket": updated })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchUpdateBody {
+    pub ticket_ids: Vec<i64>,
+    pub report: UpdateTicketReport,
+}
+
+/// POST /api/tickets/batch-update — 1 transaksi SQL atomik (tidak lagi loop koneksi terpisah!)
+pub async fn batch_update_tickets(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Json(body): Json<BatchUpdateBody>,
+) -> Result<Json<Value>, TempadError> {
+    let session = require_tempad_session(&jar, &state.config.tempad_auth_secret)?;
+    if body.ticket_ids.is_empty() || body.ticket_ids.len() > 100 {
+        return Err(TempadError::bad_request(
+            "Pilih antara 1 sampai 100 shipment sekaligus.",
+        ));
+    }
+    body.report.validate()?;
+
+    let tickets = sqlx::query_as::<_, OwnershipRow>(
+        r#"
+        SELECT id, tanggal, tipe, shipment, kode_toko, cabang, nama_ac, nama_am,
+               kondisi_motor, jumlah_personil, nama_pejabat, grouping, kendala
+        FROM public.monitoring_tickets
+        WHERE id = ANY($1)
+        "#,
+    )
+    .bind(&body.ticket_ids)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|e| TempadError::internal(e.to_string()))?;
+
+    if tickets.is_empty() {
+        return Err(TempadError::not_found(
+            "Shipment yang dipilih tidak ditemukan.",
+        ));
+    }
+
+    for t in &tickets {
+        if !verify_ownership(t, &session) {
+            return Err(TempadError::forbidden(
+                "Terdapat shipment di luar wilayah toko/supervisi Anda. Perubahan dibatalkan.",
+            ));
+        }
+    }
+
+    let mut tx = state
+        .pool
+        .begin()
+        .await
+        .map_err(|e| TempadError::internal(e.to_string()))?;
+
+    let mut updated_tickets = Vec::with_capacity(tickets.len());
+    for t in &tickets {
+        let updated = apply_update_in_tx(&mut tx, &session, t, &body.report).await?;
+        updated_tickets.push(updated);
+    }
+
+    tx.commit()
+        .await
+        .map_err(|e| TempadError::internal(e.to_string()))?;
+
+    Ok(Json(json!({
+        "ok": true,
+        "updatedCount": updated_tickets.len(),
+        "tickets": updated_tickets,
+    })))
+}
+
+// ============================================================================
+// AC / AM Summary (supervised stores dari RAM + snapshot query berindeks!)
+// ============================================================================
+
+#[derive(Deserialize)]
+pub struct AcAmSummaryQuery {
+    pub tanggal: Option<String>,
+    #[serde(rename = "showSampaiTujuan")]
+    pub show_sampai_tujuan: Option<String>,
+}
+
+#[derive(Serialize)]
+struct AcStoreSummaryItem {
+    kode_toko: String,
+    nama_toko: String,
+    tipe_toko: Option<String>,
+    no_toko: Option<String>,
+    total_active: usize,
+    belum_diisi: usize,
+    dalam_proses: usize,
+    selesai: usize,
+    max_sla: Option<String>,
+    latest_jam: Option<String>,
+    last_updated_by: Option<String>,
+}
+
+/// GET /api/ac-am/summary
+pub async fn ac_am_summary(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Query(q): Query<AcAmSummaryQuery>,
+) -> Result<Json<Value>, TempadError> {
+    let session = require_tempad_session(&jar, &state.config.tempad_auth_secret)?;
+    let (role_str, cabang, sup_name) = match &session {
+        TempadSession::Ac {
+            cabang,
+            supervisor_name,
+        } => ("AC", cabang.clone(), supervisor_name.clone()),
+        TempadSession::Am {
+            cabang,
+            supervisor_name,
+        } => ("AM", cabang.clone(), supervisor_name.clone()),
+        TempadSession::Toko { .. } => {
+            return Err(TempadError::forbidden(
+                "Halaman ini khusus untuk peran AC atau AM.",
+            ));
+        }
+    };
+
+    let tanggal = parse_date_or_today(q.tanggal.as_deref());
+    let show_sampai = q.show_sampai_tujuan.as_deref() != Some("0");
+
+    let rows = fetch_scoped_snapshot_tickets(&state, &session, &[tanggal], None).await?;
+
+    let mut hidden_count = 0usize;
+    let mut tickets = Vec::with_capacity(rows.len());
+    for row in rows {
+        if !show_sampai && is_sampai_tujuan(row.status_order_pusat.as_deref()) {
+            hidden_count += 1;
+            continue;
+        }
+        tickets.push(TempadTicketDto::from_row(row));
+    }
+    sort_tempad_tickets(&mut tickets, false);
+
+    let latest_available_date = if tickets.is_empty() && hidden_count == 0 {
+        fetch_scoped_latest_date(&state, &session).await
+    } else {
+        None
+    };
+
+    // Inisialisasi toko binaan langsung dari RAM cache (0 DB query untuk master_toko!)
+    let mut store_map: HashMap<String, AcStoreSummaryItem> = HashMap::new();
+    let total_supervised_stores: usize;
+    {
+        let cache = state.cache.read().await;
+        let supervised = cache.supervised_stores(role_str, &cabang, &sup_name);
+        total_supervised_stores = supervised.len();
+        for st in supervised {
+            let code = st.kode_toko.trim().to_uppercase();
+            let tipe_toko = match st.tipe_toko.as_deref() {
+                Some("DS") => Some("DS".to_string()),
+                Some("REG") => Some("REG".to_string()),
+                _ => None,
+            };
+            store_map.insert(
+                code.clone(),
+                AcStoreSummaryItem {
+                    kode_toko: code,
+                    nama_toko: st.nama_toko.trim().to_string(),
+                    tipe_toko,
+                    no_toko: st.no_toko.clone(),
+                    total_active: 0,
+                    belum_diisi: 0,
+                    dalam_proses: 0,
+                    selesai: 0,
+                    max_sla: None,
+                    latest_jam: None,
+                    last_updated_by: None,
+                },
+            );
+        }
+    }
+
+    for t in &tickets {
+        let code = t
+            .kode_toko
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_uppercase())
+            .unwrap_or_else(|| "-".to_string());
+
+        let entry = store_map
+            .entry(code.clone())
+            .or_insert_with(|| AcStoreSummaryItem {
+                kode_toko: code,
+                nama_toko: t
+                    .nama_toko
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("-")
+                    .to_string(),
+                tipe_toko: Some(t.tipe.clone()),
+                no_toko: None,
+                total_active: 0,
+                belum_diisi: 0,
+                dalam_proses: 0,
+                selesai: 0,
+                max_sla: None,
+                latest_jam: None,
+                last_updated_by: None,
+            });
+
+        entry.total_active += 1;
+        if is_unresponded(t) {
+            entry.belum_diisi += 1;
+        } else if is_ticket_done(&t.status) {
+            entry.selesai += 1;
+        } else {
+            entry.dalam_proses += 1;
+        }
+
+        if get_sla_priority_score(t.sla.as_deref())
+            > get_sla_priority_score(entry.max_sla.as_deref())
+        {
+            entry.max_sla = t.sla.clone();
+        }
+
+        if entry
+            .latest_jam
+            .as_deref()
+            .map(|cur| t.last_jam.as_str() > cur)
+            .unwrap_or(true)
+        {
+            entry.latest_jam = Some(t.last_jam.clone());
+        }
+
+        if let Some(ref upd) = t.updated_by {
+            if !upd.trim().is_empty() {
+                entry.last_updated_by = Some(upd.trim().to_string());
+            }
+        }
+    }
+
+    let mut stores: Vec<AcStoreSummaryItem> = store_map.into_values().collect();
+    stores.sort_by(|a, b| {
+        b.belum_diisi
+            .cmp(&a.belum_diisi)
+            .then_with(|| {
+                get_sla_priority_score(b.max_sla.as_deref())
+                    .cmp(&get_sla_priority_score(a.max_sla.as_deref()))
+            })
+            .then_with(|| b.total_active.cmp(&a.total_active))
+            .then_with(|| a.kode_toko.cmp(&b.kode_toko))
+    });
+
+    Ok(Json(json!({
+        "ok": true,
+        "tanggal": tanggal.format("%Y-%m-%d").to_string(),
+        "latestAvailableDate": latest_available_date,
+        "hiddenSampaiTujuanCount": hidden_count,
+        "totalSupervisedStores": total_supervised_stores.max(stores.len()),
+        "stores": stores,
+        "tickets": tickets,
+    })))
+}

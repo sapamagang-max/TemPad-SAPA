@@ -12,18 +12,21 @@ import {
   Store,
   Table2,
 } from "lucide-react";
-import type { AcStoreSummaryItem } from "@/app/api/ac-am/summary/route";
 import {
   AcAmSpreadsheet,
   type AcSpreadsheetSavePayload,
 } from "@/components/AcAmSpreadsheet";
 import { AcStoreSummaryList } from "@/components/AcStoreSummaryList";
-import type { DropdownOptionItem } from "@/components/ReportDrawer";
 import { parseTicketToAcSpreadsheet } from "@/lib/ac-am-status";
 import { getWibTimeTag } from "@/lib/date";
 import { readDeviceCache, writeDeviceCache } from "@/lib/device-cache";
 import { isTicketDone } from "@/lib/utils";
-import type { MonitoringTicket, SupervisorSession } from "@/types/database";
+import type {
+  AcStoreSummaryItem,
+  DropdownOptionItem,
+  MonitoringTicket,
+  SupervisorSession,
+} from "@/types/database";
 
 const AC_OPTIONS_CACHE_KEY = "tempad_sapa_ac_options_v1";
 const AC_OPTIONS_TTL_MS = 30 * 60 * 1000;

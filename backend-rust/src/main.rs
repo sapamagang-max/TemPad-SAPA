@@ -1,0 +1,313 @@
+mod auth;
+mod cache;
+mod config;
+mod db;
+mod error;
+mod models;
+mod routes;
+
+use std::future::poll_fn;
+use std::str::FromStr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::{
+    extract::{Request, State},
+    http::{header, StatusCode},
+    response::IntoResponse,
+    Router,
+};
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
+use tokio::net::TcpListener;
+use tower::Service;
+use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+
+use crate::{
+    cache::MasterCache,
+    config::{AppConfig, AppMode},
+    db::DbPool,
+    routes::{ho_router, tempad_router, AppState},
+};
+
+#[derive(Clone)]
+struct HostDispatchState {
+    ho: Router,
+    tempad: Router,
+    tempad_host: Option<String>,
+}
+
+async fn dispatch_by_host(
+    State(mut host_state): State<HostDispatchState>,
+    req: Request,
+) -> impl IntoResponse {
+    let raw_host = req
+        .headers()
+        .get("x-forwarded-host")
+        .or_else(|| req.headers().get(header::HOST))
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_lowercase();
+
+    let is_tempad = match host_state.tempad_host.as_deref() {
+        Some(expected) => raw_host == expected,
+        None => raw_host.contains("tempad"),
+    };
+
+    let target = if is_tempad {
+        &mut host_state.tempad
+    } else {
+        &mut host_state.ho
+    };
+
+    if poll_fn(|cx| <Router as Service<Request>>::poll_ready(target, cx))
+        .await
+        .is_err()
+    {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+
+    match target.call(req).await {
+        Ok(res) => res.into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    dotenvy::dotenv().ok();
+    dotenvy::from_filename(".env.local").ok();
+
+    tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "sapa_backend=info,tower_http=warn".into()),
+        )
+        .with(tracing_subscriber::fmt::layer())
+        .init();
+
+    let config = match AppConfig::from_env() {
+        Ok(c) => Arc::new(c),
+        Err(msg) => {
+            tracing::error!("Konfigurasi belum lengkap: {msg}");
+            std::process::exit(1);
+        }
+    };
+
+    let connect_options = match PgConnectOptions::from_str(&config.database_url) {
+        Ok(mut opts) => {
+            opts = opts.statement_cache_capacity(config.pg_statement_cache_capacity);
+            let lower_url = config.database_url.to_lowercase();
+            if !lower_url.contains("sslmode=")
+                && !lower_url.contains("localhost")
+                && !lower_url.contains("127.0.0.1")
+            {
+                opts = opts.ssl_mode(PgSslMode::Require);
+            }
+            opts
+        }
+        Err(err) => {
+            tracing::error!("DATABASE_URL tidak valid: {err}");
+            std::process::exit(1);
+        }
+    };
+
+    tracing::info!(
+        mode = config.mode.as_str(),
+        cookie_secure = config.cookie_secure,
+        max_connections = config.pg_max_connections,
+        statement_cache = config.pg_statement_cache_capacity,
+        "Menghubungkan ke PostgreSQL (Supabase)..."
+    );
+
+    // Lazy pool agar startup tidak pernah nge-hang di network handshake
+    let raw_pool = PgPoolOptions::new()
+        .max_connections(config.pg_max_connections)
+        .min_connections(config.pg_min_connections)
+        .acquire_timeout(Duration::from_secs(12))
+        .idle_timeout(Duration::from_secs(300))
+        .connect_lazy_with(connect_options);
+
+    let pool = DbPool::new(raw_pool);
+    let cache = MasterCache::new();
+
+    // Warmup cepat tabel inti (maks 12s; jika belum selesai akan dilanjutkan penuh di background)
+    let core_ready = match tokio::time::timeout(Duration::from_secs(12), cache.refresh_core(&pool)).await {
+        Ok(Ok(())) => true,
+        Ok(Err(err)) => {
+            tracing::warn!("Warmup core cache awal belum sempurna: {err}");
+            false
+        }
+        Err(_) => {
+            tracing::warn!("Warmup core cache awal melebihi 12s; lanjutkan startup & coba ulang di background.");
+            false
+        }
+    };
+
+    // Load seluruh MasterCache (termasuk 21k+ master_toko) & refresh periodik di background
+    {
+        let pool_bg = pool.clone();
+        let cache_bg = cache.clone();
+        let interval_secs = config.cache_refresh_seconds;
+        tokio::spawn(async move {
+            let init_res = if core_ready {
+                tokio::time::timeout(Duration::from_secs(45), cache_bg.refresh_stores(&pool_bg)).await
+            } else {
+                tokio::time::timeout(Duration::from_secs(45), cache_bg.refresh_all(&pool_bg)).await
+            };
+
+            match init_res {
+                Ok(Ok(())) => {
+                    let g = cache_bg.read().await;
+                    tracing::info!(
+                        users = g.users.len(),
+                        branches = g.branches.len(),
+                        dropdowns = g.dropdowns.len(),
+                        stores = g.stores.len(),
+                        supervisors = g.supervisors.len(),
+                        "RAM MasterCache penuh siap"
+                    );
+                }
+                Ok(Err(err)) => tracing::warn!("Gagal memuat MasterCache awal: {err}"),
+                Err(_) => tracing::warn!("Timeout memuat MasterCache awal (>45s), akan dicoba ulang di background"),
+            }
+
+            let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                if let Err(err) = cache_bg.refresh_all(&pool_bg).await {
+                    tracing::warn!("Gagal refresh periodik RAM cache: {err}");
+                }
+            }
+        });
+    }
+
+    let state = AppState {
+        pool,
+        cache,
+        config: config.clone(),
+    };
+
+    match config.mode {
+        AppMode::Dual => {
+            let ho_app = ho_router(state.clone());
+            let tempad_app = tempad_router(state);
+
+            let ho_listener = TcpListener::bind(&config.ho_bind)
+                .await
+                .unwrap_or_else(|e| panic!("Gagal bind HO_BIND ({}): {e}", config.ho_bind));
+            let tempad_listener = TcpListener::bind(&config.tempad_bind)
+                .await
+                .unwrap_or_else(|e| panic!("Gagal bind TEMPAD_BIND ({}): {e}", config.tempad_bind));
+
+            tracing::info!(
+                "🚀 [DUAL] Portal HO aktif di http://{} (static: {})",
+                config.ho_bind,
+                config.ho_static_dir
+            );
+            tracing::info!(
+                "🚀 [DUAL] Portal TemPad-SAPA aktif di http://{} (static: {})",
+                config.tempad_bind,
+                config.tempad_static_dir
+            );
+
+            let ho_server =
+                axum::serve(ho_listener, ho_app).with_graceful_shutdown(shutdown_signal());
+            let tempad_server =
+                axum::serve(tempad_listener, tempad_app).with_graceful_shutdown(shutdown_signal());
+
+            if let Err(err) = tokio::try_join!(ho_server, tempad_server) {
+                tracing::error!("Server error: {err}");
+                std::process::exit(1);
+            }
+        }
+        AppMode::Ho => {
+            let listener = TcpListener::bind(&config.bind)
+                .await
+                .unwrap_or_else(|e| panic!("Gagal bind BIND ({}): {e}", config.bind));
+            tracing::info!(
+                "🚀 [HO] Portal HO aktif di http://{} (static: {})",
+                config.bind,
+                config.ho_static_dir
+            );
+            if let Err(err) = axum::serve(listener, ho_router(state))
+                .with_graceful_shutdown(shutdown_signal())
+                .await
+            {
+                tracing::error!("Server error: {err}");
+                std::process::exit(1);
+            }
+        }
+        AppMode::Tempad => {
+            let listener = TcpListener::bind(&config.bind)
+                .await
+                .unwrap_or_else(|e| panic!("Gagal bind BIND ({}): {e}", config.bind));
+            tracing::info!(
+                "🚀 [TEMPAD] Portal TemPad-SAPA aktif di http://{} (static: {})",
+                config.bind,
+                config.tempad_static_dir
+            );
+            if let Err(err) = axum::serve(listener, tempad_router(state))
+                .with_graceful_shutdown(shutdown_signal())
+                .await
+            {
+                tracing::error!("Server error: {err}");
+                std::process::exit(1);
+            }
+        }
+        AppMode::Host => {
+            let listener = TcpListener::bind(&config.bind)
+                .await
+                .unwrap_or_else(|e| panic!("Gagal bind BIND ({}): {e}", config.bind));
+            let dispatch_state = HostDispatchState {
+                ho: ho_router(state.clone()),
+                tempad: tempad_router(state),
+                tempad_host: config.tempad_host.clone(),
+            };
+            let app = Router::new()
+                .fallback(dispatch_by_host)
+                .with_state(dispatch_state);
+
+            tracing::info!(
+                "🚀 [HOST] Multi-domain server aktif di http://{} (temPad host: {:?})",
+                config.bind,
+                config.tempad_host.as_deref().unwrap_or("*tempad*")
+            );
+            if let Err(err) = axum::serve(listener, app)
+                .with_graceful_shutdown(shutdown_signal())
+                .await
+            {
+                tracing::error!("Server error: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+    tracing::info!("Menerima sinyal shutdown, menutup server Rust dengan rapi...");
+}
