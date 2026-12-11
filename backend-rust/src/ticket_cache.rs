@@ -72,6 +72,13 @@ pub struct TicketFilter {
     pub sort_dir: Option<String>,
 }
 
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FacetCountItem {
+    pub value: String,
+    pub count: i64,
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MonitoringFacets {
@@ -85,6 +92,21 @@ pub struct MonitoringFacets {
     pub jams: Vec<String>,
     pub statuses: Vec<String>,
     pub pics: Vec<String>,
+    pub region_counts: Vec<FacetCountItem>,
+    pub branch_counts: Vec<FacetCountItem>,
+    pub am_counts: Vec<FacetCountItem>,
+    pub ac_counts: Vec<FacetCountItem>,
+    pub ship_date_counts: Vec<FacetCountItem>,
+    pub order_type_counts: Vec<FacetCountItem>,
+    pub status_pusat_counts: Vec<FacetCountItem>,
+    pub jam_counts: Vec<FacetCountItem>,
+    pub sla_counts: Vec<FacetCountItem>,
+    pub status_counts: Vec<FacetCountItem>,
+    pub pic_counts: Vec<FacetCountItem>,
+    pub tipe_counts: Vec<FacetCountItem>,
+    pub source_counts: Vec<FacetCountItem>,
+    pub total_unfiltered_rows: i64,
+    pub total_filtered_rows: i64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -395,33 +417,55 @@ fn build_cached_day(tanggal: NaiveDate, tickets: Vec<SnapshotTicketRow>) -> Arc<
     })
 }
 
+fn split_multi_values(raw: Option<&str>) -> Option<Vec<String>> {
+    let s = raw?.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("ALL") {
+        return None;
+    }
+    let parts: Vec<String> = s
+        .split("||")
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("ALL"))
+        .map(str::to_string)
+        .collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts)
+    }
+}
+
 fn matches_jam(t: &SnapshotTicketRow, jam_filter: Option<&str>) -> bool {
-    let Some(jf) = jam_filter.map(str::trim).filter(|s| !s.is_empty() && *s != "ALL") else {
+    let Some(parts) = split_multi_values(jam_filter) else {
         return true;
     };
-    let target_key = normalize_jam_sort_key(jf);
+    let target_keys: Vec<String> = parts.iter().map(|p| normalize_jam_sort_key(p)).collect();
     if let Some(ref hist) = t.jam_history {
         if !hist.is_empty() {
-            return hist.iter().any(|h| normalize_jam_sort_key(h) == target_key);
+            return hist
+                .iter()
+                .any(|h| target_keys.contains(&normalize_jam_sort_key(h)));
         }
     }
-    normalize_jam_sort_key(&t.jam) == target_key
+    target_keys.contains(&normalize_jam_sort_key(&t.jam))
 }
 
 fn matches_pic(t: &SnapshotTicketRow, pic_filter: Option<&str>) -> bool {
-    let Some(pf) = pic_filter.map(str::trim).filter(|s| !s.is_empty() && *s != "ALL") else {
+    let Some(parts) = split_multi_values(pic_filter) else {
         return true;
     };
     let tp = t.pic.as_deref().map(str::trim).unwrap_or("");
-    if pf == "Belum Dipetakan" {
-        tp.is_empty()
-    } else {
-        tp.eq_ignore_ascii_case(pf)
-    }
+    parts.iter().any(|pf| {
+        if pf.eq_ignore_ascii_case("Belum Dipetakan") {
+            tp.is_empty()
+        } else {
+            tp.eq_ignore_ascii_case(pf)
+        }
+    })
 }
 
-fn matches_source(t: &SnapshotTicketRow, source: &str) -> bool {
-    let s = source.trim();
+fn matches_source_single(t: &SnapshotTicketRow, single: &str) -> bool {
+    let s = single.trim();
     if s.is_empty() || s == "ALL" {
         return true;
     }
@@ -442,6 +486,27 @@ fn matches_source(t: &SnapshotTicketRow, source: &str) -> bool {
         "BELUM_LAPOR" => src == "NONE" && t.status.trim().eq_ignore_ascii_case("belum"),
         _ => true,
     }
+}
+
+fn matches_source(t: &SnapshotTicketRow, source: &str) -> bool {
+    let Some(parts) = split_multi_values(Some(source)) else {
+        return true;
+    };
+    parts.iter().any(|p| matches_source_single(t, p))
+}
+
+fn matches_search(t: &SnapshotTicketRow, needle_lower: Option<&str>) -> bool {
+    let Some(q) = needle_lower else {
+        return true;
+    };
+    t.shipment.to_lowercase().contains(q)
+        || opt_contains_ci(t.kode_toko.as_deref(), q)
+        || opt_contains_ci(t.nama_toko.as_deref(), q)
+        || opt_contains_ci(t.nama_konsumen.as_deref(), q)
+        || opt_contains_ci(t.nama_ac.as_deref(), q)
+        || opt_contains_ci(t.nama_am.as_deref(), q)
+        || opt_contains_ci(t.cabang.as_deref(), q)
+        || opt_contains_ci(t.kendala.as_deref(), q)
 }
 
 fn opt_contains_ci(val: Option<&str>, needle_lower: &str) -> bool {
@@ -1160,177 +1225,320 @@ pub fn compute_pic_recap(
     items
 }
 
-fn opt_eq_ci(val: Option<&str>, target: &str) -> bool {
-    val.map(|s| s.trim().eq_ignore_ascii_case(target.trim()))
-        .unwrap_or(false)
+fn matches_multi_ci(val: Option<&str>, filter_raw: Option<&str>) -> bool {
+    let Some(parts) = split_multi_values(filter_raw) else {
+        return true;
+    };
+    let Some(v) = val.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    parts.iter().any(|p| v.eq_ignore_ascii_case(p))
+}
+
+fn matches_multi_str_ci(val: &str, filter_raw: Option<&str>) -> bool {
+    let Some(parts) = split_multi_values(filter_raw) else {
+        return true;
+    };
+    let v = val.trim();
+    parts.iter().any(|p| v.eq_ignore_ascii_case(p))
 }
 
 fn filter_ticket_common(t: &SnapshotTicketRow, f: &TicketFilter) -> bool {
     if f.hide_sampai_tujuan && is_sampai_tujuan(t.status_order_pusat.as_deref()) {
         return false;
     }
-    if let Some(ref tp) = f.tipe {
-        if t.tipe != *tp {
-            return false;
-        }
+    if !matches_multi_str_ci(&t.tipe, f.tipe.as_deref()) {
+        return false;
     }
     if !matches_jam(t, f.jam.as_deref()) {
         return false;
     }
-    if let Some(ref sl) = f.sla {
-        if t.sla.as_deref().unwrap_or("") != sl.as_str() {
-            return false;
-        }
+    if !matches_multi_ci(t.sla.as_deref(), f.sla.as_deref()) {
+        return false;
     }
-    if let Some(ref st) = f.status {
-        if !t.status.trim().eq_ignore_ascii_case(st.trim()) {
-            return false;
-        }
+    if !matches_multi_str_ci(&t.status, f.status.as_deref()) {
+        return false;
     }
     if !matches_pic(t, f.pic.as_deref()) {
         return false;
     }
-    if let Some(ref reg) = f.region {
-        if !opt_eq_ci(t.region.as_deref(), reg) {
-            return false;
-        }
+    if !matches_multi_ci(t.region.as_deref(), f.region.as_deref()) {
+        return false;
     }
-    if let Some(ref cab) = f.cabang {
-        if !opt_eq_ci(t.cabang.as_deref(), cab) {
-            return false;
-        }
+    if !matches_multi_ci(t.cabang.as_deref(), f.cabang.as_deref()) {
+        return false;
     }
-    if let Some(ref am) = f.nama_am {
-        if !opt_eq_ci(t.nama_am.as_deref(), am) {
-            return false;
-        }
+    if !matches_multi_ci(t.nama_am.as_deref(), f.nama_am.as_deref()) {
+        return false;
     }
-    if let Some(ref ac) = f.nama_ac {
-        if !opt_eq_ci(t.nama_ac.as_deref(), ac) {
-            return false;
-        }
+    if !matches_multi_ci(t.nama_ac.as_deref(), f.nama_ac.as_deref()) {
+        return false;
     }
-    if let Some(ref sd) = f.ship_date {
-        if !opt_eq_ci(t.ship_date.as_deref(), sd) {
-            return false;
-        }
+    if !matches_multi_ci(t.ship_date.as_deref(), f.ship_date.as_deref()) {
+        return false;
     }
-    if let Some(ref ot) = f.order_type {
-        if !opt_eq_ci(t.order_type.as_deref(), ot) {
-            return false;
-        }
+    if !matches_multi_ci(t.order_type.as_deref(), f.order_type.as_deref()) {
+        return false;
     }
-    if let Some(ref sp) = f.status_pusat {
-        if !opt_eq_ci(t.status_order_pusat.as_deref(), sp) {
-            return false;
-        }
+    if !matches_multi_ci(t.status_order_pusat.as_deref(), f.status_pusat.as_deref()) {
+        return false;
     }
     true
 }
 
-/// Menghitung pilihan filter (Smart Cascading Facets) langsung dari RAM (<0.5ms!).
-/// Memilih Regional otomatis menyaring Branch -> memilih Branch otomatis menyaring AM & AC.
+fn map_to_sorted_counts(map: HashMap<String, i64>) -> Vec<FacetCountItem> {
+    let mut items: Vec<FacetCountItem> = map
+        .into_iter()
+        .map(|(value, count)| FacetCountItem { value, count })
+        .collect();
+    items.sort_by(|a, b| {
+        b.count
+            .cmp(&a.count)
+            .then_with(|| a.value.to_lowercase().cmp(&b.value.to_lowercase()))
+    });
+    items
+}
+
+/// Menghitung pilihan filter + jumlah record per opsi (Looker Studio Cross-Filtering + Cascading, RAM <1ms!).
 pub fn compute_monitoring_facets(days: &[Arc<CachedDay>], f: &TicketFilter) -> MonitoringFacets {
-    let mut regions = BTreeSet::new();
-    let mut branches = BTreeSet::new();
-    let mut ams = BTreeSet::new();
-    let mut acs = BTreeSet::new();
-    let mut ship_dates = BTreeSet::new();
-    let mut order_types = BTreeSet::new();
-    let mut status_order_pusat = BTreeSet::new();
-    let mut jams = BTreeSet::new();
-    let mut statuses = BTreeSet::new();
-    let mut pics = BTreeSet::new();
+    const BIT_TIPE: u16 = 1 << 0;
+    const BIT_JAM: u16 = 1 << 1;
+    const BIT_SLA: u16 = 1 << 2;
+    const BIT_STATUS: u16 = 1 << 3;
+    const BIT_PIC: u16 = 1 << 4;
+    const BIT_REGION: u16 = 1 << 5;
+    const BIT_CABANG: u16 = 1 << 6;
+    const BIT_AM: u16 = 1 << 7;
+    const BIT_AC: u16 = 1 << 8;
+    const BIT_SHIP_DATE: u16 = 1 << 9;
+    const BIT_ORDER_TYPE: u16 = 1 << 10;
+    const BIT_STATUS_PUSAT: u16 = 1 << 11;
+    const BIT_SOURCE: u16 = 1 << 12;
+    const BIT_SEARCH: u16 = 1 << 13;
+
+    let needle = f
+        .search
+        .as_deref()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let mut region_map: HashMap<String, i64> = HashMap::new();
+    let mut branch_map: HashMap<String, i64> = HashMap::new();
+    let mut am_map: HashMap<String, i64> = HashMap::new();
+    let mut ac_map: HashMap<String, i64> = HashMap::new();
+    let mut sd_map: HashMap<String, i64> = HashMap::new();
+    let mut ot_map: HashMap<String, i64> = HashMap::new();
+    let mut sp_map: HashMap<String, i64> = HashMap::new();
+    let mut jam_map: HashMap<String, i64> = HashMap::new();
+    let mut status_map: HashMap<String, i64> = HashMap::new();
+    let mut sla_map: HashMap<String, i64> = HashMap::new();
+    let mut pic_map: HashMap<String, i64> = HashMap::new();
+    let mut tipe_map: HashMap<String, i64> = HashMap::new();
+    let mut source_map: HashMap<String, i64> = HashMap::new();
+
+    let source_keys = [
+        "TEMPAD",
+        "TOKO",
+        "AC_AM",
+        "REQ_BATAL",
+        "TIDAK_BISA_POD",
+        "HO",
+        "BELUM_LAPOR",
+    ];
+
+    let mut total_unfiltered_rows: i64 = 0;
+    let mut total_filtered_rows: i64 = 0;
 
     for day in days {
         for t in &day.tickets {
             if f.hide_sampai_tujuan && is_sampai_tujuan(t.status_order_pusat.as_deref()) {
                 continue;
             }
-            if let Some(r) = t.region.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                regions.insert(r.to_string());
+            total_unfiltered_rows += 1;
+
+            let mut failed: u16 = 0;
+            if !matches_multi_str_ci(&t.tipe, f.tipe.as_deref()) {
+                failed |= BIT_TIPE;
+            }
+            if !matches_jam(t, f.jam.as_deref()) {
+                failed |= BIT_JAM;
+            }
+            if !matches_multi_ci(t.sla.as_deref(), f.sla.as_deref()) {
+                failed |= BIT_SLA;
+            }
+            if !matches_multi_str_ci(&t.status, f.status.as_deref()) {
+                failed |= BIT_STATUS;
+            }
+            if !matches_pic(t, f.pic.as_deref()) {
+                failed |= BIT_PIC;
+            }
+            if !matches_multi_ci(t.region.as_deref(), f.region.as_deref()) {
+                failed |= BIT_REGION;
+            }
+            if !matches_multi_ci(t.cabang.as_deref(), f.cabang.as_deref()) {
+                failed |= BIT_CABANG;
+            }
+            if !matches_multi_ci(t.nama_am.as_deref(), f.nama_am.as_deref()) {
+                failed |= BIT_AM;
+            }
+            if !matches_multi_ci(t.nama_ac.as_deref(), f.nama_ac.as_deref()) {
+                failed |= BIT_AC;
+            }
+            if !matches_multi_ci(t.ship_date.as_deref(), f.ship_date.as_deref()) {
+                failed |= BIT_SHIP_DATE;
+            }
+            if !matches_multi_ci(t.order_type.as_deref(), f.order_type.as_deref()) {
+                failed |= BIT_ORDER_TYPE;
+            }
+            if !matches_multi_ci(t.status_order_pusat.as_deref(), f.status_pusat.as_deref()) {
+                failed |= BIT_STATUS_PUSAT;
+            }
+            if !matches_source(t, &f.source) {
+                failed |= BIT_SOURCE;
+            }
+            if !matches_search(t, needle.as_deref()) {
+                failed |= BIT_SEARCH;
             }
 
-            let region_ok = f
-                .region
-                .as_deref()
-                .map(|r| opt_eq_ci(t.region.as_deref(), r))
-                .unwrap_or(true);
-            if region_ok {
+            if failed == 0 {
+                total_filtered_rows += 1;
+            }
+
+            if (failed & !(BIT_REGION | BIT_CABANG | BIT_AM | BIT_AC)) == 0 {
+                if let Some(r) = t.region.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    *region_map.entry(r.to_string()).or_insert(0) += 1;
+                }
+            }
+            if (failed & !(BIT_CABANG | BIT_AM | BIT_AC)) == 0 {
                 if let Some(c) = t.cabang.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    branches.insert(c.to_string());
+                    *branch_map.entry(c.to_string()).or_insert(0) += 1;
                 }
             }
-
-            let branch_ok = region_ok
-                && f.cabang
-                    .as_deref()
-                    .map(|c| opt_eq_ci(t.cabang.as_deref(), c))
-                    .unwrap_or(true);
-            if branch_ok {
+            if (failed & !(BIT_AM | BIT_AC)) == 0 {
                 if let Some(am) = t.nama_am.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    ams.insert(am.to_string());
+                    *am_map.entry(am.to_string()).or_insert(0) += 1;
                 }
             }
-
-            let am_ok = branch_ok
-                && f.nama_am
-                    .as_deref()
-                    .map(|am| opt_eq_ci(t.nama_am.as_deref(), am))
-                    .unwrap_or(true);
-            if am_ok {
+            if (failed & !BIT_AC) == 0 {
                 if let Some(ac) = t.nama_ac.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    acs.insert(ac.to_string());
+                    *ac_map.entry(ac.to_string()).or_insert(0) += 1;
                 }
             }
-
-            if let Some(sd) = t.ship_date.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                ship_dates.insert(sd.to_string());
+            if (failed & !BIT_SHIP_DATE) == 0 {
+                if let Some(sd) = t.ship_date.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    *sd_map.entry(sd.to_string()).or_insert(0) += 1;
+                }
             }
-            if let Some(ot) = t.order_type.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                order_types.insert(ot.to_string());
+            if (failed & !BIT_ORDER_TYPE) == 0 {
+                if let Some(ot) = t.order_type.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    *ot_map.entry(ot.to_string()).or_insert(0) += 1;
+                }
             }
-            if let Some(sp) = t
-                .status_order_pusat
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                status_order_pusat.insert(sp.to_string());
+            if (failed & !BIT_STATUS_PUSAT) == 0 {
+                if let Some(sp) = t
+                    .status_order_pusat
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    *sp_map.entry(sp.to_string()).or_insert(0) += 1;
+                }
             }
-            if !t.status.trim().is_empty() {
-                statuses.insert(t.status.trim().to_string());
+            if (failed & !BIT_STATUS) == 0 && !t.status.trim().is_empty() {
+                *status_map.entry(t.status.trim().to_string()).or_insert(0) += 1;
             }
-            if let Some(p) = t.pic.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                pics.insert(p.to_string());
+            if (failed & !BIT_SLA) == 0 {
+                if let Some(sl) = t.sla.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    *sla_map.entry(sl.to_string()).or_insert(0) += 1;
+                }
             }
-            if let Some(ref hist) = t.jam_history {
-                for h in hist {
-                    let ht = h.trim();
-                    if !ht.is_empty() {
-                        jams.insert(ht.to_string());
+            if (failed & !BIT_PIC) == 0 {
+                let p = t
+                    .pic
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Belum Dipetakan");
+                *pic_map.entry(p.to_string()).or_insert(0) += 1;
+            }
+            if (failed & !BIT_TIPE) == 0 && !t.tipe.trim().is_empty() {
+                *tipe_map.entry(t.tipe.trim().to_string()).or_insert(0) += 1;
+            }
+            if (failed & !BIT_JAM) == 0 {
+                if let Some(ref hist) = t.jam_history {
+                    let mut seen_j: BTreeSet<&str> = BTreeSet::new();
+                    for h in hist {
+                        let ht = h.trim();
+                        if !ht.is_empty() && seen_j.insert(ht) {
+                            *jam_map.entry(ht.to_string()).or_insert(0) += 1;
+                        }
+                    }
+                } else if !t.jam.trim().is_empty() {
+                    *jam_map.entry(t.jam.trim().to_string()).or_insert(0) += 1;
+                }
+            }
+            if (failed & !BIT_SOURCE) == 0 {
+                for key in source_keys {
+                    if matches_source_single(t, key) {
+                        *source_map.entry(key.to_string()).or_insert(0) += 1;
                     }
                 }
-            } else if !t.jam.trim().is_empty() {
-                jams.insert(t.jam.trim().to_string());
             }
         }
     }
 
-    let mut jams_vec: Vec<String> = jams.into_iter().collect();
-    jams_vec.sort_by(|a, b| normalize_jam_sort_key(a).cmp(&normalize_jam_sort_key(b)));
+    let region_counts = map_to_sorted_counts(region_map);
+    let branch_counts = map_to_sorted_counts(branch_map);
+    let am_counts = map_to_sorted_counts(am_map);
+    let ac_counts = map_to_sorted_counts(ac_map);
+    let ship_date_counts = map_to_sorted_counts(sd_map);
+    let order_type_counts = map_to_sorted_counts(ot_map);
+    let status_pusat_counts = map_to_sorted_counts(sp_map);
+    let status_counts = map_to_sorted_counts(status_map);
+    let pic_counts = map_to_sorted_counts(pic_map);
+    let tipe_counts = map_to_sorted_counts(tipe_map);
+    let source_counts = map_to_sorted_counts(source_map);
+
+    let mut jam_counts: Vec<FacetCountItem> = jam_map
+        .into_iter()
+        .map(|(value, count)| FacetCountItem { value, count })
+        .collect();
+    jam_counts.sort_by(|a, b| normalize_jam_sort_key(&a.value).cmp(&normalize_jam_sort_key(&b.value)));
+
+    let mut sla_counts: Vec<FacetCountItem> = sla_map
+        .into_iter()
+        .map(|(value, count)| FacetCountItem { value, count })
+        .collect();
+    sla_counts.sort_by(|a, b| {
+        get_sla_priority_score(Some(&b.value)).cmp(&get_sla_priority_score(Some(&a.value)))
+    });
 
     MonitoringFacets {
-        regions: regions.into_iter().collect(),
-        branches: branches.into_iter().collect(),
-        ams: ams.into_iter().collect(),
-        acs: acs.into_iter().collect(),
-        ship_dates: ship_dates.into_iter().collect(),
-        order_types: order_types.into_iter().collect(),
-        status_order_pusat: status_order_pusat.into_iter().collect(),
-        jams: jams_vec,
-        statuses: statuses.into_iter().collect(),
-        pics: pics.into_iter().collect(),
+        regions: region_counts.iter().map(|i| i.value.clone()).collect(),
+        branches: branch_counts.iter().map(|i| i.value.clone()).collect(),
+        ams: am_counts.iter().map(|i| i.value.clone()).collect(),
+        acs: ac_counts.iter().map(|i| i.value.clone()).collect(),
+        ship_dates: ship_date_counts.iter().map(|i| i.value.clone()).collect(),
+        order_types: order_type_counts.iter().map(|i| i.value.clone()).collect(),
+        status_order_pusat: status_pusat_counts.iter().map(|i| i.value.clone()).collect(),
+        jams: jam_counts.iter().map(|i| i.value.clone()).collect(),
+        statuses: status_counts.iter().map(|i| i.value.clone()).collect(),
+        pics: pic_counts.iter().map(|i| i.value.clone()).collect(),
+        region_counts,
+        branch_counts,
+        am_counts,
+        ac_counts,
+        ship_date_counts,
+        order_type_counts,
+        status_pusat_counts,
+        jam_counts,
+        sla_counts,
+        status_counts,
+        pic_counts,
+        tipe_counts,
+        source_counts,
+        total_unfiltered_rows,
+        total_filtered_rows,
     }
 }
 
@@ -1346,10 +1554,8 @@ pub fn compute_multi_day_pic_recap(
             if hide_sampai && is_sampai_tujuan(t.status_order_pusat.as_deref()) {
                 continue;
             }
-            if let Some(tp) = tipe {
-                if t.tipe != tp {
-                    continue;
-                }
+            if !matches_multi_str_ci(&t.tipe, tipe) {
+                continue;
             }
             if !matches_jam(t, jam) {
                 continue;
@@ -1722,7 +1928,11 @@ pub fn compute_tickets_page(
 fn cmp_opt_str_ci(a: Option<&str>, b: Option<&str>) -> std::cmp::Ordering {
     let al = a.map(|s| s.trim().to_lowercase()).unwrap_or_default();
     let bl = b.map(|s| s.trim().to_lowercase()).unwrap_or_default();
-    al.cmp(&bl)
+    match (al.is_empty(), bl.is_empty()) {
+        (true, false) => std::cmp::Ordering::Greater,
+        (false, true) => std::cmp::Ordering::Less,
+        _ => al.cmp(&bl),
+    }
 }
 
 /// Multi-day Spreadsheet query + filter lengkap + sort A–Z / Z–A pada semua kolom (RAM < 2 ms!)
@@ -1748,18 +1958,8 @@ pub fn compute_multi_day_tickets_page(
             if !matches_source(t, &f.source) {
                 continue;
             }
-            if let Some(ref q) = needle {
-                let hit = t.shipment.to_lowercase().contains(q)
-                    || opt_contains_ci(t.kode_toko.as_deref(), q)
-                    || opt_contains_ci(t.nama_toko.as_deref(), q)
-                    || opt_contains_ci(t.nama_konsumen.as_deref(), q)
-                    || opt_contains_ci(t.nama_ac.as_deref(), q)
-                    || opt_contains_ci(t.nama_am.as_deref(), q)
-                    || opt_contains_ci(t.cabang.as_deref(), q)
-                    || opt_contains_ci(t.kendala.as_deref(), q);
-                if !hit {
-                    continue;
-                }
+            if !matches_search(t, needle.as_deref()) {
+                continue;
             }
             matched.push((t, lp));
         }
@@ -1776,15 +1976,10 @@ pub fn compute_multi_day_tickets_page(
         matched.sort_by(|(a, _), (b, _)| {
             b.tanggal
                 .cmp(&a.tanggal)
-                .then_with(|| {
-                    a.shipment
-                        .trim()
-                        .to_lowercase()
-                        .cmp(&b.shipment.trim().to_lowercase())
-                })
-                .then_with(|| cmp_opt_str_ci(a.kode_toko.as_deref(), b.kode_toko.as_deref()))
-                .then_with(|| cmp_opt_str_ci(a.nama_ac.as_deref(), b.nama_ac.as_deref()))
                 .then_with(|| cmp_opt_str_ci(a.pic.as_deref(), b.pic.as_deref()))
+                .then_with(|| cmp_opt_str_ci(a.nama_ac.as_deref(), b.nama_ac.as_deref()))
+                .then_with(|| cmp_opt_str_ci(a.kode_toko.as_deref(), b.kode_toko.as_deref()))
+                .then_with(|| cmp_opt_str_ci(Some(a.shipment.as_str()), Some(b.shipment.as_str())))
                 .then_with(|| a.id.cmp(&b.id))
         });
     } else {
@@ -1832,7 +2027,10 @@ pub fn compute_multi_day_tickets_page(
             let directed = if desc { ord.reverse() } else { ord };
             directed
                 .then_with(|| b.tanggal.cmp(&a.tanggal))
-                .then_with(|| a.shipment.cmp(&b.shipment))
+                .then_with(|| cmp_opt_str_ci(a.pic.as_deref(), b.pic.as_deref()))
+                .then_with(|| cmp_opt_str_ci(a.nama_ac.as_deref(), b.nama_ac.as_deref()))
+                .then_with(|| cmp_opt_str_ci(a.kode_toko.as_deref(), b.kode_toko.as_deref()))
+                .then_with(|| cmp_opt_str_ci(Some(a.shipment.as_str()), Some(b.shipment.as_str())))
         });
     }
 
@@ -2041,4 +2239,121 @@ pub fn compute_group_detail(
     });
 
     (stores, total_tickets, truncated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_ticket(
+        id: i64,
+        pic: Option<&str>,
+        nama_ac: Option<&str>,
+        kode_toko: Option<&str>,
+        shipment: &str,
+        region: &str,
+        cabang: &str,
+    ) -> SnapshotTicketRow {
+        let d = NaiveDate::from_ymd_opt(2026, 12, 11).unwrap();
+        SnapshotTicketRow {
+            id,
+            tanggal: d,
+            jam: "10:00".to_string(),
+            tipe: "REG".to_string(),
+            shipment: shipment.to_string(),
+            kode_toko: kode_toko.map(str::to_string),
+            nama_toko: Some("TOKO TEST".to_string()),
+            cabang: Some(cabang.to_string()),
+            region: Some(region.to_string()),
+            nama_konsumen: None,
+            payment: None,
+            status_order_pusat: None,
+            order_type: Some("REG".to_string()),
+            ship_date: None,
+            ship_hour: None,
+            sla: Some("4. > 1 Jam".to_string()),
+            nama_ac: nama_ac.map(str::to_string),
+            no_ac: None,
+            nama_am: Some("AM TEST".to_string()),
+            no_am: None,
+            pod_ac: None,
+            apv_am: None,
+            pic: pic.map(str::to_string),
+            status: "Belum".to_string(),
+            kondisi_motor: None,
+            jumlah_personil: None,
+            nama_pejabat: None,
+            kendala: None,
+            grouping: None,
+            status_konfirmasi_toko: None,
+            input_pusat_bantuan: None,
+            kategori_pusat_bantuan: None,
+            input_admin_tools: None,
+            gli: false,
+            updated_by: None,
+            updated_at: Utc::now(),
+            first_jam: Some("10:00".to_string()),
+            last_jam: Some("10:00".to_string()),
+            jam_count: Some(1),
+            jam_history: Some(vec!["10:00".to_string()]),
+        }
+    }
+
+    #[test]
+    fn default_sort_orders_pic_ac_store_shipment_az_with_empty_last() {
+        let day = build_cached_day(
+            NaiveDate::from_ymd_opt(2026, 12, 11).unwrap(),
+            vec![
+                make_ticket(1, Some("JENIFER"), Some("BUDI"), Some("2B01"), "S-002", "Reg 2 HKL", "BANDUNG"),
+                make_ticket(2, None, Some("ANDI"), Some("1A01"), "S-001", "Reg 1 YSI", "CIKOKOL"),
+                make_ticket(3, Some("APRIL"), Some("ZAKI"), Some("1M1G"), "S-009", "Reg 1 YSI", "CIKOKOL"),
+                make_ticket(4, Some("APRIL"), Some("AZIZ"), Some("T423"), "S-005", "Reg 1 YSI", "CIKOKOL"),
+                make_ticket(5, Some("APRIL"), Some("AZIZ"), Some("1A02"), "S-003", "Reg 1 YSI", "CIKOKOL"),
+                make_ticket(6, Some("APRIL"), Some("AZIZ"), Some("1A02"), "S-001", "Reg 1 YSI", "CIKOKOL"),
+            ],
+        );
+
+        let (rows, total) = compute_multi_day_tickets_page(&[day], &TicketFilter::default(), 1, 50);
+        assert_eq!(total, 6);
+        let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+        // Urutan diharapkan:
+        // APRIL + AZIZ + 1A02 + S-001 (#6)
+        // APRIL + AZIZ + 1A02 + S-003 (#5)
+        // APRIL + AZIZ + T423 + S-005 (#4)
+        // APRIL + ZAKI + 1M1G + S-009 (#3)
+        // JENIFER + BUDI + 2B01 + S-002 (#1)
+        // Empty PIC di urutan paling akhir (#2)
+        assert_eq!(ids, vec![6, 5, 4, 3, 1, 2]);
+    }
+
+    #[test]
+    fn multi_select_filter_and_facet_record_counts_work() {
+        let day = build_cached_day(
+            NaiveDate::from_ymd_opt(2026, 12, 11).unwrap(),
+            vec![
+                make_ticket(1, Some("APRIL"), Some("AC1"), Some("1001"), "S-1", "Reg 1 YSI", "CIKOKOL"),
+                make_ticket(2, Some("APRIL"), Some("AC2"), Some("1002"), "S-2", "Reg 2 HKL", "BANDUNG"),
+                make_ticket(3, Some("JENIFER"), Some("AC3"), Some("1003"), "S-3", "Reg 5 HSS", "LOMBOK"),
+            ],
+        );
+
+        let filter = TicketFilter {
+            region: Some("Reg 1 YSI||Reg 2 HKL".to_string()),
+            source: "ALL".to_string(),
+            ..Default::default()
+        };
+
+        let (rows, total) =
+            compute_multi_day_tickets_page(&[day.clone()], &filter, 1, 50);
+        assert_eq!(total, 2);
+        assert_eq!(rows.len(), 2);
+
+        let facets = compute_monitoring_facets(&[day], &filter);
+        assert_eq!(facets.total_unfiltered_rows, 3);
+        assert_eq!(facets.total_filtered_rows, 2);
+        // Semua 3 region tetap tampil di opsi region_counts, masing-masing bernilai 1
+        assert_eq!(facets.region_counts.len(), 3);
+        // Branch hanya menampilkan 2 cabang yang berasal dari Reg 1 YSI & Reg 2 HKL
+        assert_eq!(facets.branch_counts.len(), 2);
+    }
 }
