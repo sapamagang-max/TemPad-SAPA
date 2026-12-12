@@ -16,60 +16,39 @@ use crate::{
     routes::{ho_schedule::derive_shift_code_from_jam, AppState},
 };
 
-/// GET /api/upload/init — 100% dari RAM cache (0 query DB, tidak lagi COUNT(*) 21k toko setiap buka menu!)
+/// GET /api/upload/init — 100% dari RAM cache (`MasterCache` + `ScheduleCache`, 0 query DB saat hangat!)
 pub async fn upload_init(
     State(state): State<AppState>,
     jar: CookieJar,
 ) -> Result<Json<Value>, HoError> {
     let session = require_ho_session(&jar, &state.config.ho_auth_secret)?;
-    let cache = state.cache.read().await;
-
-    let mut cabang_pic_map: BTreeMap<String, String> = BTreeMap::new();
-    for b in &cache.branches {
-        if let Some(pic) = b.pic_default.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            cabang_pic_map.insert(b.cabang.trim().to_uppercase(), pic.to_string());
+    let (cabang_pic_map, master_toko_count) = {
+        let cache = state.cache.read().await;
+        let mut map: BTreeMap<String, String> = BTreeMap::new();
+        for b in &cache.branches {
+            if let Some(pic) = b.pic_default.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                map.insert(b.cabang.trim().to_uppercase(), pic.to_string());
+            }
         }
-    }
+        (map, cache.stores.len())
+    };
 
     let today = today_date_wib();
-    #[derive(FromRow)]
-    struct TodaySchedRow {
-        shift_code: String,
-        pic_nama: String,
-        pic_kategori: String,
-    }
-    let today_rows = sqlx::query_as::<_, TodaySchedRow>(
-        "SELECT shift_code, pic_nama, pic_kategori FROM public.upload_shift_schedules WHERE tanggal = $1",
-    )
-    .bind(today)
-    .fetch_all(&state.pool)
-    .await
-    .unwrap_or_default();
-
-    let mut pagi_pic: Option<String> = None;
-    let mut pagi_kat: Option<String> = None;
-    let mut siang_pic: Option<String> = None;
-    let mut siang_kat: Option<String> = None;
-    for r in today_rows {
-        if r.shift_code == "PAGI" {
-            pagi_pic = Some(r.pic_nama);
-            pagi_kat = Some(r.pic_kategori);
-        } else if r.shift_code == "SIANG" {
-            siang_pic = Some(r.pic_nama);
-            siang_kat = Some(r.pic_kategori);
-        }
-    }
+    let sched = state
+        .schedule_cache
+        .get_today_schedule(&state.pool, today)
+        .await;
 
     Ok(Json(json!({
         "ok": true,
         "cabangPicMap": cabang_pic_map,
-        "masterTokoCount": cache.stores.len(),
+        "masterTokoCount": master_toko_count,
         "todaySchedule": {
             "tanggal": today.format("%Y-%m-%d").to_string(),
-            "pagiPic": pagi_pic,
-            "pagiKategori": pagi_kat,
-            "siangPic": siang_pic,
-            "siangKategori": siang_kat,
+            "pagiPic": sched.pagi_pic,
+            "pagiKategori": sched.pagi_kategori,
+            "siangPic": sched.siang_pic,
+            "siangKategori": sched.siang_kategori,
         },
         "user": session,
     })))
@@ -103,7 +82,6 @@ pub struct TicketUploadRow {
 pub struct UploadTicketsBody {
     pub jam: Option<String>,
     pub upload_session_id: Option<String>,
-    #[allow(dead_code)]
     pub is_last_batch: Option<bool>,
     pub rows: Vec<TicketUploadRow>,
 }
@@ -495,13 +473,15 @@ pub async fn upload_tickets(
     .execute(&state.pool)
     .await;
 
-    // Segarkan RAM TicketDayCache untuk tanggal yang baru diupload agar langsung muncul di Monitoring & Bento
-    state.tickets.invalidate_date(tanggal_date).await;
-    {
+    // PENTING (Anti-Egress Bomb O(N²)):
+    // Hanya sinkronkan RAM TicketDayCache & kirim 1 SSE broadcast pada batch TERAKHIR (`is_last_batch`),
+    // bukan di setiap batch 800 baris! (Memangkas ~95%+ Egress saat upload 20k-40k baris!)
+    if body.is_last_batch.unwrap_or(true) {
+        state.schedule_cache.invalidate_all().await;
         let pool_bg = state.pool.clone();
         let tickets_bg = state.tickets.clone();
         tokio::spawn(async move {
-            let _ = tickets_bg.get_day(&pool_bg, tanggal_date, true).await;
+            let _ = tickets_bg.sync_after_upload(&pool_bg, tanggal_date).await;
         });
     }
 
@@ -661,8 +641,8 @@ pub async fn upload_contacts(
         .map_err(|e| HoError::internal("memperbarui master_toko", e))?;
     }
 
-    if body.is_last_batch.unwrap_or(false) && (inserted_count > 0 || updated_count > 0) {
-        let _ = state.cache.refresh_stores(&state.pool).await;
+    if body.is_last_batch.unwrap_or(false) {
+        let _ = state.cache.refresh_stores_if_changed(&state.pool).await;
     }
 
     Ok(Json(json!({

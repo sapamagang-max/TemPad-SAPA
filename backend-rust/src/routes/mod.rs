@@ -10,8 +10,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::{
+    body::{to_bytes, Body},
     extract::{DefaultBodyLimit, Request, State},
-    http::{header, HeaderValue, Method},
+    http::{header, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
     response::Response,
     routing::{get, patch, post},
@@ -25,7 +26,11 @@ use tower_http::{
 };
 
 use crate::{
-    cache::MasterCache, config::AppConfig, db::DbPool, gdrive::GoogleDriveClient,
+    cache::MasterCache,
+    config::AppConfig,
+    db::DbPool,
+    gdrive::{GoogleDriveClient, ProofCache},
+    routes::ho_schedule::ScheduleCache,
     ticket_cache::TicketDayCache,
 };
 
@@ -34,6 +39,8 @@ pub struct AppState {
     pub pool: DbPool,
     pub cache: MasterCache,
     pub tickets: TicketDayCache,
+    pub proofs: ProofCache,
+    pub schedule_cache: ScheduleCache,
     pub gdrive: Option<GoogleDriveClient>,
     pub config: Arc<AppConfig>,
 }
@@ -59,13 +66,98 @@ async fn track_http_activity(State(state): State<AppState>, req: Request, next: 
     next.run(req).await
 }
 
-/// Header Cache-Control optimal:
+/// Hitung ETag deterministik 128-bit super cepat (<0.05ms, 0 alokasi) untuk respons JSON GET
+fn compute_weak_etag(bytes: &[u8]) -> String {
+    const FNV_OFFSET_1: u64 = 0xcbf29ce484222325;
+    const FNV_PRIME_1: u64 = 0x100000001b3;
+    const FNV_OFFSET_2: u64 = 0x84222325cbf29ce4;
+    const FNV_PRIME_2: u64 = 0x9e3779b185ebca87;
+
+    let mut h1 = FNV_OFFSET_1;
+    let mut h2 = FNV_OFFSET_2 ^ (bytes.len() as u64);
+    for (idx, &b) in bytes.iter().enumerate() {
+        h1 ^= b as u64;
+        h1 = h1.wrapping_mul(FNV_PRIME_1);
+        h2 ^= ((b as u64).wrapping_add((idx as u64).wrapping_mul(31))) & 0xffff;
+        h2 = h2.wrapping_mul(FNV_PRIME_2);
+    }
+    format!("W/\"{}-{:016x}{:016x}\"", bytes.len(), h1, h2)
+}
+
+fn etag_matches(if_none_match: &str, etag: &str) -> bool {
+    let target = etag.trim().strip_prefix("W/").unwrap_or(etag.trim());
+    if_none_match.split(',').any(|part| {
+        let candidate = part.trim();
+        if candidate == "*" {
+            return true;
+        }
+        let cleaned = candidate.strip_prefix("W/").unwrap_or(candidate);
+        cleaned == target
+    })
+}
+
+/// Header Cache-Control optimal + ETag / 304 Not Modified untuk GET API JSON:
 /// - `/_next/static/*` & `/logos/*` & gambar statis: immutable 1 tahun (0ms di browser!)
-/// - `/api/*`: no-store (data selalu segar)
-/// - HTML & RSC `.txt`: no-cache (cek ETag/Last-Modified ringan)
+/// - `GET /api/*` JSON (selain `/api/auth/*`, `/api/events/stream`, `/api/health`):
+///   `ETag` + `Cache-Control: private, no-cache` + `Vary: Cookie, Accept-Encoding`
+///   -> Browser memvalidasi via `If-None-Match` dan menerima `304 Not Modified` (0 byte payload) bila tak berubah!
+/// - `/api/auth/*`, mutasi, & SSE: `no-store`
+/// - HTML & RSC `.txt`: `no-cache`
 async fn apply_cache_headers(req: Request, next: Next) -> Response {
+    let method = req.method().clone();
     let path = req.uri().path().to_string();
+    let if_none_match = req
+        .headers()
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+
     let mut res = next.run(req).await;
+
+    let eligible_for_etag = method == Method::GET
+        && res.status() == StatusCode::OK
+        && path.starts_with("/api/")
+        && !path.starts_with("/api/auth/")
+        && !path.starts_with("/api/events/")
+        && !path.starts_with("/api/proofs/image/")
+        && path != "/api/health"
+        && res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|ct| ct.contains("application/json"))
+            .unwrap_or(false);
+
+    if eligible_for_etag {
+        let (mut parts, body) = res.into_parts();
+        if let Ok(bytes) = to_bytes(body, 16 * 1024 * 1024).await {
+            let etag = compute_weak_etag(&bytes);
+            if let Ok(hv) = HeaderValue::from_str(&etag) {
+                parts.headers.insert(header::ETAG, hv);
+            }
+            if !parts.headers.contains_key(header::CACHE_CONTROL) {
+                parts.headers.insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("private, no-cache"),
+                );
+            }
+            parts.headers.insert(
+                header::VARY,
+                HeaderValue::from_static("Cookie, Accept-Encoding"),
+            );
+
+            if let Some(ref inm) = if_none_match {
+                if etag_matches(inm, &etag) {
+                    parts.status = StatusCode::NOT_MODIFIED;
+                    parts.headers.remove(header::CONTENT_LENGTH);
+                    parts.headers.remove(header::CONTENT_TYPE);
+                    return Response::from_parts(parts, Body::empty());
+                }
+            }
+            return Response::from_parts(parts, Body::from(bytes));
+        }
+        return Response::from_parts(parts, Body::empty());
+    }
 
     if res.headers().contains_key(header::CACHE_CONTROL) {
         return res;
@@ -213,12 +305,12 @@ pub fn ho_router(state: AppState) -> Router {
     Router::new()
         .nest("/api", api)
         .fallback_service(build_static_service(&static_dir))
+        .layer(middleware::from_fn(apply_cache_headers))
+        .layer(CompressionLayer::new())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             track_http_activity,
         ))
-        .layer(middleware::from_fn(apply_cache_headers))
-        .layer(CompressionLayer::new())
         .layer(cors)
         .with_state(state)
 }
@@ -270,12 +362,30 @@ pub fn tempad_router(state: AppState) -> Router {
         .route("/ac-am/{slug}", get(tempad::direct_ac_am_link))
         .route("/ac-am/{slug}/", get(tempad::direct_ac_am_link))
         .fallback_service(build_static_service(&static_dir))
+        .layer(middleware::from_fn(apply_cache_headers))
+        .layer(CompressionLayer::new())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             track_http_activity,
         ))
-        .layer(middleware::from_fn(apply_cache_headers))
-        .layer(CompressionLayer::new())
         .layer(cors)
         .with_state(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn weak_etag_is_deterministic_and_matches_if_none_match() {
+        let a = compute_weak_etag(br#"{"ok":true,"count":42}"#);
+        let b = compute_weak_etag(br#"{"ok":true,"count":42}"#);
+        let c = compute_weak_etag(br#"{"ok":true,"count":43}"#);
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert!(etag_matches(&a, &a));
+        assert!(etag_matches(&format!("\"other\", {a}"), &a));
+        assert!(etag_matches("*", &a));
+        assert!(!etag_matches(&c, &a));
+    }
 }

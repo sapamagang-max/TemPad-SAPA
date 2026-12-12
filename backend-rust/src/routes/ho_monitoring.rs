@@ -23,7 +23,6 @@ use crate::{
     auth::require_ho_session,
     cache::default_workflow_nodes,
     error::HoError,
-    gdrive::fetch_proofs_map,
     models::{
         clean_opt_str, is_ticket_done, normalize_jam_sort_key, normalize_phone,
         parse_date_or_today, shift_date, today_string_wib, MonitoringTicketDto, SnapshotTicketRow,
@@ -468,68 +467,75 @@ pub async fn get_ticket_detail(
         ));
     }
 
-    // Ambil dari snapshot berdasarkan latest_ticket_id, fallback ke monitoring_tickets
-    let snap_opt = sqlx::query_as::<_, SnapshotTicketRow>(
-        r#"
-        SELECT
-          latest_ticket_id AS id, tanggal, jam, tipe, shipment,
-          kode_toko, nama_toko, cabang, region, nama_konsumen, payment,
-          status_order_pusat, order_type, ship_date, ship_hour, sla,
-          nama_ac, no_ac, nama_am, no_am, pod_ac, apv_am, pic,
-          status, kondisi_motor, jumlah_personil, nama_pejabat, kendala, grouping,
-          status_konfirmasi_toko, input_pusat_bantuan, kategori_pusat_bantuan,
-          input_admin_tools, gli, updated_by, updated_at,
-          first_jam, last_jam, jam_count, jam_history
-        FROM public.monitoring_shipment_latest
-        WHERE latest_ticket_id = $1
-        LIMIT 1
-        "#,
-    )
-    .bind(id)
-    .fetch_optional(&state.pool)
-    .await
-    .ok()
-    .flatten();
-
-    let snap = match snap_opt {
-        Some(s) => s,
-        None => {
-            let raw = sqlx::query_as::<_, SnapshotTicketRow>(
+    // 1. Cek RAM TicketDayCache dulu (<0.1ms, 0 query DB untuk tiket!)
+    let (snap, latest_pull_jam) =
+        if let Some((cached_snap, cached_lp)) = state.tickets.find_ticket_by_id_in_ram(id).await {
+            (cached_snap, cached_lp)
+        } else {
+            // Fallback SQL hanya jika tiket berasal dari tanggal yang belum dimuat ke RAM
+            let snap_opt = sqlx::query_as::<_, SnapshotTicketRow>(
                 r#"
                 SELECT
-                  id, tanggal, jam, tipe, shipment,
+                  latest_ticket_id AS id, tanggal, jam, tipe, shipment,
                   kode_toko, nama_toko, cabang, region, nama_konsumen, payment,
                   status_order_pusat, order_type, ship_date, ship_hour, sla,
                   nama_ac, no_ac, nama_am, no_am, pod_ac, apv_am, pic,
                   status, kondisi_motor, jumlah_personil, nama_pejabat, kendala, grouping,
                   status_konfirmasi_toko, input_pusat_bantuan, kategori_pusat_bantuan,
                   input_admin_tools, gli, updated_by, updated_at,
-                  jam AS first_jam, jam AS last_jam, 1 AS jam_count, ARRAY[jam] AS jam_history
-                FROM public.monitoring_tickets
-                WHERE id = $1
+                  first_jam, last_jam, jam_count, jam_history
+                FROM public.monitoring_shipment_latest
+                WHERE latest_ticket_id = $1
                 LIMIT 1
                 "#,
             )
             .bind(id)
             .fetch_optional(&state.pool)
             .await
-            .map_err(|e| HoError::internal("mengambil detail pesanan", e))?;
+            .ok()
+            .flatten();
 
-            raw.ok_or_else(|| {
-                HoError::not_found(
-                    "Pesanan Tidak Ditemukan",
-                    "Data pesanan ini mungkin sudah dihapus atau diarsipkan.",
-                )
-            })?
-        }
-    };
+            let found = match snap_opt {
+                Some(s) => s,
+                None => {
+                    let raw = sqlx::query_as::<_, SnapshotTicketRow>(
+                        r#"
+                        SELECT
+                          id, tanggal, jam, tipe, shipment,
+                          kode_toko, nama_toko, cabang, region, nama_konsumen, payment,
+                          status_order_pusat, order_type, ship_date, ship_hour, sla,
+                          nama_ac, no_ac, nama_am, no_am, pod_ac, apv_am, pic,
+                          status, kondisi_motor, jumlah_personil, nama_pejabat, kendala, grouping,
+                          status_konfirmasi_toko, input_pusat_bantuan, kategori_pusat_bantuan,
+                          input_admin_tools, gli, updated_by, updated_at,
+                          jam AS first_jam, jam AS last_jam, 1 AS jam_count, ARRAY[jam] AS jam_history
+                        FROM public.monitoring_tickets
+                        WHERE id = $1
+                        LIMIT 1
+                        "#,
+                    )
+                    .bind(id)
+                    .fetch_optional(&state.pool)
+                    .await
+                    .map_err(|e| HoError::internal("mengambil detail pesanan", e))?;
 
-    let latest_pull_jam = state
-        .tickets
-        .get_day(&state.pool, snap.tanggal, false)
-        .await
-        .ok()
-        .and_then(|d| d.latest_pull_jam.clone());
+                    raw.ok_or_else(|| {
+                        HoError::not_found(
+                            "Pesanan Tidak Ditemukan",
+                            "Data pesanan ini mungkin sudah dihapus atau diarsipkan.",
+                        )
+                    })?
+                }
+            };
+
+            let lp = state
+                .tickets
+                .get_day(&state.pool, found.tanggal, false)
+                .await
+                .ok()
+                .and_then(|d| d.latest_pull_jam.clone());
+            (found, lp)
+        };
 
     let logs_res = sqlx::query_as::<_, SubmissionLogRow>(
         r#"
@@ -1291,7 +1297,7 @@ pub async fn list_special_requests(
     } else {
         vec![tanggal]
     };
-    let proofs_map = fetch_proofs_map(&state.pool, &proof_dates).await;
+    let proofs_map = state.proofs.get_proofs_map(&state.pool, &proof_dates).await;
 
     let enriched_items: Vec<Value> = filtered
         .into_iter()
@@ -1444,7 +1450,7 @@ pub async fn focus_detail(
     });
 
     let proof_dates = vec![tanggal, yesterday];
-    let proofs_map = fetch_proofs_map(&state.pool, &proof_dates).await;
+    let proofs_map = state.proofs.get_proofs_map(&state.pool, &proof_dates).await;
 
     let (dropdowns, workflow_nodes, store_contact) = {
         let cache = state.cache.read().await;
@@ -1637,7 +1643,7 @@ pub async fn get_proof_image(
 
     res.headers_mut().insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static("private, max-age=3600"),
+        HeaderValue::from_static("private, max-age=86400"),
     );
     Ok(res)
 }

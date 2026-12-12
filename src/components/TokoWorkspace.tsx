@@ -240,7 +240,7 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
       );
       if (cached) setOptions(cached);
     });
-    fetch("/api/options")
+    fetch("/api/options", { cache: "no-cache" })
       .then((res) => res.json())
       .then((data) => {
         if (active && data.ok && data.options) {
@@ -266,7 +266,9 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
         includeYesterday: "1",
         showSampaiTujuan: includeSampaiTujuan ? "1" : "0",
       });
-      const res = await fetch(`/api/tickets?${params.toString()}`);
+      const res = await fetch(`/api/tickets?${params.toString()}`, {
+        cache: "no-cache",
+      });
       const data = await res.json();
       if (!res.ok || !data.ok) {
         throw new Error(data.error || "Gagal memuat data shipment.");

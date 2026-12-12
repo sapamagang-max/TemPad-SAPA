@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
@@ -62,18 +63,90 @@ pub struct MasterCacheData {
     pub stores_max_updated_at: Option<DateTime<Utc>>,
     pub stores_header_skips: u64,
     pub stores_full_fetches: u64,
+    pub stores_disk_loads: u64,
 }
 
 #[derive(Clone)]
 pub struct MasterCache {
     inner: Arc<RwLock<MasterCacheData>>,
+    cache_dir: Option<PathBuf>,
 }
 
 impl MasterCache {
+    #[allow(dead_code)]
     pub fn new() -> Self {
+        Self::with_cache_dir(None)
+    }
+
+    pub fn with_cache_dir(dir: Option<&str>) -> Self {
+        let cache_dir = dir.and_then(|raw| {
+            let p = PathBuf::from(raw.trim()).join("master");
+            if std::fs::create_dir_all(&p).is_ok() {
+                tracing::info!(path = %p.display(), "Railway Volume warm disk cache master_toko aktif");
+                Some(p)
+            } else {
+                tracing::warn!(path = %p.display(), "Gagal membuat folder disk cache master_toko; lanjut mode RAM-only");
+                None
+            }
+        });
         Self {
             inner: Arc::new(RwLock::new(MasterCacheData::default())),
+            cache_dir,
         }
+    }
+
+    fn stores_disk_path(&self) -> Option<PathBuf> {
+        self.cache_dir.as_ref().map(|d| d.join("master_toko.json"))
+    }
+
+    fn write_stores_disk_bg(&self, stores: Vec<MasterTokoRow>) {
+        let Some(path) = self.stores_disk_path() else {
+            return;
+        };
+        tokio::task::spawn_blocking(move || {
+            if let Ok(bytes) = serde_json::to_vec(&stores) {
+                let tmp = path.with_extension("tmp");
+                if std::fs::write(&tmp, &bytes).is_ok() {
+                    let _ = std::fs::rename(&tmp, &path);
+                }
+            }
+        });
+    }
+
+    /// Muat 21k+ `master_toko` dari Railway Volume disk snapshot saat startup (0 byte Egress Supabase!).
+    pub async fn load_stores_from_disk(&self) -> usize {
+        let Some(path) = self.stores_disk_path() else {
+            return 0;
+        };
+        let loaded = tokio::task::spawn_blocking(move || {
+            let raw = std::fs::read(&path).ok()?;
+            serde_json::from_slice::<Vec<MasterTokoRow>>(&raw).ok()
+        })
+        .await
+        .ok()
+        .flatten();
+
+        let Some(stores) = loaded else {
+            return 0;
+        };
+        if stores.is_empty() {
+            return 0;
+        }
+        let count = stores.len();
+        let stores_max_updated_at = stores.iter().filter_map(|s| s.updated_at).max();
+        let (stores_by_code, supervisors) = index_stores(&stores);
+        let mut guard = self.inner.write().await;
+        guard.stores = stores;
+        guard.stores_by_code = stores_by_code;
+        guard.supervisors = supervisors;
+        guard.stores_max_updated_at = stores_max_updated_at;
+        guard.stores_disk_loads = guard.stores_disk_loads.saturating_add(1);
+        tracing::info!(
+            stores = count,
+            supervisors = guard.supervisors.len(),
+            "RAM MasterCache toko dipulihkan dari Railway Volume (0 Egress Supabase)"
+        );
+        count
     }
 
     pub async fn read(&self) -> tokio::sync::RwLockReadGuard<'_, MasterCacheData> {
@@ -173,13 +246,68 @@ impl MasterCache {
         let stores = fetch_stores(pool).await?;
         let stores_max_updated_at = stores.iter().filter_map(|s| s.updated_at).max();
         let (stores_by_code, supervisors) = index_stores(&stores);
-        let mut guard = self.inner.write().await;
-        guard.stores = stores;
-        guard.stores_by_code = stores_by_code;
-        guard.supervisors = supervisors;
-        guard.stores_max_updated_at = stores_max_updated_at;
-        guard.stores_full_fetches = guard.stores_full_fetches.saturating_add(1);
+        let for_disk = stores.clone();
+        {
+            let mut guard = self.inner.write().await;
+            guard.stores = stores;
+            guard.stores_by_code = stores_by_code;
+            guard.supervisors = supervisors;
+            guard.stores_max_updated_at = stores_max_updated_at;
+            guard.stores_full_fetches = guard.stores_full_fetches.saturating_add(1);
+        }
+        self.write_stores_disk_bg(for_disk);
         Ok(())
+    }
+
+    /// Update/insert 1 toko langsung di RAM + disk cache tanpa menarik ulang 21.000+ baris dari Supabase!
+    pub async fn upsert_store_in_ram(&self, store: MasterTokoRow) {
+        let for_disk = {
+            let mut guard = self.inner.write().await;
+            let key = store.kode_toko.trim().to_uppercase();
+            if let Some(&idx) = guard.stores_by_code.get(&key) {
+                if let Some(slot) = guard.stores.get_mut(idx) {
+                    *slot = store;
+                }
+            } else {
+                guard.stores.push(store);
+                guard
+                    .stores
+                    .sort_by(|a, b| a.kode_toko.cmp(&b.kode_toko));
+            }
+            let max_upd = guard.stores.iter().filter_map(|s| s.updated_at).max();
+            let (stores_by_code, supervisors) = index_stores(&guard.stores);
+            guard.stores_by_code = stores_by_code;
+            guard.supervisors = supervisors;
+            guard.stores_max_updated_at = max_upd;
+            guard.stores.clone()
+        };
+        self.write_stores_disk_bg(for_disk);
+    }
+
+    /// Hapus 1 toko langsung di RAM + disk cache tanpa menarik ulang 21.000+ baris dari Supabase!
+    pub async fn delete_store_in_ram(&self, kode_toko: &str) {
+        let key = kode_toko.trim().to_uppercase();
+        let for_disk = {
+            let mut guard = self.inner.write().await;
+            if let Some(&idx) = guard.stores_by_code.get(&key) {
+                if idx < guard.stores.len() {
+                    guard.stores.remove(idx);
+                    let max_upd = guard.stores.iter().filter_map(|s| s.updated_at).max();
+                    let (stores_by_code, supervisors) = index_stores(&guard.stores);
+                    guard.stores_by_code = stores_by_code;
+                    guard.supervisors = supervisors;
+                    guard.stores_max_updated_at = max_upd;
+                    Some(guard.stores.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(stores) = for_disk {
+            self.write_stores_disk_bg(stores);
+        }
     }
 
     /// Hemat Egress (~99.9%): cek dulu 1 baris `COUNT(*), MAX(updated_at)` (~32 byte).
@@ -1074,6 +1202,53 @@ async fn fetch_stores(pool: &DbPool) -> Result<Vec<MasterTokoRow>, String> {
             } else {
                 Err(format!("fetch stores: {err}"))
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn upsert_and_delete_store_in_ram_updates_indices() {
+        let cache = MasterCache::new();
+        let store = MasterTokoRow {
+            kode_toko: "1A01".to_string(),
+            nama_toko: "ALFAMART TEST".to_string(),
+            no_toko: Some("08123456789".to_string()),
+            cabang: Some("DC CIKOKOL".to_string()),
+            tipe_toko: Some("REG".to_string()),
+            nama_ac: Some("AC SATU".to_string()),
+            no_ac: None,
+            nama_am: Some("AM SATU".to_string()),
+            no_am: None,
+            updated_at: Some(Utc::now()),
+        };
+
+        cache.upsert_store_in_ram(store.clone()).await;
+        {
+            let g = cache.read().await;
+            assert_eq!(g.stores.len(), 1);
+            assert_eq!(g.get_store("1a01").map(|s| s.nama_toko.as_str()), Some("ALFAMART TEST"));
+            assert_eq!(g.supervisors.len(), 2);
+        }
+
+        let mut updated = store;
+        updated.nama_toko = "ALFAMART UPDATED".to_string();
+        cache.upsert_store_in_ram(updated).await;
+        {
+            let g = cache.read().await;
+            assert_eq!(g.stores.len(), 1);
+            assert_eq!(g.get_store("1A01").map(|s| s.nama_toko.as_str()), Some("ALFAMART UPDATED"));
+        }
+
+        cache.delete_store_in_ram("1a01").await;
+        {
+            let g = cache.read().await;
+            assert!(g.stores.is_empty());
+            assert!(g.get_store("1A01").is_none());
+            assert!(g.supervisors.is_empty());
         }
     }
 }

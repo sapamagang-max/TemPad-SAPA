@@ -1,5 +1,8 @@
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
@@ -10,11 +13,14 @@ use serde_json::{json, Value};
 use sqlx::FromRow;
 use tokio::sync::{Mutex, RwLock};
 
-use crate::{config::AppConfig, db::DbPool};
+use crate::{config::AppConfig, db::DbPool, models::today_date_wib};
 
 const DRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive";
 const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
 const SHORTCUT_MIME: &str = "application/vnd.google-apps.shortcut";
+const MAX_IMAGE_CACHE_BYTES: usize = 24 * 1024 * 1024;
+const IMAGE_CACHE_TTL_SECS: u64 = 1800;
+const MAX_PROOF_CACHED_DAYS: usize = 14;
 
 #[derive(Deserialize, Clone)]
 struct ServiceAccountKey {
@@ -55,6 +61,64 @@ struct CachedToken {
     expires_at: Instant,
 }
 
+struct CachedImageEntry {
+    bytes: Vec<u8>,
+    content_type: String,
+    cached_at: Instant,
+}
+
+#[derive(Default)]
+struct BoundedImageCache {
+    entries: HashMap<String, CachedImageEntry>,
+    order: VecDeque<String>,
+    total_bytes: usize,
+}
+
+impl BoundedImageCache {
+    fn get(&mut self, file_id: &str) -> Option<(Vec<u8>, String)> {
+        if let Some(entry) = self.entries.get(file_id) {
+            if entry.cached_at.elapsed() < Duration::from_secs(IMAGE_CACHE_TTL_SECS) {
+                return Some((entry.bytes.clone(), entry.content_type.clone()));
+            }
+        }
+        self.remove(file_id);
+        None
+    }
+
+    fn insert(&mut self, file_id: String, bytes: Vec<u8>, content_type: String) {
+        if bytes.len() > 3 * 1024 * 1024 {
+            return;
+        }
+        self.remove(&file_id);
+        let new_size = bytes.len();
+        while self.total_bytes + new_size > MAX_IMAGE_CACHE_BYTES {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(old_entry) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(old_entry.bytes.len());
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(new_size);
+        self.order.push_back(file_id.clone());
+        self.entries.insert(
+            file_id,
+            CachedImageEntry {
+                bytes,
+                content_type,
+                cached_at: Instant::now(),
+            },
+        );
+    }
+
+    fn remove(&mut self, file_id: &str) {
+        if let Some(old) = self.entries.remove(file_id) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes.len());
+            self.order.retain(|k| k != file_id);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct GoogleDriveClient {
     http: reqwest::Client,
@@ -66,6 +130,8 @@ pub struct GoogleDriveClient {
     folder_cache: Arc<RwLock<HashMap<(String, String), String>>>,
     /// Lock per-key agar upload paralel tidak membuat folder kembar di Google Drive
     folder_locks: Arc<Mutex<HashMap<(String, String), Arc<Mutex<()>>>>>,
+    /// Cache RAM terbatasi (maks 24 MB) untuk pratinjau foto bukti agar multi-PIC <1ms tanpa download ulang Drive
+    image_cache: Arc<Mutex<BoundedImageCache>>,
 }
 
 #[derive(Clone, Debug)]
@@ -124,6 +190,7 @@ impl GoogleDriveClient {
             token_cache: Arc::new(RwLock::new(None)),
             folder_cache: Arc::new(RwLock::new(HashMap::new())),
             folder_locks: Arc::new(Mutex::new(HashMap::new())),
+            image_cache: Arc::new(Mutex::new(BoundedImageCache::default())),
         })
     }
 
@@ -443,6 +510,7 @@ impl GoogleDriveClient {
             self.ensure_path(&token, &primary_segments).await?;
 
         // Jika sudah pernah upload untuk shipment ini -> timpa isi file yang sama (hemat kuota & semua shortcut tetap valid!)
+        let bytes_for_cache = image_bytes.clone();
         let uploaded: UploadedFileInternal = if let Some(old_id) = existing_file_id.filter(|s| !s.trim().is_empty()) {
             let patch_res = self
                 .http
@@ -489,6 +557,14 @@ impl GoogleDriveClient {
         };
 
         let file_id = uploaded.id;
+        // Write-through ke RAM image cache agar pratinjau pertama di HO/TemPad langsung <1ms!
+        {
+            let mut img_cache = self.image_cache.lock().await;
+            if let Some(old_id) = existing_file_id.filter(|s| !s.trim().is_empty()) {
+                img_cache.remove(old_id.trim());
+            }
+            img_cache.insert(file_id.clone(), bytes_for_cache, mime_type.to_string());
+        }
         let web_view_link = uploaded.web_view_link.unwrap_or_else(|| {
             format!("https://drive.google.com/file/d/{file_id}/view")
         });
@@ -644,6 +720,7 @@ impl GoogleDriveClient {
     }
 
     /// Unduh binary gambar dari Google Drive untuk proxy pratinjau aman di web HO & TemPad.
+    /// Memakai bounded RAM cache (24 MB, TTL 30 mnt) agar pratinjau multi-PIC instan tanpa download ulang Drive.
     pub async fn download_file_bytes(&self, file_id: &str) -> Result<(Vec<u8>, String), String> {
         let clean_id = file_id.trim();
         if clean_id.is_empty()
@@ -652,6 +729,13 @@ impl GoogleDriveClient {
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
         {
             return Err("Format Google Drive file ID tidak valid.".to_string());
+        }
+
+        {
+            let mut img_cache = self.image_cache.lock().await;
+            if let Some(hit) = img_cache.get(clean_id) {
+                return Ok(hit);
+            }
         }
 
         let token = self.get_access_token().await?;
@@ -683,6 +767,11 @@ impl GoogleDriveClient {
             .await
             .map_err(|e| format!("Gagal membaca isi gambar dari Drive: {e}"))?
             .to_vec();
+
+        {
+            let mut img_cache = self.image_cache.lock().await;
+            img_cache.insert(clean_id.to_string(), bytes.clone(), content_type.clone());
+        }
 
         Ok((bytes, content_type))
     }
@@ -723,11 +812,12 @@ impl ProofAuthRow {
     }
 
     pub fn to_json(&self) -> Value {
+        let ver = self.updated_at.timestamp_millis();
         let image_proxy_url = self
             .drive_file_id
             .as_deref()
             .filter(|id| !id.trim().is_empty())
-            .map(|id| format!("/api/proofs/image/{id}"));
+            .map(|id| format!("/api/proofs/image/{id}?v={ver}"));
         let shortcut_paths: Vec<String> = self
             .drive_shortcut_paths
             .as_array()
@@ -798,6 +888,164 @@ pub async fn ensure_proof_table(pool: &DbPool) -> Result<(), String> {
     .await;
 
     Ok(())
+}
+
+#[derive(Clone, Debug)]
+struct CachedProofDay {
+    proofs: HashMap<String, ProofAuthRow>,
+    row_count: i64,
+    max_updated_at: Option<DateTime<Utc>>,
+    loaded_at: Instant,
+}
+
+/// RAM Cache per-tanggal untuk `ticket_proof_authorizations` dengan Smart Header Check (~24 byte)
+/// + Singleflight Lock + Write-Through agar TemPad & HO tidak terus-menerus menembak DB!
+#[derive(Clone)]
+pub struct ProofCache {
+    days: Arc<RwLock<HashMap<NaiveDate, CachedProofDay>>>,
+    day_locks: Arc<Mutex<HashMap<NaiveDate, Arc<Mutex<()>>>>>,
+    header_skips: Arc<AtomicU64>,
+    full_fetches: Arc<AtomicU64>,
+}
+
+impl ProofCache {
+    pub fn new() -> Self {
+        Self {
+            days: Arc::new(RwLock::new(HashMap::new())),
+            day_locks: Arc::new(Mutex::new(HashMap::new())),
+            header_skips: Arc::new(AtomicU64::new(0)),
+            full_fetches: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    pub fn stats(&self) -> (u64, u64) {
+        (
+            self.header_skips.load(Ordering::Relaxed),
+            self.full_fetches.load(Ordering::Relaxed),
+        )
+    }
+
+    async fn lock_for_date(&self, tanggal: NaiveDate) -> Arc<Mutex<()>> {
+        let mut locks = self.day_locks.lock().await;
+        locks
+            .entry(tanggal)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    pub async fn get_proofs_map(
+        &self,
+        pool: &DbPool,
+        dates: &[NaiveDate],
+    ) -> HashMap<String, ProofAuthRow> {
+        let mut out = HashMap::new();
+        for &d in dates {
+            let day_map = self.get_day_proofs(pool, d).await;
+            out.extend(day_map);
+        }
+        out
+    }
+
+    async fn get_day_proofs(&self, pool: &DbPool, tanggal: NaiveDate) -> HashMap<String, ProofAuthRow> {
+        let today = today_date_wib();
+        let ttl = if tanggal >= today - chrono::Duration::days(1) {
+            Duration::from_secs(20)
+        } else {
+            Duration::from_secs(3600)
+        };
+
+        {
+            let g = self.days.read().await;
+            if let Some(entry) = g.get(&tanggal) {
+                if entry.loaded_at.elapsed() < ttl {
+                    return entry.proofs.clone();
+                }
+            }
+        }
+
+        // Singleflight per tanggal: cegah request paralel menembak DB berbarengan
+        let lock = self.lock_for_date(tanggal).await;
+        let _guard = lock.lock().await;
+
+        // Double-check setelah mendapat lock
+        let cached_opt = {
+            let g = self.days.read().await;
+            g.get(&tanggal).cloned()
+        };
+
+        if let Some(entry) = cached_opt {
+            if entry.loaded_at.elapsed() < ttl {
+                return entry.proofs;
+            }
+
+            // Smart Header Check 1 baris (~24 byte) sebelum menarik ulang rows
+            let hdr: Result<(i64, Option<DateTime<Utc>>), _> = sqlx::query_as(
+                "SELECT COUNT(*)::BIGINT, MAX(updated_at) FROM public.ticket_proof_authorizations WHERE tanggal = $1",
+            )
+            .bind(tanggal)
+            .fetch_one(pool)
+            .await;
+
+            if let Ok((db_count, db_max)) = hdr {
+                if db_count == entry.row_count && db_max == entry.max_updated_at {
+                    self.header_skips.fetch_add(1, Ordering::Relaxed);
+                    let mut g = self.days.write().await;
+                    if let Some(cur) = g.get_mut(&tanggal) {
+                        cur.loaded_at = Instant::now();
+                        return cur.proofs.clone();
+                    }
+                    return entry.proofs;
+                }
+            }
+        }
+
+        let map = fetch_proofs_map(pool, &[tanggal]).await;
+        self.full_fetches.fetch_add(1, Ordering::Relaxed);
+        let row_count = map.len() as i64;
+        let max_updated_at = map.values().map(|r| r.updated_at).max();
+
+        let mut g = self.days.write().await;
+        g.insert(
+            tanggal,
+            CachedProofDay {
+                proofs: map.clone(),
+                row_count,
+                max_updated_at,
+                loaded_at: Instant::now(),
+            },
+        );
+        if g.len() > MAX_PROOF_CACHED_DAYS {
+            let mut entries: Vec<(NaiveDate, Instant)> = g
+                .iter()
+                .filter(|(&d, _)| d != today)
+                .map(|(&d, v)| (d, v.loaded_at))
+                .collect();
+            entries.sort_by_key(|(_, ts)| *ts);
+            let remove_n = g.len().saturating_sub(MAX_PROOF_CACHED_DAYS);
+            for (d, _) in entries.into_iter().take(remove_n) {
+                g.remove(&d);
+            }
+        }
+        map
+    }
+
+    /// Write-through instan saat bukti otorisasi disimpan di TemPad
+    pub async fn upsert_proof_in_ram(&self, row: ProofAuthRow) {
+        let tanggal = row.tanggal;
+        let key = row.key();
+        let mut g = self.days.write().await;
+        if let Some(entry) = g.get_mut(&tanggal) {
+            entry.proofs.insert(key, row);
+            entry.row_count = entry.proofs.len() as i64;
+            entry.max_updated_at = entry.proofs.values().map(|r| r.updated_at).max();
+            entry.loaded_at = Instant::now();
+        }
+    }
+
+    pub async fn invalidate_all(&self) {
+        let mut g = self.days.write().await;
+        g.clear();
+    }
 }
 
 /// Ambil map metadata bukti berdasarkan key `YYYY-MM-DD|TIPE|SHIPMENT` untuk daftar tanggal.

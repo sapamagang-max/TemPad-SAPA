@@ -174,7 +174,7 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
       );
       if (cached) setOptions(cached);
     });
-    fetch("/api/options")
+    fetch("/api/options", { cache: "no-cache" })
       .then((res) => res.json())
       .then((data) => {
         if (active && data.ok && data.options) {
@@ -199,7 +199,9 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
         showSampaiTujuan: includeSampaiTujuan ? "1" : "0",
         includeYesterday: "1",
       });
-      const res = await fetch(`/api/ac-am/summary?${params.toString()}`);
+      const res = await fetch(`/api/ac-am/summary?${params.toString()}`, {
+        cache: "no-cache",
+      });
       const data = await res.json();
       if (!res.ok || !data.ok) {
         throw new Error(data.error || "Gagal memuat data supervisi.");

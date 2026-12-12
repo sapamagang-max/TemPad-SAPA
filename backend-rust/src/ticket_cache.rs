@@ -10,7 +10,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use serde::Serialize;
 use serde_json::json;
 use sqlx::FromRow;
-use tokio::sync::{broadcast, RwLock};
+use tokio::sync::{broadcast, Mutex, RwLock};
 
 use crate::{
     cache::MasterCacheData,
@@ -63,6 +63,8 @@ struct TicketCacheInner {
 #[derive(Clone)]
 pub struct TicketDayCache {
     inner: Arc<RwLock<TicketCacheInner>>,
+    /// Singleflight lock per tanggal agar request paralel tidak melakukan full-fetch kembar ke Supabase!
+    day_locks: Arc<Mutex<HashMap<NaiveDate, Arc<Mutex<()>>>>>,
     cache_dir: Option<PathBuf>,
     events_tx: broadcast::Sender<String>,
     last_http_activity_epoch: Arc<AtomicU64>,
@@ -690,6 +692,7 @@ impl TicketDayCache {
         let now_epoch = Utc::now().timestamp().max(0) as u64;
         Self {
             inner: Arc::new(RwLock::new(TicketCacheInner::default())),
+            day_locks: Arc::new(Mutex::new(HashMap::new())),
             cache_dir,
             events_tx,
             last_http_activity_epoch: Arc::new(AtomicU64::new(now_epoch)),
@@ -697,6 +700,14 @@ impl TicketDayCache {
             delta_fetches: Arc::new(AtomicU64::new(0)),
             full_fetches: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    async fn lock_for_date(&self, tanggal: NaiveDate) -> Arc<Mutex<()>> {
+        let mut locks = self.day_locks.lock().await;
+        locks
+            .entry(tanggal)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     }
 
     pub fn touch_http_activity(&self) {
@@ -959,8 +970,22 @@ impl TicketDayCache {
         (g.db_healthy, cached_tickets, g.last_db_error.clone())
     }
 
+    /// Cari 1 tiket langsung di seluruh hari yang sudah hangat di RAM (<0.1ms, 0 query DB!).
+    pub async fn find_ticket_by_id_in_ram(&self, id: i64) -> Option<(SnapshotTicketRow, Option<String>)> {
+        let g = self.inner.read().await;
+        for day in g.days.values() {
+            if let Some(found) = day.tickets.iter().find(|t| t.id == id) {
+                return Some((found.clone(), day.latest_pull_jam.clone()));
+            }
+        }
+        None
+    }
+
     /// Ambil data 1 hari dari RAM cache (0 query DB jika masih hangat!).
-    /// Untuk hari historis (< kemarin), cek Railway Volume disk snapshot dulu sebelum menyentuh Supabase!
+    /// - Singleflight lock per tanggal mencegah thundering herd saat cold start.
+    /// - Baik saat TTL habis maupun `force_refresh = true` (tombol Refresh), tetap memakai
+    ///   Smart Header Check (~40 byte) + Delta Sync, bukan full-reload buta!
+    /// - Hari historis (< kemarin) cek Railway Volume disk snapshot dulu sebelum menyentuh Supabase.
     pub async fn get_day(
         &self,
         pool: &DbPool,
@@ -969,50 +994,75 @@ impl TicketDayCache {
     ) -> Result<Arc<CachedDay>, String> {
         let today = today_date_wib();
         let is_historical = tanggal < today - chrono::Duration::days(1);
-        let ttl = if tanggal >= today - chrono::Duration::days(1) {
+        let ttl = if !is_historical {
             Duration::from_secs(20)
         } else {
-            Duration::from_secs(600)
+            Duration::from_secs(3600)
         };
 
+        // Fast-path lockless read: 0 DB query & 0 mutex contention
         if !force_refresh {
             let cached_opt = {
                 let g = self.inner.read().await;
                 g.days.get(&tanggal).cloned()
             };
-
             if let Some(day) = cached_opt {
                 if day.loaded_at.elapsed() < ttl {
                     return Ok(day);
                 }
-                // Untuk hari ini / kemarin yang sudah ada di RAM: lakukan Smart Header Check (~40 byte)
-                // alih-alih menarik ulang ribuan baris penuh!
-                if !is_historical {
-                    if self.sync_single_day_delta(pool, tanggal, false).await.is_ok() {
-                        let g = self.inner.read().await;
-                        if let Some(fresh_day) = g.days.get(&tanggal) {
-                            return Ok(fresh_day.clone());
-                        }
-                    }
-                }
-            }
-
-            if is_historical {
-                if let Some(disk_rows) = self.read_disk_snapshot(tanggal).await {
-                    let cached = build_cached_day(tanggal, disk_rows);
-                    let mut g = self.inner.write().await;
-                    g.days.insert(tanggal, cached.clone());
-                    prune_days(&mut g.days, today);
-                    return Ok(cached);
-                }
             }
         }
 
-        self.reload_day_from_db(pool, tanggal).await
+        // Singleflight per tanggal: gabungkan semua request paralel pada tanggal yang sama
+        let lock = self.lock_for_date(tanggal).await;
+        let _guard = lock.lock().await;
+
+        let cached_opt = {
+            let g = self.inner.read().await;
+            g.days.get(&tanggal).cloned()
+        };
+
+        if let Some(day) = cached_opt {
+            if !force_refresh && day.loaded_at.elapsed() < ttl {
+                return Ok(day);
+            }
+            // Sudah ada di RAM -> selalu jalankan Smart Header Check (~40 byte) + Delta Sync
+            // untuk hari ini, kemarin, maupun historis!
+            if self.sync_single_day_delta_locked(pool, tanggal, false).await.is_ok() {
+                let g = self.inner.read().await;
+                if let Some(fresh_day) = g.days.get(&tanggal) {
+                    return Ok(fresh_day.clone());
+                }
+            }
+            return Ok(day);
+        }
+
+        // Belum ada di RAM: untuk hari historis, pulihkan dari Railway Volume disk snapshot dulu (0 Egress!)
+        if is_historical {
+            if let Some(disk_rows) = self.read_disk_snapshot(tanggal).await {
+                let cached = build_cached_day(tanggal, disk_rows);
+                {
+                    let mut g = self.inner.write().await;
+                    g.days.insert(tanggal, cached.clone());
+                    prune_days(&mut g.days, today);
+                }
+                if force_refresh {
+                    let _ = self.sync_single_day_delta_locked(pool, tanggal, false).await;
+                    let g = self.inner.read().await;
+                    if let Some(fresh_day) = g.days.get(&tanggal) {
+                        return Ok(fresh_day.clone());
+                    }
+                }
+                return Ok(cached);
+            }
+        }
+
+        self.reload_day_from_db_locked(pool, tanggal).await
     }
 
     /// Tarik penuh 1 hari dari DB lalu perbarui RAM cache (+ disk snapshot bila historis).
-    async fn reload_day_from_db(
+    /// HARUS dipanggil saat memegang per-date singleflight lock.
+    async fn reload_day_from_db_locked(
         &self,
         pool: &DbPool,
         tanggal: NaiveDate,
@@ -1040,6 +1090,19 @@ impl TicketDayCache {
         Ok(cached)
     }
 
+    /// Dipanggil 1x setelah batch terakhir upload selesai: segarkan 1 tanggal lewat Smart Header Check
+    /// (tanpa wipe RAM per-batch) lalu kirim 1 notifikasi SSE ke semua tab HO.
+    pub async fn sync_after_upload(&self, pool: &DbPool, tanggal: NaiveDate) -> Result<(), String> {
+        {
+            let mut g = self.inner.write().await;
+            g.available_dates_checked_at = None;
+            g.latest_date_checked_at = None;
+        }
+        self.sync_single_day_delta(pool, tanggal, true).await?;
+        self.publish_event("tickets_refreshed", &tanggal.format("%Y-%m-%d").to_string());
+        Ok(())
+    }
+
     /// Muat beberapa hari sekaligus (untuk Hari Ini + Kemarin atau Rentang Tanggal historis, maks 14 hari).
     pub async fn get_days(
         &self,
@@ -1055,12 +1118,12 @@ impl TicketDayCache {
         Ok(out)
     }
 
-    /// Daftar 30 tanggal terakhir yang memiliki data di database (di-cache 60 detik di RAM).
+    /// Daftar 30 tanggal terakhir yang memiliki data di database (di-cache 180 detik di RAM).
     pub async fn available_dates(&self, pool: &DbPool) -> Vec<String> {
         {
             let g = self.inner.read().await;
             if let Some(checked) = g.available_dates_checked_at {
-                if checked.elapsed() < Duration::from_secs(60) && !g.available_dates.is_empty() {
+                if checked.elapsed() < Duration::from_secs(180) && !g.available_dates.is_empty() {
                     return g.available_dates.clone();
                 }
             }
@@ -1126,6 +1189,18 @@ impl TicketDayCache {
         target_date: NaiveDate,
         warmup_if_missing: bool,
     ) -> Result<(), String> {
+        let lock = self.lock_for_date(target_date).await;
+        let _guard = lock.lock().await;
+        self.sync_single_day_delta_locked(pool, target_date, warmup_if_missing)
+            .await
+    }
+
+    async fn sync_single_day_delta_locked(
+        &self,
+        pool: &DbPool,
+        target_date: NaiveDate,
+        warmup_if_missing: bool,
+    ) -> Result<(), String> {
         let existing = {
             let g = self.inner.read().await;
             g.days.get(&target_date).cloned()
@@ -1133,7 +1208,7 @@ impl TicketDayCache {
 
         let Some(day) = existing else {
             if warmup_if_missing {
-                let _ = self.reload_day_from_db(pool, target_date).await?;
+                let _ = self.reload_day_from_db_locked(pool, target_date).await?;
             }
             return Ok(());
         };
@@ -1150,22 +1225,16 @@ impl TicketDayCache {
 
                 // Kasus A: Tidak ada perubahan apapun di DB -> 0 baris ditarik!
                 if structure_same && hdr.max_updated_at == prev_max {
-                    // Safety net super jarang (30 menit) hanya saat ada user aktif
-                    let need_rare_safety_refresh = self.is_active_recently(300)
-                        && day.last_full_sync.elapsed() >= Duration::from_secs(1800)
-                        && hdr.row_count > 0;
-                    if !need_rare_safety_refresh {
-                        self.header_check_skips.fetch_add(1, Ordering::Relaxed);
-                        let mut g = self.inner.write().await;
-                        g.db_healthy = true;
-                        g.last_db_error = None;
-                        if let Some(cur) = g.days.get(&target_date).cloned() {
-                            let mut updated = (*cur).clone();
-                            updated.loaded_at = Instant::now();
-                            g.days.insert(target_date, Arc::new(updated));
-                        }
-                        return Ok(());
+                    self.header_check_skips.fetch_add(1, Ordering::Relaxed);
+                    let mut g = self.inner.write().await;
+                    g.db_healthy = true;
+                    g.last_db_error = None;
+                    if let Some(cur) = g.days.get(&target_date).cloned() {
+                        let mut updated = (*cur).clone();
+                        updated.loaded_at = Instant::now();
+                        g.days.insert(target_date, Arc::new(updated));
                     }
+                    return Ok(());
                 }
 
                 // Kasus B: Hanya ada edit baris (status/kendala/TemPad) -> tarik delta baris berubah saja!
@@ -1173,14 +1242,14 @@ impl TicketDayCache {
                     if let Some(since) = prev_max {
                         if hdr.max_updated_at.map(|m| m > since).unwrap_or(false) {
                             return self
-                                .apply_day_delta_fetch(pool, target_date, since)
+                                .apply_day_delta_fetch_locked(pool, target_date, since)
                                 .await;
                         }
                     }
                 }
 
                 // Kasus C: Ada upload masal baru, jam baru, atau penghapusan baris -> full refresh 1x
-                let refreshed = self.reload_day_from_db(pool, target_date).await?;
+                let refreshed = self.reload_day_from_db_locked(pool, target_date).await?;
                 if let Some(since) = prev_max {
                     let newly_updated: Vec<SnapshotTicketRow> = refreshed
                         .tickets
@@ -1206,19 +1275,21 @@ impl TicketDayCache {
             Err(_) => {
                 // Fallback bila view/tabel monitoring_shipment_latest belum tersedia
                 if day.last_full_sync.elapsed() >= Duration::from_secs(600) {
-                    let _ = self.reload_day_from_db(pool, target_date).await?;
+                    let _ = self.reload_day_from_db_locked(pool, target_date).await?;
                     return Ok(());
                 }
                 if let Some(since) = prev_max {
-                    return self.apply_day_delta_fetch(pool, target_date, since).await;
+                    return self
+                        .apply_day_delta_fetch_locked(pool, target_date, since)
+                        .await;
                 }
-                let _ = self.reload_day_from_db(pool, target_date).await?;
+                let _ = self.reload_day_from_db_locked(pool, target_date).await?;
                 return Ok(());
             }
         }
     }
 
-    async fn apply_day_delta_fetch(
+    async fn apply_day_delta_fetch_locked(
         &self,
         pool: &DbPool,
         target_date: NaiveDate,
@@ -1230,6 +1301,8 @@ impl TicketDayCache {
                 self.delta_fetches.fetch_add(1, Ordering::Relaxed);
                 let had_changes = !changed.is_empty();
                 let changed_for_notif = changed.clone();
+                let today = today_date_wib();
+                let mut next_rows_for_disk: Option<Vec<SnapshotTicketRow>> = None;
                 {
                     let mut g = self.inner.write().await;
                     g.db_healthy = true;
@@ -1242,6 +1315,9 @@ impl TicketDayCache {
                         } else {
                             let mut merged = merge_day_rows(&cur.tickets, changed);
                             merged.sort_by_key(|r| r.id);
+                            if target_date < today - chrono::Duration::days(1) {
+                                next_rows_for_disk = Some(merged.clone());
+                            }
                             let now = Instant::now();
                             let latest_pull_jam = compute_latest_pull_jam(&merged);
                             let max_updated_at = compute_max_updated_at(&merged);
@@ -1262,6 +1338,9 @@ impl TicketDayCache {
                         }
                     }
                 }
+                if let Some(rows) = next_rows_for_disk {
+                    self.write_disk_snapshot_bg(target_date, rows);
+                }
                 if had_changes {
                     self.emit_tempad_activities_for_rows(&changed_for_notif).await;
                     self.publish_event(
@@ -1272,7 +1351,7 @@ impl TicketDayCache {
                 Ok(())
             }
             Err(_) => {
-                let _ = self.reload_day_from_db(pool, target_date).await?;
+                let _ = self.reload_day_from_db_locked(pool, target_date).await?;
                 Ok(())
             }
         }
@@ -1280,40 +1359,62 @@ impl TicketDayCache {
 
     /// Write-through instan saat PATCH tiket berhasil agar UI langsung melihat hasil baru dalam <0.1ms!
     pub async fn upsert_ticket_in_ram(&self, updated: SnapshotTicketRow) {
-        let tanggal = updated.tanggal;
+        self.upsert_tickets_in_ram(vec![updated]).await;
+    }
+
+    /// Write-through batch instan (untuk TemPad single/batch update & HO edit) tanpa menghapus cache 1 hari!
+    pub async fn upsert_tickets_in_ram(&self, updated_rows: Vec<SnapshotTicketRow>) {
+        if updated_rows.is_empty() {
+            return;
+        }
         let today = today_date_wib();
-        let notif_row = updated.clone();
-        let mut next_rows_for_disk: Option<Vec<SnapshotTicketRow>> = None;
+        let notif_rows = updated_rows.clone();
+
+        let mut by_date: BTreeMap<NaiveDate, Vec<SnapshotTicketRow>> = BTreeMap::new();
+        for row in updated_rows {
+            by_date.entry(row.tanggal).or_default().push(row);
+        }
+
+        let mut disk_writes: Vec<(NaiveDate, Vec<SnapshotTicketRow>)> = Vec::new();
+        let touched_dates: Vec<NaiveDate> = by_date.keys().copied().collect();
+
         {
             let mut g = self.inner.write().await;
-            if let Some(cur) = g.days.get(&tanggal).cloned() {
-                let merged = merge_day_rows(&cur.tickets, vec![updated]);
-                if tanggal < today - chrono::Duration::days(1) {
-                    next_rows_for_disk = Some(merged.clone());
-                }
-                let latest_pull_jam = compute_latest_pull_jam(&merged);
-                let max_updated_at = compute_max_updated_at(&merged);
-                let (max_id, total_jam_hits) = compute_day_signature(&merged);
-                g.days.insert(
-                    tanggal,
-                    Arc::new(CachedDay {
+            for (tanggal, batch) in by_date {
+                if let Some(cur) = g.days.get(&tanggal).cloned() {
+                    let mut merged = merge_day_rows(&cur.tickets, batch);
+                    merged.sort_by_key(|r| r.id);
+                    if tanggal < today - chrono::Duration::days(1) {
+                        disk_writes.push((tanggal, merged.clone()));
+                    }
+                    let latest_pull_jam = compute_latest_pull_jam(&merged);
+                    let max_updated_at = compute_max_updated_at(&merged);
+                    let (max_id, total_jam_hits) = compute_day_signature(&merged);
+                    g.days.insert(
                         tanggal,
-                        tickets: merged,
-                        latest_pull_jam,
-                        max_updated_at,
-                        max_id,
-                        total_jam_hits,
-                        loaded_at: Instant::now(),
-                        last_full_sync: cur.last_full_sync,
-                    }),
-                );
+                        Arc::new(CachedDay {
+                            tanggal,
+                            tickets: merged,
+                            latest_pull_jam,
+                            max_updated_at,
+                            max_id,
+                            total_jam_hits,
+                            loaded_at: Instant::now(),
+                            last_full_sync: cur.last_full_sync,
+                        }),
+                    );
+                }
             }
         }
-        if let Some(rows) = next_rows_for_disk {
+
+        for (tanggal, rows) in disk_writes {
             self.write_disk_snapshot_bg(tanggal, rows);
         }
-        self.emit_tempad_activities_for_rows(&[notif_row]).await;
-        self.publish_event("ticket_updated", &tanggal.format("%Y-%m-%d").to_string());
+
+        self.emit_tempad_activities_for_rows(&notif_rows).await;
+        for tanggal in touched_dates {
+            self.publish_event("ticket_updated", &tanggal.format("%Y-%m-%d").to_string());
+        }
     }
 
     pub async fn invalidate_date(&self, tanggal: NaiveDate) {
@@ -1336,7 +1437,7 @@ impl TicketDayCache {
         self.publish_event("tickets_refreshed", "ALL");
     }
 
-    /// Tanggal terakhir yang memiliki data (di-cache 60 detik agar tidak query berulang saat tanggal hari ini kosong)
+    /// Tanggal terakhir yang memiliki data (di-cache 180 detik agar tidak query berulang saat tanggal hari ini kosong)
     pub async fn latest_available_date(
         &self,
         pool: &DbPool,
@@ -1345,7 +1446,7 @@ impl TicketDayCache {
         {
             let g = self.inner.read().await;
             if let Some(checked) = g.latest_date_checked_at {
-                if checked.elapsed() < Duration::from_secs(60) {
+                if checked.elapsed() < Duration::from_secs(180) {
                     return g
                         .latest_available_date
                         .filter(|d| *d != current)
@@ -1354,22 +1455,25 @@ impl TicketDayCache {
             }
         }
 
-        let found = sqlx::query_scalar::<_, NaiveDate>(
+        // Lazy fallback: query monitoring_tickets HANYA jika monitoring_shipment_latest kosong/error!
+        let snap_found = sqlx::query_scalar::<_, NaiveDate>(
             "SELECT tanggal FROM public.monitoring_shipment_latest ORDER BY tanggal DESC LIMIT 1",
         )
         .fetch_optional(pool)
         .await
         .ok()
-        .flatten()
-        .or(
-            sqlx::query_scalar::<_, NaiveDate>(
+        .flatten();
+
+        let found = match snap_found {
+            Some(d) => Some(d),
+            None => sqlx::query_scalar::<_, NaiveDate>(
                 "SELECT tanggal FROM public.monitoring_tickets ORDER BY tanggal DESC LIMIT 1",
             )
             .fetch_optional(pool)
             .await
             .ok()
             .flatten(),
-        );
+        };
 
         let mut g = self.inner.write().await;
         g.latest_available_date = found;
@@ -2874,5 +2978,28 @@ mod tests {
         assert_eq!(day.max_id, 25);
         assert_eq!(day.total_jam_hits, 5);
         assert!(day.max_updated_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn upsert_tickets_in_ram_updates_and_finds_by_id() {
+        let cache = TicketDayCache::new();
+        let d = NaiveDate::from_ymd_opt(2026, 12, 11).unwrap();
+        let t1 = make_ticket(101, Some("APRIL"), Some("AC1"), Some("1001"), "S-1", "Reg 1", "CIKOKOL");
+        {
+            let mut g = cache.inner.write().await;
+            g.days.insert(d, build_cached_day(d, vec![t1.clone()]));
+        }
+
+        let mut updated = t1;
+        updated.status = "Selesai".to_string();
+        updated.updated_by = Some("TOKO: 1001 - BUDI".to_string());
+        cache.upsert_tickets_in_ram(vec![updated]).await;
+
+        let found = cache.find_ticket_by_id_in_ram(101).await;
+        assert!(found.is_some());
+        let (row, lp) = found.unwrap();
+        assert_eq!(row.status, "Selesai");
+        assert_eq!(row.updated_by.as_deref(), Some("TOKO: 1001 - BUDI"));
+        assert_eq!(lp.as_deref(), Some("10:00"));
     }
 }

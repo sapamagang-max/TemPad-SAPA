@@ -1,4 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use axum::{
     extract::{Query, State},
@@ -9,6 +11,7 @@ use chrono::{Datelike, NaiveDate, Timelike};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::FromRow;
+use tokio::sync::RwLock;
 
 use crate::{
     auth::{require_ho_session, require_ho_super_admin},
@@ -16,6 +19,106 @@ use crate::{
     models::{parse_jam_to_minutes, shift_date, today_date_wib, wib_now},
     routes::AppState,
 };
+
+const SCHEDULE_CACHE_TTL_SECS: u64 = 60;
+
+#[derive(Clone, Debug)]
+pub struct TodayShiftSchedule {
+    pub pagi_pic: Option<String>,
+    pub pagi_kategori: Option<String>,
+    pub siang_pic: Option<String>,
+    pub siang_kategori: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct CachedMonthScheduleData {
+    members: Vec<MemberDbRow>,
+    schedules: Vec<ScheduleDbRow>,
+    activity_logs: Vec<UploadActivityLogDto>,
+    ticket_jams_map: HashMap<String, BTreeSet<String>>,
+    loaded_at: Instant,
+}
+
+#[derive(Default)]
+struct ScheduleCacheInner {
+    today_date: Option<NaiveDate>,
+    today_schedule: Option<TodayShiftSchedule>,
+    today_loaded_at: Option<Instant>,
+    months: HashMap<String, CachedMonthScheduleData>,
+}
+
+/// RAM Cache ringan (TTL 60s + invalidasi instan saat mutasi/upload) untuk jadwal piket & audit upload
+#[derive(Clone)]
+pub struct ScheduleCache {
+    inner: Arc<RwLock<ScheduleCacheInner>>,
+}
+
+impl ScheduleCache {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(ScheduleCacheInner::default())),
+        }
+    }
+
+    pub async fn get_today_schedule(
+        &self,
+        pool: &crate::db::DbPool,
+        today: NaiveDate,
+    ) -> TodayShiftSchedule {
+        {
+            let g = self.inner.read().await;
+            if g.today_date == Some(today) {
+                if let (Some(ts), Some(ref sched)) = (g.today_loaded_at, &g.today_schedule) {
+                    if ts.elapsed() < Duration::from_secs(SCHEDULE_CACHE_TTL_SECS) {
+                        return sched.clone();
+                    }
+                }
+            }
+        }
+
+        #[derive(FromRow)]
+        struct TodaySchedRow {
+            shift_code: String,
+            pic_nama: String,
+            pic_kategori: String,
+        }
+        let today_rows = sqlx::query_as::<_, TodaySchedRow>(
+            "SELECT shift_code, pic_nama, pic_kategori FROM public.upload_shift_schedules WHERE tanggal = $1",
+        )
+        .bind(today)
+        .fetch_all(pool)
+        .await
+        .unwrap_or_default();
+
+        let mut sched = TodayShiftSchedule {
+            pagi_pic: None,
+            pagi_kategori: None,
+            siang_pic: None,
+            siang_kategori: None,
+        };
+        for r in today_rows {
+            if r.shift_code == "PAGI" {
+                sched.pagi_pic = Some(r.pic_nama);
+                sched.pagi_kategori = Some(r.pic_kategori);
+            } else if r.shift_code == "SIANG" {
+                sched.siang_pic = Some(r.pic_nama);
+                sched.siang_kategori = Some(r.pic_kategori);
+            }
+        }
+
+        let mut g = self.inner.write().await;
+        g.today_date = Some(today);
+        g.today_schedule = Some(sched.clone());
+        g.today_loaded_at = Some(Instant::now());
+        sched
+    }
+
+    pub async fn invalidate_all(&self) {
+        let mut g = self.inner.write().await;
+        g.today_loaded_at = None;
+        g.months.clear();
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, FromRow)]
 #[serde(rename_all = "camelCase")]
@@ -355,75 +458,127 @@ pub async fn get_upload_schedule(
     let today_wib = now.date_naive();
     let now_minutes_wib = (now.hour() * 60 + now.minute()) as i32;
 
-    let members = load_schedule_members(&state.pool)
-        .await
-        .map_err(|e| HoError::internal("memuat daftar PIC piket", e))?;
-    let schedules = load_month_schedules(&state.pool, start_date, end_date)
-        .await
-        .map_err(|e| HoError::internal("memuat jadwal upload bulanan", e))?;
+    let cached_month = {
+        let g = state.schedule_cache.inner.read().await;
+        g.months
+            .get(&month)
+            .filter(|entry| entry.loaded_at.elapsed() < Duration::from_secs(SCHEDULE_CACHE_TTL_SECS))
+            .cloned()
+    };
 
-    let logs_rows = sqlx::query(
-        r#"
-        SELECT id, tanggal, jam, shift_code, uploaded_by, total_rows,
-               inserted_count, updated_count, unchanged_count, ds_count, reg_count,
-               created_at
-        FROM public.upload_activity_logs
-        WHERE tanggal >= $1 AND tanggal <= $2
-        ORDER BY created_at DESC
-        "#,
-    )
-    .bind(start_date)
-    .bind(end_date)
-    .fetch_all(&state.pool)
-    .await
-    .map_err(|e| HoError::internal("memuat log aktivitas upload", e))?;
+    let (members, schedules, activity_logs, ticket_jams_map) = if let Some(entry) = cached_month {
+        (
+            entry.members,
+            entry.schedules,
+            entry.activity_logs,
+            entry.ticket_jams_map,
+        )
+    } else {
+        let members = load_schedule_members(&state.pool)
+            .await
+            .map_err(|e| HoError::internal("memuat daftar PIC piket", e))?;
+        let schedules = load_month_schedules(&state.pool, start_date, end_date)
+            .await
+            .map_err(|e| HoError::internal("memuat jadwal upload bulanan", e))?;
 
-    use sqlx::Row;
-    let activity_logs: Vec<UploadActivityLogDto> = logs_rows
-        .into_iter()
-        .map(|r| {
+        let logs_rows = sqlx::query(
+            r#"
+            SELECT id, tanggal, jam, shift_code, uploaded_by, total_rows,
+                   inserted_count, updated_count, unchanged_count, ds_count, reg_count,
+                   created_at
+            FROM public.upload_activity_logs
+            WHERE tanggal >= $1 AND tanggal <= $2
+            ORDER BY created_at DESC
+            "#,
+        )
+        .bind(start_date)
+        .bind(end_date)
+        .fetch_all(&state.pool)
+        .await
+        .map_err(|e| HoError::internal("memuat log aktivitas upload", e))?;
+
+        use sqlx::Row;
+        let activity_logs: Vec<UploadActivityLogDto> = logs_rows
+            .into_iter()
+            .map(|r| {
+                let tgl: NaiveDate = r.get("tanggal");
+                let created: chrono::DateTime<chrono::Utc> = r.get("created_at");
+                UploadActivityLogDto {
+                    id: r.get("id"),
+                    tanggal: tgl.format("%Y-%m-%d").to_string(),
+                    jam: r.get("jam"),
+                    shift_code: r.get("shift_code"),
+                    uploaded_by: r.get("uploaded_by"),
+                    total_rows: r.get("total_rows"),
+                    inserted_count: r.get("inserted_count"),
+                    updated_count: r.get("updated_count"),
+                    unchanged_count: r.get("unchanged_count"),
+                    ds_count: r.get("ds_count"),
+                    reg_count: r.get("reg_count"),
+                    created_at: created.to_rfc3339(),
+                }
+            })
+            .collect();
+
+        // Pakai tabel snapshot `monitoring_shipment_latest` (jauh lebih ringan dari raw `monitoring_tickets`),
+        // fallback ke `monitoring_tickets` hanya bila snapshot kosong/belum ada.
+        let snap_slot_rows = sqlx::query(
+            r#"
+            SELECT DISTINCT tanggal, unnest(jam_history) AS jam
+            FROM public.monitoring_shipment_latest
+            WHERE tanggal >= $1 AND tanggal <= $2
+            "#,
+        )
+        .bind(start_date)
+        .bind(end_date)
+        .fetch_all(&state.pool)
+        .await;
+
+        let ticket_slot_rows = match snap_slot_rows {
+            Ok(rows) if !rows.is_empty() => rows,
+            _ => sqlx::query(
+                r#"
+                SELECT DISTINCT tanggal, jam
+                FROM public.monitoring_tickets
+                WHERE tanggal >= $1 AND tanggal <= $2
+                "#,
+            )
+            .bind(start_date)
+            .bind(end_date)
+            .fetch_all(&state.pool)
+            .await
+            .unwrap_or_default(),
+        };
+
+        let mut ticket_jams_map: HashMap<String, BTreeSet<String>> = HashMap::new();
+        for r in ticket_slot_rows {
             let tgl: NaiveDate = r.get("tanggal");
-            let created: chrono::DateTime<chrono::Utc> = r.get("created_at");
-            UploadActivityLogDto {
-                id: r.get("id"),
-                tanggal: tgl.format("%Y-%m-%d").to_string(),
-                jam: r.get("jam"),
-                shift_code: r.get("shift_code"),
-                uploaded_by: r.get("uploaded_by"),
-                total_rows: r.get("total_rows"),
-                inserted_count: r.get("inserted_count"),
-                updated_count: r.get("updated_count"),
-                unchanged_count: r.get("unchanged_count"),
-                ds_count: r.get("ds_count"),
-                reg_count: r.get("reg_count"),
-                created_at: created.to_rfc3339(),
+            let jam: String = r.get("jam");
+            ticket_jams_map
+                .entry(tgl.format("%Y-%m-%d").to_string())
+                .or_default()
+                .insert(jam);
+        }
+
+        {
+            let mut g = state.schedule_cache.inner.write().await;
+            if g.months.len() >= 6 {
+                g.months.clear();
             }
-        })
-        .collect();
+            g.months.insert(
+                month.clone(),
+                CachedMonthScheduleData {
+                    members: members.clone(),
+                    schedules: schedules.clone(),
+                    activity_logs: activity_logs.clone(),
+                    ticket_jams_map: ticket_jams_map.clone(),
+                    loaded_at: Instant::now(),
+                },
+            );
+        }
 
-    // Jam tarikan yang sudah tercatat di monitoring_tickets pada bulan ini (referensi tambahan)
-    let ticket_slot_rows = sqlx::query(
-        r#"
-        SELECT DISTINCT tanggal, jam
-        FROM public.monitoring_tickets
-        WHERE tanggal >= $1 AND tanggal <= $2
-        "#,
-    )
-    .bind(start_date)
-    .bind(end_date)
-    .fetch_all(&state.pool)
-    .await
-    .unwrap_or_default();
-
-    let mut ticket_jams_map: HashMap<String, BTreeSet<String>> = HashMap::new();
-    for r in ticket_slot_rows {
-        let tgl: NaiveDate = r.get("tanggal");
-        let jam: String = r.get("jam");
-        ticket_jams_map
-            .entry(tgl.format("%Y-%m-%d").to_string())
-            .or_default()
-            .insert(jam);
-    }
+        (members, schedules, activity_logs, ticket_jams_map)
+    };
 
     let mut sched_map: HashMap<(NaiveDate, String), ScheduleDbRow> = HashMap::new();
     for s in &schedules {
@@ -901,6 +1056,7 @@ pub async fn manage_schedule_member(
                 }
             }
 
+            state.schedule_cache.invalidate_all().await;
             Ok(Json(json!({ "ok": true, "nama": nama })))
         }
 
@@ -950,6 +1106,7 @@ pub async fn manage_schedule_member(
             .await
             .map_err(|e| HoError::internal("memperbarui peserta jadwal upload", e))?;
 
+            state.schedule_cache.invalidate_all().await;
             Ok(Json(json!({ "ok": true })))
         }
 
@@ -1030,6 +1187,7 @@ pub async fn manage_schedule_member(
                 }
             }
 
+            state.schedule_cache.invalidate_all().await;
             Ok(Json(json!({ "ok": true, "nama": nama })))
         }
 
@@ -1092,6 +1250,7 @@ pub async fn manage_schedule_member(
                 }
             }
 
+            state.schedule_cache.invalidate_all().await;
             Ok(Json(json!({ "ok": true })))
         }
 
@@ -1130,6 +1289,7 @@ pub async fn manage_schedule_member(
                     }
                 }
             }
+            state.schedule_cache.invalidate_all().await;
             Ok(Json(json!({ "ok": true, "addedCount": added })))
         }
 
@@ -1291,6 +1451,7 @@ pub async fn update_shift_assignment(
             .await
             .map_err(|e| HoError::internal("menyimpan penukaran jadwal", e))?;
 
+        state.schedule_cache.invalidate_all().await;
         return Ok(Json(json!({ "ok": true })));
     }
 
@@ -1380,6 +1541,7 @@ pub async fn update_shift_assignment(
         }
     }
 
+    state.schedule_cache.invalidate_all().await;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1607,6 +1769,7 @@ pub async fn generate_fair_schedule(
     .await
     .map_err(|e| HoError::bad_request("Gagal Membuat Jadwal Otomatis", e, "Cek daftar peserta aktif."))?;
 
+    state.schedule_cache.invalidate_all().await;
     Ok(Json(json!({
         "ok": true,
         "updatedSlots": updated_count,

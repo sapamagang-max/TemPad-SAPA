@@ -29,27 +29,35 @@ use crate::{
     cache::MasterCache,
     config::{AppConfig, AppMode},
     db::DbPool,
+    gdrive::ProofCache,
     models::{today_date_wib, wib_now},
-    routes::{ho_router, tempad_router, AppState},
+    routes::{ho_router, ho_schedule::ScheduleCache, tempad_router, AppState},
     ticket_cache::TicketDayCache,
 };
 
 /// Hitung interval tidur adaptif untuk background sync TicketDayCache agar super hemat Egress:
 /// - Ada tab SSE aktif & user aktif (<5 mnt): 6 detik (notifikasi & monitoring real-time)
-/// - Ada tab SSE terbuka tapi idle (>=5 mnt): 20 detik
+/// - Ada tab SSE terbuka tapi idle 5–30 mnt: 20 detik
+/// - Ada tab SSE terbuka idle >=30 mnt siang (06:00-22:59 WIB): 45 detik
+/// - Ada tab SSE terbuka dibiarkan malam (23:00-05:59 WIB, idle >=10 mnt): 180 detik
 /// - Tidak ada SSE tapi ada trafik API (<3 mnt): 15 detik
 /// - Idle jam operasional (06:00-22:59 WIB): 120 detik (cek header 40 byte per 2 menit)
 /// - Idle tengah malam (23:00-05:59 WIB): 600 detik (cek header 40 byte per 10 menit)
 pub fn compute_delta_sync_sleep(sse_subs: usize, idle_secs: u64, wib_hour: u32) -> Duration {
+    let is_daytime = (6..=22).contains(&wib_hour);
     if sse_subs > 0 {
         if idle_secs < 300 {
             Duration::from_secs(6)
-        } else {
+        } else if !is_daytime && idle_secs >= 600 {
+            Duration::from_secs(180)
+        } else if idle_secs < 1800 {
             Duration::from_secs(20)
+        } else {
+            Duration::from_secs(45)
         }
     } else if idle_secs < 180 {
         Duration::from_secs(15)
-    } else if (6..=22).contains(&wib_hour) {
+    } else if is_daytime {
         Duration::from_secs(120)
     } else {
         Duration::from_secs(600)
@@ -162,8 +170,10 @@ async fn main() {
         .connect_lazy_with(connect_options);
 
     let pool = DbPool::new(raw_pool);
-    let cache = MasterCache::new();
+    let cache = MasterCache::with_cache_dir(config.cache_dir.as_deref());
     let tickets = TicketDayCache::with_cache_dir(config.cache_dir.as_deref());
+    let proofs = ProofCache::new();
+    let schedule_cache = ScheduleCache::new();
     let gdrive_client = gdrive::GoogleDriveClient::from_config(&config);
 
     // Pastikan tabel bukti otorisasi & workflow node siap di background tanpa memblokir startup
@@ -216,10 +226,33 @@ async fn main() {
         let core_interval_secs = config.cache_refresh_seconds;
         let store_interval_secs = config.store_refresh_seconds;
         tokio::spawn(async move {
+            // Pulihkan 21k+ master_toko dari Railway Volume disk snapshot lebih dulu (0 Egress Supabase!)
+            let disk_stores = cache_bg.load_stores_from_disk().await;
+
             for attempt in 1..=6 {
                 let init_res = if core_ready {
-                    tokio::time::timeout(Duration::from_secs(90), cache_bg.refresh_stores(&pool_bg))
+                    if disk_stores > 0 {
+                        // Disk snapshot tersedia -> cukup cek header 32-byte! 0 baris ditarik bila tak berubah!
+                        tokio::time::timeout(
+                            Duration::from_secs(90),
+                            cache_bg.refresh_stores_if_changed(&pool_bg),
+                        )
                         .await
+                        .map(|r| r.map(|_| ()))
+                    } else {
+                        tokio::time::timeout(
+                            Duration::from_secs(90),
+                            cache_bg.refresh_stores(&pool_bg),
+                        )
+                        .await
+                    }
+                } else if disk_stores > 0 {
+                    tokio::time::timeout(Duration::from_secs(90), async {
+                        cache_bg.refresh_core(&pool_bg).await?;
+                        cache_bg.refresh_stores_if_changed(&pool_bg).await?;
+                        Ok::<(), String>(())
+                    })
+                    .await
                 } else {
                     tokio::time::timeout(Duration::from_secs(90), cache_bg.refresh_all(&pool_bg))
                         .await
@@ -331,6 +364,8 @@ async fn main() {
         pool,
         cache,
         tickets,
+        proofs,
+        schedule_cache,
         gdrive: gdrive_client,
         config: config.clone(),
     };
@@ -463,6 +498,8 @@ mod tests {
     fn adaptive_delta_sync_sleep_scales_with_activity_and_hour() {
         assert_eq!(compute_delta_sync_sleep(2, 10, 10), Duration::from_secs(6));
         assert_eq!(compute_delta_sync_sleep(1, 400, 10), Duration::from_secs(20));
+        assert_eq!(compute_delta_sync_sleep(1, 2000, 14), Duration::from_secs(45));
+        assert_eq!(compute_delta_sync_sleep(1, 900, 2), Duration::from_secs(180));
         assert_eq!(compute_delta_sync_sleep(0, 60, 10), Duration::from_secs(15));
         assert_eq!(compute_delta_sync_sleep(0, 600, 14), Duration::from_secs(120));
         assert_eq!(compute_delta_sync_sleep(0, 600, 2), Duration::from_secs(600));

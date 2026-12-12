@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use axum::{
@@ -21,48 +21,12 @@ use crate::{
     error::TempadError,
     models::{
         clean_opt_str, get_sla_priority_score, is_sampai_tujuan, is_ticket_done,
-        parse_date_or_today, parse_jam_to_minutes, shift_date, today_string_wib, MasterTokoRow,
-        DEFAULT_PEMBATALAN_CATEGORIES, DEFAULT_REQ_BATAL_CATEGORIES,
+        normalize_jam_sort_key, parse_date_or_today, parse_jam_to_minutes, shift_date,
+        today_string_wib, MasterTokoRow, SnapshotTicketRow, DEFAULT_PEMBATALAN_CATEGORIES,
+        DEFAULT_REQ_BATAL_CATEGORIES,
     },
     routes::AppState,
-    ticket_cache::TempadActivityInput,
 };
-
-#[derive(Clone, Debug, Serialize, FromRow)]
-struct TempadTicketRow {
-    id: i64,
-    tanggal: NaiveDate,
-    jam: String,
-    tipe: String,
-    shipment: String,
-    kode_toko: Option<String>,
-    nama_toko: Option<String>,
-    cabang: Option<String>,
-    region: Option<String>,
-    nama_konsumen: Option<String>,
-    payment: Option<String>,
-    status_order_pusat: Option<String>,
-    order_type: Option<String>,
-    ship_date: Option<String>,
-    ship_hour: Option<String>,
-    sla: Option<String>,
-    nama_ac: Option<String>,
-    nama_am: Option<String>,
-    pic: Option<String>,
-    status: String,
-    kondisi_motor: Option<String>,
-    jumlah_personil: Option<i32>,
-    nama_pejabat: Option<String>,
-    kendala: Option<String>,
-    grouping: Option<String>,
-    status_konfirmasi_toko: Option<String>,
-    updated_by: Option<String>,
-    updated_at: chrono::DateTime<chrono::Utc>,
-    first_jam: Option<String>,
-    last_jam: Option<String>,
-    jam_count: Option<i32>,
-    jam_history: Option<Vec<String>>,
-}
 
 #[derive(Clone, Debug, Serialize)]
 struct TempadTicketDto {
@@ -102,14 +66,19 @@ struct TempadTicketDto {
 }
 
 impl TempadTicketDto {
-    fn from_row(r: TempadTicketRow) -> Self {
-        let history = r.jam_history.unwrap_or_else(|| vec![r.jam.clone()]);
+    fn from_snapshot(r: &SnapshotTicketRow) -> Self {
+        let history = r
+            .jam_history
+            .clone()
+            .unwrap_or_else(|| vec![r.jam.clone()]);
         let first_jam = r
             .first_jam
+            .clone()
             .or_else(|| history.first().cloned())
             .unwrap_or_else(|| r.jam.clone());
         let last_jam = r
             .last_jam
+            .clone()
             .or_else(|| history.last().cloned())
             .unwrap_or_else(|| r.jam.clone());
         let jam_count = r.jam_count.unwrap_or(history.len() as i32);
@@ -117,31 +86,31 @@ impl TempadTicketDto {
         Self {
             id: r.id,
             tanggal: r.tanggal.format("%Y-%m-%d").to_string(),
-            jam: r.jam,
-            tipe: r.tipe,
-            shipment: r.shipment,
-            kode_toko: r.kode_toko,
-            nama_toko: r.nama_toko,
-            cabang: r.cabang,
-            region: r.region,
-            nama_konsumen: r.nama_konsumen,
-            payment: r.payment,
-            status_order_pusat: r.status_order_pusat,
-            order_type: r.order_type,
-            ship_date: r.ship_date,
-            ship_hour: r.ship_hour,
-            sla: r.sla,
-            nama_ac: r.nama_ac,
-            nama_am: r.nama_am,
-            pic: r.pic,
-            status: r.status,
-            kondisi_motor: r.kondisi_motor,
+            jam: r.jam.clone(),
+            tipe: r.tipe.clone(),
+            shipment: r.shipment.clone(),
+            kode_toko: r.kode_toko.clone(),
+            nama_toko: r.nama_toko.clone(),
+            cabang: r.cabang.clone(),
+            region: r.region.clone(),
+            nama_konsumen: r.nama_konsumen.clone(),
+            payment: r.payment.clone(),
+            status_order_pusat: r.status_order_pusat.clone(),
+            order_type: r.order_type.clone(),
+            ship_date: r.ship_date.clone(),
+            ship_hour: r.ship_hour.clone(),
+            sla: r.sla.clone(),
+            nama_ac: r.nama_ac.clone(),
+            nama_am: r.nama_am.clone(),
+            pic: r.pic.clone(),
+            status: r.status.clone(),
+            kondisi_motor: r.kondisi_motor.clone(),
             jumlah_personil: r.jumlah_personil,
-            nama_pejabat: r.nama_pejabat,
-            kendala: r.kendala,
-            grouping: r.grouping,
-            status_konfirmasi_toko: r.status_konfirmasi_toko,
-            updated_by: r.updated_by,
+            nama_pejabat: r.nama_pejabat.clone(),
+            kendala: r.kendala.clone(),
+            grouping: r.grouping.clone(),
+            status_konfirmasi_toko: r.status_konfirmasi_toko.clone(),
+            updated_by: r.updated_by.clone(),
             updated_at: r.updated_at.to_rfc3339(),
             first_jam,
             last_jam,
@@ -215,7 +184,7 @@ pub async fn health(
     Query(q): Query<TempadHealthQuery>,
 ) -> Json<Value> {
     let deep = q.deep.as_deref() == Some("1");
-    let (mut db_ok, _, _) = state.tickets.health_snapshot().await;
+    let (mut db_ok, cached_tickets, _) = state.tickets.health_snapshot().await;
     let mut logs_ok = db_ok;
 
     if deep || !db_ok {
@@ -234,13 +203,29 @@ pub async fn health(
         }
     }
     let cache = state.cache.read().await;
+    let (idle_secs, ticket_header_skips, ticket_delta_fetches, ticket_full_fetches) =
+        state.tickets.egress_stats();
+    let (proof_header_skips, proof_full_fetches) = state.proofs.stats();
 
     Json(json!({
         "ok": db_ok,
         "engine": "rust-axum-sqlx-ram",
         "masterTokoCount": cache.stores.len(),
+        "ticketsCached": cached_tickets,
+        "diskCacheActive": state.tickets.has_disk_cache(),
         "logsReady": logs_ok,
         "googleDriveReady": state.gdrive.is_some(),
+        "egressSaver": {
+            "idleSeconds": idle_secs,
+            "storesHeaderSkips": cache.stores_header_skips,
+            "storesFullFetches": cache.stores_full_fetches,
+            "storesDiskLoads": cache.stores_disk_loads,
+            "ticketHeaderSkips": ticket_header_skips,
+            "ticketDeltaFetches": ticket_delta_fetches,
+            "ticketFullFetches": ticket_full_fetches,
+            "proofHeaderSkips": proof_header_skips,
+            "proofFullFetches": proof_full_fetches,
+        },
         "message": if logs_ok {
             "Tabel tempad_submission_logs siap digunakan."
         } else {
@@ -1094,7 +1079,7 @@ pub async fn create_req_batal_option(
 }
 
 // ============================================================================
-// Tickets (membaca `monitoring_shipment_latest` berindeks -> <5ms!)
+// Tickets (100% dari RAM `TicketDayCache` + Smart Header Check + Delta Sync -> <1ms!)
 // ============================================================================
 
 #[derive(Deserialize)]
@@ -1107,91 +1092,89 @@ pub struct TempadTicketsQuery {
     pub kode_toko: Option<String>,
 }
 
-async fn fetch_scoped_snapshot_tickets(
-    state: &AppState,
+fn matches_tempad_scope(
+    r: &SnapshotTicketRow,
     session: &TempadSession,
-    dates: &[NaiveDate],
     filter_kode_toko: Option<&str>,
-) -> Result<Vec<TempadTicketRow>, TempadError> {
+) -> bool {
     match session {
-        TempadSession::Toko { kode_toko, .. } => sqlx::query_as::<_, TempadTicketRow>(
-            r#"
-            SELECT
-              latest_ticket_id AS id, tanggal, jam, tipe, shipment,
-              kode_toko, nama_toko, cabang, region, nama_konsumen, payment,
-              status_order_pusat, order_type, ship_date, ship_hour, sla,
-              nama_ac, nama_am, pic, status, kondisi_motor, jumlah_personil,
-              nama_pejabat, kendala, grouping, status_konfirmasi_toko,
-              updated_by, updated_at, first_jam, last_jam, jam_count, jam_history
-            FROM public.monitoring_shipment_latest
-            WHERE tanggal = ANY($1)
-              AND kode_toko = $2
-            "#,
-        )
-        .bind(dates)
-        .bind(kode_toko)
-        .fetch_all(&state.pool)
-        .await
-        .map_err(|e| TempadError::internal(e.to_string())),
+        TempadSession::Toko { kode_toko, .. } => r
+            .kode_toko
+            .as_deref()
+            .map(|k| k.trim().eq_ignore_ascii_case(kode_toko.trim()))
+            .unwrap_or(false),
         TempadSession::Ac {
             cabang,
             supervisor_name,
         } => {
-            let cab_opt = if cabang == "-" { None } else { Some(cabang.as_str()) };
-            sqlx::query_as::<_, TempadTicketRow>(
-                r#"
-                SELECT
-                  latest_ticket_id AS id, tanggal, jam, tipe, shipment,
-                  kode_toko, nama_toko, cabang, region, nama_konsumen, payment,
-                  status_order_pusat, order_type, ship_date, ship_hour, sla,
-                  nama_ac, nama_am, pic, status, kondisi_motor, jumlah_personil,
-                  nama_pejabat, kendala, grouping, status_konfirmasi_toko,
-                  updated_by, updated_at, first_jam, last_jam, jam_count, jam_history
-                FROM public.monitoring_shipment_latest
-                WHERE tanggal = ANY($1)
-                  AND ($2::TEXT IS NULL OR cabang = $2)
-                  AND LOWER(nama_ac) = LOWER($3)
-                  AND ($4::TEXT IS NULL OR kode_toko = $4)
-                "#,
-            )
-            .bind(dates)
-            .bind(cab_opt)
-            .bind(supervisor_name)
-            .bind(filter_kode_toko)
-            .fetch_all(&state.pool)
-            .await
-            .map_err(|e| TempadError::internal(e.to_string()))
+            let cab_ok = cabang == "-"
+                || r.cabang
+                    .as_deref()
+                    .map(|c| c.trim().eq_ignore_ascii_case(cabang.trim()))
+                    .unwrap_or(false);
+            let ac_ok = r
+                .nama_ac
+                .as_deref()
+                .map(|n| n.trim().eq_ignore_ascii_case(supervisor_name.trim()))
+                .unwrap_or(false);
+            let kt_ok = match filter_kode_toko {
+                Some(kt) => r
+                    .kode_toko
+                    .as_deref()
+                    .map(|k| k.trim().eq_ignore_ascii_case(kt))
+                    .unwrap_or(false),
+                None => true,
+            };
+            cab_ok && ac_ok && kt_ok
         }
         TempadSession::Am {
             cabang,
             supervisor_name,
         } => {
-            let cab_opt = if cabang == "-" { None } else { Some(cabang.as_str()) };
-            sqlx::query_as::<_, TempadTicketRow>(
-                r#"
-                SELECT
-                  latest_ticket_id AS id, tanggal, jam, tipe, shipment,
-                  kode_toko, nama_toko, cabang, region, nama_konsumen, payment,
-                  status_order_pusat, order_type, ship_date, ship_hour, sla,
-                  nama_ac, nama_am, pic, status, kondisi_motor, jumlah_personil,
-                  nama_pejabat, kendala, grouping, status_konfirmasi_toko,
-                  updated_by, updated_at, first_jam, last_jam, jam_count, jam_history
-                FROM public.monitoring_shipment_latest
-                WHERE tanggal = ANY($1)
-                  AND ($2::TEXT IS NULL OR cabang = $2)
-                  AND LOWER(nama_am) = LOWER($3)
-                  AND ($4::TEXT IS NULL OR kode_toko = $4)
-                "#,
-            )
-            .bind(dates)
-            .bind(cab_opt)
-            .bind(supervisor_name)
-            .bind(filter_kode_toko)
-            .fetch_all(&state.pool)
-            .await
-            .map_err(|e| TempadError::internal(e.to_string()))
+            let cab_ok = cabang == "-"
+                || r.cabang
+                    .as_deref()
+                    .map(|c| c.trim().eq_ignore_ascii_case(cabang.trim()))
+                    .unwrap_or(false);
+            let am_ok = r
+                .nama_am
+                .as_deref()
+                .map(|n| n.trim().eq_ignore_ascii_case(supervisor_name.trim()))
+                .unwrap_or(false);
+            let kt_ok = match filter_kode_toko {
+                Some(kt) => r
+                    .kode_toko
+                    .as_deref()
+                    .map(|k| k.trim().eq_ignore_ascii_case(kt))
+                    .unwrap_or(false),
+                None => true,
+            };
+            cab_ok && am_ok && kt_ok
         }
     }
+}
+
+async fn fetch_scoped_snapshot_tickets(
+    state: &AppState,
+    session: &TempadSession,
+    dates: &[NaiveDate],
+    filter_kode_toko: Option<&str>,
+) -> Result<Vec<SnapshotTicketRow>, TempadError> {
+    let days = state
+        .tickets
+        .get_days(&state.pool, dates, false)
+        .await
+        .map_err(TempadError::internal)?;
+
+    let mut out = Vec::new();
+    for day in &days {
+        for r in &day.tickets {
+            if matches_tempad_scope(r, session, filter_kode_toko) {
+                out.push(r.clone());
+            }
+        }
+    }
+    Ok(out)
 }
 
 async fn fetch_scoped_latest_date(state: &AppState, session: &TempadSession) -> Option<String> {
@@ -1279,7 +1262,7 @@ pub async fn get_tickets(
             }
             continue;
         }
-        let dto = TempadTicketDto::from_row(row);
+        let dto = TempadTicketDto::from_snapshot(&row);
         if is_today {
             today_tickets.push(dto);
         } else {
@@ -1315,6 +1298,7 @@ pub async fn get_tickets(
 
 #[derive(FromRow)]
 struct OwnershipRow {
+    #[allow(dead_code)]
     id: i64,
     tanggal: NaiveDate,
     tipe: String,
@@ -1421,7 +1405,7 @@ async fn apply_update_in_tx(
     session: &TempadSession,
     ticket: &OwnershipRow,
     report: &UpdateTicketReport,
-) -> Result<TempadTicketDto, TempadError> {
+) -> Result<(TempadTicketDto, SnapshotTicketRow), TempadError> {
     let now = chrono::Utc::now();
 
     let next_status = report.status.trim().to_string();
@@ -1462,7 +1446,7 @@ async fn apply_update_in_tx(
             .or(ticket.nama_pejabat.as_deref()),
     );
 
-    let updated_rows = sqlx::query_as::<_, TempadTicketRow>(
+    let updated_rows = sqlx::query_as::<_, SnapshotTicketRow>(
         r#"
         UPDATE public.monitoring_tickets
         SET
@@ -1480,9 +1464,10 @@ async fn apply_update_in_tx(
           id, tanggal, jam, tipe, shipment,
           kode_toko, nama_toko, cabang, region, nama_konsumen, payment,
           status_order_pusat, order_type, ship_date, ship_hour, sla,
-          nama_ac, nama_am, pic, status, kondisi_motor, jumlah_personil,
-          nama_pejabat, kendala, grouping, status_konfirmasi_toko,
-          updated_by, updated_at,
+          nama_ac, no_ac, nama_am, no_am, pod_ac, apv_am, pic,
+          status, kondisi_motor, jumlah_personil, nama_pejabat, kendala, grouping,
+          status_konfirmasi_toko, input_pusat_bantuan, kategori_pusat_bantuan,
+          input_admin_tools, gli, updated_by, updated_at,
           jam AS first_jam, jam AS last_jam, 1 AS jam_count, ARRAY[jam] AS jam_history
         "#,
     )
@@ -1508,12 +1493,27 @@ async fn apply_update_in_tx(
     .await
     .map_err(|e| TempadError::internal(e.to_string()))?;
 
-    let target = updated_rows
+    let mut jams: Vec<String> = updated_rows.iter().map(|r| r.jam.clone()).collect();
+    jams.sort_by(|a, b| normalize_jam_sort_key(a).cmp(&normalize_jam_sort_key(b)));
+    jams.dedup();
+    let first_jam = jams.first().cloned();
+    let last_jam = jams.last().cloned();
+    let jam_count = jams.len() as i32;
+
+    let mut target = updated_rows
         .iter()
-        .find(|r| r.id == ticket.id)
-        .or_else(|| updated_rows.last())
+        .max_by(|a, b| {
+            normalize_jam_sort_key(&a.jam)
+                .cmp(&normalize_jam_sort_key(&b.jam))
+                .then_with(|| a.id.cmp(&b.id))
+        })
         .cloned()
         .ok_or_else(|| TempadError::internal("Tiket gagal diperbarui."))?;
+
+    target.first_jam = first_jam;
+    target.last_jam = last_jam;
+    target.jam_count = Some(jam_count);
+    target.jam_history = Some(jams);
 
     // Catat log audit ke tempad_submission_logs (best-effort; jika tabel belum ada tidak membatalkan)
     let (actor_name, actor_pos): (String, Option<String>) = match session {
@@ -1580,7 +1580,8 @@ async fn apply_update_in_tx(
     .execute(&mut **tx)
     .await;
 
-    Ok(TempadTicketDto::from_row(target))
+    let dto = TempadTicketDto::from_snapshot(&target);
+    Ok((dto, target))
 }
 
 /// PATCH /api/tickets/{id}
@@ -1623,33 +1624,14 @@ pub async fn patch_ticket(
         .await
         .map_err(|e| TempadError::internal(e.to_string()))?;
 
-    let updated = apply_update_in_tx(&mut tx, &session, &ticket, &report).await?;
+    let (updated, snapshot) = apply_update_in_tx(&mut tx, &session, &ticket, &report).await?;
 
     tx.commit()
         .await
         .map_err(|e| TempadError::internal(e.to_string()))?;
 
-    let updated_at_dt = chrono::DateTime::parse_from_rfc3339(&updated.updated_at)
-        .map(|d| d.with_timezone(&chrono::Utc))
-        .unwrap_or_else(|_| chrono::Utc::now());
-    state
-        .tickets
-        .emit_tempad_activities(&[TempadActivityInput {
-            tanggal: ticket.tanggal,
-            shipment: updated.shipment.clone(),
-            kode_toko: updated.kode_toko.clone(),
-            nama_toko: updated.nama_toko.clone(),
-            nama_ac: updated.nama_ac.clone(),
-            nama_am: updated.nama_am.clone(),
-            cabang: updated.cabang.clone(),
-            grouping: updated.grouping.clone(),
-            kendala: updated.kendala.clone(),
-            updated_by: updated.updated_by.clone(),
-            updated_at: updated_at_dt,
-        }])
-        .await;
-
-    state.tickets.invalidate_date(ticket.tanggal).await;
+    // Write-through langsung ke RAM TicketDayCache (tanpa menghapus cache 1 hari penuh!) + emit SSE live
+    state.tickets.upsert_ticket_in_ram(snapshot).await;
 
     Ok(Json(json!({ "ok": true, "ticket": updated })))
 }
@@ -1709,44 +1691,19 @@ pub async fn batch_update_tickets(
         .map_err(|e| TempadError::internal(e.to_string()))?;
 
     let mut updated_tickets = Vec::with_capacity(tickets.len());
+    let mut updated_snapshots = Vec::with_capacity(tickets.len());
     for t in &tickets {
-        let updated = apply_update_in_tx(&mut tx, &session, t, &body.report).await?;
+        let (updated, snapshot) = apply_update_in_tx(&mut tx, &session, t, &body.report).await?;
         updated_tickets.push(updated);
+        updated_snapshots.push(snapshot);
     }
 
     tx.commit()
         .await
         .map_err(|e| TempadError::internal(e.to_string()))?;
 
-    let activity_seeds: Vec<TempadActivityInput> = updated_tickets
-        .iter()
-        .filter_map(|u| {
-            let tg = chrono::NaiveDate::parse_from_str(&u.tanggal, "%Y-%m-%d").ok()?;
-            let ts = chrono::DateTime::parse_from_rfc3339(&u.updated_at)
-                .map(|d| d.with_timezone(&chrono::Utc))
-                .unwrap_or_else(|_| chrono::Utc::now());
-            Some(TempadActivityInput {
-                tanggal: tg,
-                shipment: u.shipment.clone(),
-                kode_toko: u.kode_toko.clone(),
-                nama_toko: u.nama_toko.clone(),
-                nama_ac: u.nama_ac.clone(),
-                nama_am: u.nama_am.clone(),
-                cabang: u.cabang.clone(),
-                grouping: u.grouping.clone(),
-                kendala: u.kendala.clone(),
-                updated_by: u.updated_by.clone(),
-                updated_at: ts,
-            })
-        })
-        .collect();
-    if !activity_seeds.is_empty() {
-        state.tickets.emit_tempad_activities(&activity_seeds).await;
-    }
-
-    for t in &tickets {
-        state.tickets.invalidate_date(t.tanggal).await;
-    }
+    // Write-through batch langsung ke RAM TicketDayCache (0 full-day refetch!) + emit SSE live terkelompok
+    state.tickets.upsert_tickets_in_ram(updated_snapshots).await;
 
     Ok(Json(json!({
         "ok": true,
@@ -1826,7 +1783,7 @@ pub async fn ac_am_summary(
             hidden_count += 1;
             continue;
         }
-        tickets.push(TempadTicketDto::from_row(row));
+        tickets.push(TempadTicketDto::from_snapshot(&row));
     }
     sort_tempad_tickets(&mut tickets, false);
 
@@ -1943,10 +1900,17 @@ pub async fn ac_am_summary(
             .then_with(|| a.kode_toko.cmp(&b.kode_toko))
     });
 
-    let proofs_map = crate::gdrive::fetch_proofs_map(&state.pool, &target_dates).await;
+    // Ambil bukti dari RAM ProofCache (0 query DB saat hangat!) dan filter HANYA milik tiket AC/AM ini!
+    let proofs_map = state.proofs.get_proofs_map(&state.pool, &target_dates).await;
+    let allowed_proof_keys: HashSet<String> = tickets
+        .iter()
+        .map(|t| format!("{}|{}|{}", t.tanggal, t.tipe.trim(), t.shipment.trim()))
+        .collect();
     let mut proofs_by_key = serde_json::Map::new();
     for (k, v) in proofs_map {
-        proofs_by_key.insert(k, v.to_json());
+        if allowed_proof_keys.contains(&k) {
+            proofs_by_key.insert(k, v.to_json());
+        }
     }
 
     Ok(Json(json!({
@@ -2283,6 +2247,8 @@ pub async fn save_ticket_proof(
         }
     };
 
+    state.proofs.upsert_proof_in_ram(saved.clone()).await;
+
     Ok(Json(json!({
         "ok": true,
         "key": saved.key(),
@@ -2312,7 +2278,7 @@ pub async fn get_proof_image(
     }
     res.headers_mut().insert(
         axum::http::header::CACHE_CONTROL,
-        axum::http::HeaderValue::from_static("private, max-age=3600"),
+        axum::http::HeaderValue::from_static("private, max-age=86400"),
     );
     Ok(res)
 }

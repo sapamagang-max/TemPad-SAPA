@@ -16,8 +16,8 @@ use crate::{
     cache::{default_workflow_nodes, ensure_workflow_nodes_table, insert_workflow_nodes_tx},
     error::HoError,
     models::{
-        clean_opt_str, is_sampai_tujuan, is_ticket_done, parse_date_or_today, today_date_wib,
-        DropdownOptionRow, MasterCabangPicRow, MasterTokoRow, MonitoringTicketDto,
+        clean_opt_str, is_sampai_tujuan, is_ticket_done, parse_date_or_today, shift_date,
+        today_date_wib, DropdownOptionRow, MasterCabangPicRow, MasterTokoRow, MonitoringTicketDto,
         SnapshotTicketRow, WorkflowNodeRow,
     },
     routes::AppState,
@@ -116,6 +116,8 @@ pub async fn force_refresh_cache(
         .await
         .map_err(|e| HoError::internal("menyegarkan cache RAM", e))?;
     state.tickets.invalidate_all().await;
+    state.proofs.invalidate_all().await;
+    state.schedule_cache.invalidate_all().await;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -692,7 +694,7 @@ pub async fn upsert_store(
     .await
     .map_err(|e| HoError::internal("menyimpan data master toko", e))?;
 
-    let _ = state.cache.refresh_stores(&state.pool).await;
+    state.cache.upsert_store_in_ram(store.clone()).await;
     Ok(Json(json!({ "ok": true, "store": store })))
 }
 
@@ -722,7 +724,7 @@ pub async fn delete_store(
         .await
         .map_err(|e| HoError::internal("menghapus data toko", e))?;
 
-    let _ = state.cache.refresh_stores(&state.pool).await;
+    state.cache.delete_store_in_ram(&kode).await;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1163,6 +1165,8 @@ pub async fn run_cleanup(
     };
 
     state.tickets.invalidate_all().await;
+    state.proofs.invalidate_all().await;
+    state.schedule_cache.invalidate_all().await;
 
     Ok(Json(json!({
         "ok": true,
@@ -1268,7 +1272,93 @@ pub async fn run_export(
     let search_lower = body.search.as_deref().unwrap_or("").trim().to_lowercase();
     let limit = body.limit.unwrap_or(25000).clamp(100, 50000);
 
-    let rows: Vec<SnapshotTicketRow> = if mode == "unique" {
+    // Untuk mode "unique" dengan rentang <= 14 hari: layani langsung dari RAM TicketDayCache / Railway Volume (0 Egress!)
+    let ram_export_dates: Option<Vec<NaiveDate>> = if mode == "unique" {
+        match (date_from, date_to) {
+            (Some(mut start), Some(mut end)) => {
+                if start > end {
+                    std::mem::swap(&mut start, &mut end);
+                }
+                let span_days = (end - start).num_days();
+                if (0..=13).contains(&span_days) {
+                    let mut dates = Vec::with_capacity((span_days + 1) as usize);
+                    let mut cur = end;
+                    while cur >= start {
+                        dates.push(cur);
+                        cur = shift_date(cur, -1);
+                    }
+                    Some(dates)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let rows: Vec<SnapshotTicketRow> = if let Some(dates) = ram_export_dates {
+        let days = state
+            .tickets
+            .get_days(&state.pool, &dates, false)
+            .await
+            .map_err(|e| HoError::internal("mengekspor data unik monitoring dari cache RAM", e))?;
+
+        let mut collected: Vec<SnapshotTicketRow> = Vec::new();
+        for d in &days {
+            for r in &d.tickets {
+                if let Some(ref c) = cabang {
+                    if r.cabang.as_deref() != Some(c.as_str()) {
+                        continue;
+                    }
+                }
+                if let Some(ref p) = pic {
+                    if r.pic.as_deref() != Some(p.as_str()) {
+                        continue;
+                    }
+                }
+                if let Some(ref tp) = tipe {
+                    if r.tipe != *tp {
+                        continue;
+                    }
+                }
+                if let Some(ref st) = status {
+                    if st == "UNFINISHED" && is_ticket_done(&r.status) {
+                        continue;
+                    } else if st != "UNFINISHED" && r.status != *st {
+                        continue;
+                    }
+                }
+                if sampai_mode == "only" && !is_sampai_tujuan(r.status_order_pusat.as_deref()) {
+                    continue;
+                }
+                if sampai_mode == "exclude" && is_sampai_tujuan(r.status_order_pusat.as_deref()) {
+                    continue;
+                }
+                collected.push(r.clone());
+            }
+        }
+        collected.sort_by(|a, b| {
+            b.tanggal
+                .cmp(&a.tanggal)
+                .then_with(|| match (&a.cabang, &b.cabang) {
+                    (Some(x), Some(y)) => x.cmp(y),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => std::cmp::Ordering::Equal,
+                })
+                .then_with(|| match (&a.kode_toko, &b.kode_toko) {
+                    (Some(x), Some(y)) => x.cmp(y),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => std::cmp::Ordering::Equal,
+                })
+                .then_with(|| a.shipment.cmp(&b.shipment))
+        });
+        collected.truncate((limit + 1) as usize);
+        collected
+    } else if mode == "unique" {
         sqlx::query_as::<_, SnapshotTicketRow>(
             r#"
             SELECT

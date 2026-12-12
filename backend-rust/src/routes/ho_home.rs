@@ -50,6 +50,7 @@ pub async fn health(
     let cache = state.cache.read().await;
     let (idle_secs, ticket_header_skips, ticket_delta_fetches, ticket_full_fetches) =
         state.tickets.egress_stats();
+    let (proof_header_skips, proof_full_fetches) = state.proofs.stats();
     Json(json!({
         "ok": db_ok,
         "engine": "rust-axum-sqlx-ram",
@@ -60,9 +61,12 @@ pub async fn health(
             "idleSeconds": idle_secs,
             "storesHeaderSkips": cache.stores_header_skips,
             "storesFullFetches": cache.stores_full_fetches,
+            "storesDiskLoads": cache.stores_disk_loads,
             "ticketHeaderSkips": ticket_header_skips,
             "ticketDeltaFetches": ticket_delta_fetches,
             "ticketFullFetches": ticket_full_fetches,
+            "proofHeaderSkips": proof_header_skips,
+            "proofFullFetches": proof_full_fetches,
         },
         "cache": {
             "users": cache.users.len(),
