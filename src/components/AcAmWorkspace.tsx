@@ -17,11 +17,13 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
+  Smartphone,
   Store,
   Table2,
   WrapText,
   X,
 } from "lucide-react";
+import { AcAmMobileCards } from "@/components/AcAmMobileCards";
 import {
   AcAmSpreadsheet,
   type AcSpreadsheetSavePayload,
@@ -53,8 +55,11 @@ import type {
 } from "@/types/database";
 
 const AC_OPTIONS_CACHE_KEY = "tempad_sapa_ac_options_v1";
+const AC_VIEW_LAYOUT_STORAGE_KEY = "tempad_sapa_ac_view_layout_v1";
 const AC_OPTIONS_TTL_MS = 30 * 60 * 1000;
 const AC_SUMMARY_TTL_MS = 5 * 60 * 1000;
+
+type AcViewLayout = "MOBILE_CARDS" | "SPREADSHEET";
 
 interface AcSummaryCachePayload {
   stores?: AcStoreSummaryItem[];
@@ -107,6 +112,8 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
   const [activeTab, setActiveTab] = useState<"SPREADSHEET" | "STORES">(
     "SPREADSHEET"
   );
+  const [viewLayout, setViewLayout] = useState<AcViewLayout>("SPREADSHEET");
+  const manualViewLayoutRef = useRef(false);
   const [selectedStoreCode, setSelectedStoreCode] = useState("");
   const [quickFilter, setQuickFilter] = useState<QuickStatusFilter>("ALL");
   const [searchQuery, setSearchQuery] = useState("");
@@ -136,12 +143,44 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
 
   const lastFocusRefreshRef = useRef<number>(0);
 
-  // Hydrate saved spreadsheet column/cell layout from device storage
+  // Hydrate saved spreadsheet column/cell layout + auto-detect mobile HP layout
   useEffect(() => {
+    const mq = window.matchMedia("(max-width: 767px)");
     const id = setTimeout(() => {
       setLayoutPrefs(readSheetLayoutPrefs());
+      try {
+        const saved = window.localStorage.getItem(AC_VIEW_LAYOUT_STORAGE_KEY);
+        if (saved === "MOBILE_CARDS" || saved === "SPREADSHEET") {
+          manualViewLayoutRef.current = true;
+          setViewLayout(saved);
+          return;
+        }
+      } catch {
+        // ignore storage errors
+      }
+      setViewLayout(mq.matches ? "MOBILE_CARDS" : "SPREADSHEET");
     }, 0);
-    return () => clearTimeout(id);
+
+    const handleMediaChange = (e: MediaQueryListEvent) => {
+      if (!manualViewLayoutRef.current) {
+        setViewLayout(e.matches ? "MOBILE_CARDS" : "SPREADSHEET");
+      }
+    };
+    mq.addEventListener("change", handleMediaChange);
+    return () => {
+      clearTimeout(id);
+      mq.removeEventListener("change", handleMediaChange);
+    };
+  }, []);
+
+  const handleChangeViewLayout = useCallback((next: AcViewLayout) => {
+    manualViewLayoutRef.current = true;
+    setViewLayout(next);
+    try {
+      window.localStorage.setItem(AC_VIEW_LAYOUT_STORAGE_KEY, next);
+    } catch {
+      // ignore storage errors
+    }
   }, []);
 
   const updateLayoutPrefs = useCallback(
@@ -693,11 +732,11 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
   const visibleColCount = layoutPrefs.order.length - layoutPrefs.hidden.length;
 
   return (
-    <div className="flex flex-1 flex-col space-y-2.5">
+    <div className="flex flex-1 flex-col space-y-2.5 pb-20 sm:pb-2">
       {toastMsg && (
         <div
           role="status"
-          className="fixed bottom-5 right-5 z-50 flex items-center gap-2 rounded-xl bg-[#107C41] px-4 py-2.5 text-xs font-bold text-white shadow-lg sm:text-sm"
+          className="fixed bottom-20 right-4 z-50 flex items-center gap-2 rounded-xl bg-[#107C41] px-4 py-2.5 text-xs font-bold text-white shadow-lg sm:bottom-5 sm:right-5 sm:text-sm"
         >
           <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
           <span>{toastMsg}</span>
@@ -706,12 +745,12 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
 
       {/* Workbook Container */}
       <div className="flex flex-1 flex-col overflow-hidden rounded-xl border border-slate-300 bg-white shadow-xs">
-        {/* Toolbar Spreadsheet 1 Baris Ringkas */}
-        <div className="border-b border-slate-300 bg-[#F8FAFC] px-3 py-2">
-          <div className="flex flex-wrap items-center justify-between gap-2">
+        {/* Toolbar Responsif: HP (Kartu) & Desktop (Spreadsheet) */}
+        <div className="border-b border-slate-300 bg-[#F8FAFC] px-3 py-2.5">
+          <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
             {/* Kiri: Tanggal, Cari, Filter Toko & Status */}
             <div className="flex flex-wrap items-center gap-1.5">
-              <label className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-semibold text-slate-800">
+              <label className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-semibold text-slate-800 sm:min-h-[32px]">
                 <Calendar
                   className="h-3.5 w-3.5 text-[#107C41]"
                   aria-hidden="true"
@@ -724,27 +763,12 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
                 />
               </label>
 
-              <div className="relative w-48 sm:w-56">
-                <Search
-                  className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400"
-                  aria-hidden="true"
-                />
-                <input
-                  type="text"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Cari toko / shipment..."
-                  aria-label="Cari toko, shipment, atau konsumen"
-                  className="h-8 w-full rounded-lg border border-slate-300 bg-white pl-8 pr-2.5 text-xs font-medium text-slate-900 placeholder:text-slate-400 focus:border-[#1A73E8] focus:outline-none"
-                />
-              </div>
-
               {activeTab === "SPREADSHEET" && pendingStoreCount > 0 && (
                 <select
                   value={selectedStoreCode}
                   onChange={(e) => setSelectedStoreCode(e.target.value)}
                   aria-label="Filter Toko"
-                  className="h-8 max-w-[190px] rounded-lg border border-slate-300 bg-white px-2 text-xs font-semibold text-slate-800 focus:border-[#1A73E8] focus:outline-none"
+                  className="min-h-[36px] max-w-[200px] flex-1 rounded-lg border border-slate-300 bg-white px-2 text-xs font-semibold text-slate-800 focus:border-[#1A73E8] focus:outline-none sm:min-h-[32px] sm:flex-none"
                 >
                   <option value="">Semua Toko ({pendingStoreCount})</option>
                   {stores
@@ -757,8 +781,23 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
                 </select>
               )}
 
+              <div className="relative w-full sm:w-56">
+                <Search
+                  className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400"
+                  aria-hidden="true"
+                />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Cari toko, shipment, atau konsumen..."
+                  aria-label="Cari toko, shipment, atau konsumen"
+                  className="min-h-[38px] w-full rounded-lg border border-slate-300 bg-white pl-8 pr-2.5 text-xs font-medium text-slate-900 placeholder:text-slate-400 focus:border-[#1A73E8] focus:outline-none sm:min-h-[32px]"
+                />
+              </div>
+
               {activeTab === "SPREADSHEET" && (
-                <div className="flex flex-wrap items-center gap-1">
+                <div className="flex w-full flex-wrap items-center gap-1 sm:w-auto">
                   {(
                     [
                       { id: "ALL", label: `Semua ${counts.total}` },
@@ -774,7 +813,7 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
                       key={chip.id}
                       type="button"
                       onClick={() => setQuickFilter(chip.id)}
-                      className={`h-8 rounded-lg border px-2.5 text-xs font-bold transition-colors ${
+                      className={`min-h-[34px] rounded-lg border px-2.5 text-xs font-bold transition-colors sm:min-h-[32px] ${
                         quickFilter === chip.id
                           ? "border-[#107C41] bg-[#107C41] text-white"
                           : "border-slate-300 bg-white text-slate-700 hover:bg-slate-100"
@@ -787,65 +826,101 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
               )}
             </div>
 
-            {/* Kanan: Atur Kolom & Sel, Wrap, Export CSV, Muat Ulang */}
-            <div className="flex flex-wrap items-center gap-1.5">
-              {activeTab === "SPREADSHEET" && (
-                <>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      updateLayoutPrefs((prev) => ({
-                        ...prev,
-                        wrapText: !prev.wrapText,
-                      }))
-                    }
-                    title="Bungkus atau potong teks dalam sel"
-                    aria-pressed={layoutPrefs.wrapText}
-                    className={`inline-flex h-8 items-center gap-1 rounded-lg border px-2.5 text-xs font-bold transition-colors ${
-                      layoutPrefs.wrapText
-                        ? "border-[#1A73E8] bg-blue-50 text-[#1A73E8]"
-                        : "border-slate-300 bg-white text-slate-700 hover:bg-slate-100"
-                    }`}
-                  >
-                    <WrapText className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span className="hidden xl:inline">Wrap</span>
-                  </button>
+            {/* Kanan: Switcher Mode HP / Spreadsheet, Atur Sel (Desktop), Muat Ulang */}
+            <div className="flex flex-wrap items-center justify-between gap-1.5 sm:justify-end">
+              {/* Toggle Mode Tampilan: Kartu HP vs Spreadsheet */}
+              <div
+                role="group"
+                aria-label="Pilih mode tampilan AC/AM"
+                className="inline-flex items-center rounded-lg border border-slate-300 bg-slate-100 p-0.5"
+              >
+                <button
+                  type="button"
+                  onClick={() => handleChangeViewLayout("MOBILE_CARDS")}
+                  aria-pressed={viewLayout === "MOBILE_CARDS"}
+                  className={`inline-flex min-h-[30px] items-center gap-1 rounded-md px-2.5 text-xs font-bold transition-colors ${
+                    viewLayout === "MOBILE_CARDS"
+                      ? "bg-[#107C41] text-white shadow-2xs"
+                      : "text-slate-600 hover:text-slate-900"
+                  }`}
+                >
+                  <Smartphone className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Mode HP</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleChangeViewLayout("SPREADSHEET")}
+                  aria-pressed={viewLayout === "SPREADSHEET"}
+                  className={`inline-flex min-h-[30px] items-center gap-1 rounded-md px-2.5 text-xs font-bold transition-colors ${
+                    viewLayout === "SPREADSHEET"
+                      ? "bg-[#107C41] text-white shadow-2xs"
+                      : "text-slate-600 hover:text-slate-900"
+                  }`}
+                >
+                  <Table2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Spreadsheet</span>
+                </button>
+              </div>
 
-                  <button
-                    type="button"
-                    onClick={() => setShowLayoutPanel(true)}
-                    className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#107C41]/40 bg-emerald-50 px-2.5 text-xs font-bold text-[#107C41] transition hover:bg-emerald-100"
-                  >
-                    <Columns3 className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Atur Sel ({visibleColCount})</span>
-                  </button>
-
-                  {filteredTickets.length > 0 && (
+              <div className="flex items-center gap-1.5">
+                {activeTab === "SPREADSHEET" && viewLayout === "SPREADSHEET" && (
+                  <>
                     <button
                       type="button"
-                      onClick={handleExportCsv}
-                      title="Unduh CSV sesuai urutan kolom saat ini"
-                      className="inline-flex h-8 items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-bold text-slate-700 hover:bg-slate-100"
+                      onClick={() =>
+                        updateLayoutPrefs((prev) => ({
+                          ...prev,
+                          wrapText: !prev.wrapText,
+                        }))
+                      }
+                      title="Bungkus atau potong teks dalam sel"
+                      aria-pressed={layoutPrefs.wrapText}
+                      className={`inline-flex h-8 items-center gap-1 rounded-lg border px-2.5 text-xs font-bold transition-colors ${
+                        layoutPrefs.wrapText
+                          ? "border-[#1A73E8] bg-blue-50 text-[#1A73E8]"
+                          : "border-slate-300 bg-white text-slate-700 hover:bg-slate-100"
+                      }`}
                     >
-                      <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span className="hidden lg:inline">CSV</span>
+                      <WrapText className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span className="hidden xl:inline">Wrap</span>
                     </button>
-                  )}
-                </>
-              )}
 
-              <button
-                type="button"
-                onClick={() => loadSummary(tanggal, showSampaiTujuan)}
-                disabled={loading || refreshing}
-                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-bold text-slate-800 hover:bg-slate-100 disabled:opacity-60"
-              >
-                <RefreshCw
-                  className={`h-3.5 w-3.5 text-[#107C41] ${loading || refreshing ? "animate-spin" : ""}`}
-                  aria-hidden="true"
-                />
-                <span className="hidden sm:inline">Refresh</span>
-              </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowLayoutPanel(true)}
+                      className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#107C41]/40 bg-emerald-50 px-2.5 text-xs font-bold text-[#107C41] transition hover:bg-emerald-100"
+                    >
+                      <Columns3 className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Atur Sel ({visibleColCount})</span>
+                    </button>
+
+                    {filteredTickets.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={handleExportCsv}
+                        title="Unduh CSV sesuai urutan kolom saat ini"
+                        className="inline-flex h-8 items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-bold text-slate-700 hover:bg-slate-100"
+                      >
+                        <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span className="hidden lg:inline">CSV</span>
+                      </button>
+                    )}
+                  </>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => loadSummary(tanggal, showSampaiTujuan)}
+                  disabled={loading || refreshing}
+                  className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-bold text-slate-800 hover:bg-slate-100 disabled:opacity-60 sm:min-h-[32px]"
+                >
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 text-[#107C41] ${loading || refreshing ? "animate-spin" : ""}`}
+                    aria-hidden="true"
+                  />
+                  <span>Refresh</span>
+                </button>
+              </div>
             </div>
           </div>
         </div>
@@ -888,15 +963,17 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
           ) : activeTab === "STORES" ? (
             <div>
               {activePendingStores.length > 0 ? (
-                <AcStoreSummaryList
-                  stores={activePendingStores}
-                  viewMode="TABLE"
-                  onOpenStoreOrders={(kodeToko) => {
-                    setSelectedStoreCode(kodeToko);
-                    setQuickFilter("ALL");
-                    setActiveTab("SPREADSHEET");
-                  }}
-                />
+                <div className={viewLayout === "MOBILE_CARDS" ? "bg-slate-50/70 p-2.5 sm:p-3.5" : ""}>
+                  <AcStoreSummaryList
+                    stores={activePendingStores}
+                    viewMode={viewLayout === "MOBILE_CARDS" ? "CARD" : "TABLE"}
+                    onOpenStoreOrders={(kodeToko) => {
+                      setSelectedStoreCode(kodeToko);
+                      setQuickFilter("ALL");
+                      setActiveTab("SPREADSHEET");
+                    }}
+                  />
+                </div>
               ) : (
                 <div className="border-b border-slate-200 bg-emerald-50/40 p-8 text-center text-sm font-semibold text-emerald-800">
                   Semua toko pada filter ini sudah selesai ditindaklanjuti.
@@ -908,7 +985,7 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
                   <button
                     type="button"
                     onClick={() => setShowCompletedStores((v) => !v)}
-                    className="flex w-full items-center justify-between gap-2 px-4 py-2.5 text-left text-xs font-bold text-emerald-900 hover:bg-emerald-50/80"
+                    className="flex min-h-[44px] w-full items-center justify-between gap-2 px-4 py-2.5 text-left text-xs font-bold text-emerald-900 hover:bg-emerald-50/80"
                   >
                     <span className="inline-flex items-center gap-1.5">
                       {showCompletedStores ? (
@@ -924,15 +1001,17 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
                     </span>
                   </button>
                   {showCompletedStores && (
-                    <AcStoreSummaryList
-                      stores={completedPendingStores}
-                      viewMode="TABLE"
-                      onOpenStoreOrders={(kodeToko) => {
-                        setSelectedStoreCode(kodeToko);
-                        setQuickFilter("ALL");
-                        setActiveTab("SPREADSHEET");
-                      }}
-                    />
+                    <div className={viewLayout === "MOBILE_CARDS" ? "p-2.5 sm:p-3.5" : ""}>
+                      <AcStoreSummaryList
+                        stores={completedPendingStores}
+                        viewMode={viewLayout === "MOBILE_CARDS" ? "CARD" : "TABLE"}
+                        onOpenStoreOrders={(kodeToko) => {
+                          setSelectedStoreCode(kodeToko);
+                          setQuickFilter("ALL");
+                          setActiveTab("SPREADSHEET");
+                        }}
+                      />
+                    </div>
                   )}
                 </div>
               )}
@@ -944,20 +1023,35 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
           ) : (
             <div>
               {activeFilteredTickets.length > 0 ? (
-                <AcAmSpreadsheet
-                  tickets={activeFilteredTickets}
-                  groupingOptions={options.grouping}
-                  reqBatalOptions={options.alasan_req_batal}
-                  layoutPrefs={layoutPrefs}
-                  onChangeLayoutPrefs={updateLayoutPrefs}
-                  onAddReqBatalOption={handleAddReqBatalOption}
-                  onSaveRow={handleSaveRow}
-                  proofsByKey={proofsByKey}
-                  googleDriveReady={googleDriveReady}
-                  onSaveProof={handleSaveProof}
-                  referenceDate={tanggal}
-                  supervisorName={session.supervisor_name}
-                />
+                viewLayout === "MOBILE_CARDS" ? (
+                  <AcAmMobileCards
+                    tickets={activeFilteredTickets}
+                    groupingOptions={options.grouping}
+                    reqBatalOptions={options.alasan_req_batal}
+                    onAddReqBatalOption={handleAddReqBatalOption}
+                    onSaveRow={handleSaveRow}
+                    proofsByKey={proofsByKey}
+                    googleDriveReady={googleDriveReady}
+                    onSaveProof={handleSaveProof}
+                    referenceDate={tanggal}
+                    supervisorName={session.supervisor_name}
+                  />
+                ) : (
+                  <AcAmSpreadsheet
+                    tickets={activeFilteredTickets}
+                    groupingOptions={options.grouping}
+                    reqBatalOptions={options.alasan_req_batal}
+                    layoutPrefs={layoutPrefs}
+                    onChangeLayoutPrefs={updateLayoutPrefs}
+                    onAddReqBatalOption={handleAddReqBatalOption}
+                    onSaveRow={handleSaveRow}
+                    proofsByKey={proofsByKey}
+                    googleDriveReady={googleDriveReady}
+                    onSaveProof={handleSaveProof}
+                    referenceDate={tanggal}
+                    supervisorName={session.supervisor_name}
+                  />
+                )
               ) : (
                 <div className="border-b border-slate-200 bg-emerald-50/40 p-8 text-center text-sm font-semibold text-emerald-800">
                   Semua pesanan pada filter ini sudah diselesaikan.
@@ -969,7 +1063,7 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
                   <button
                     type="button"
                     onClick={() => setShowCompletedOrders((v) => !v)}
-                    className="flex w-full items-center justify-between gap-2 px-4 py-2.5 text-left text-xs font-bold text-emerald-900 hover:bg-emerald-50/80"
+                    className="flex min-h-[44px] w-full items-center justify-between gap-2 px-4 py-2.5 text-left text-xs font-bold text-emerald-900 hover:bg-emerald-50/80"
                   >
                     <span className="inline-flex items-center gap-1.5">
                       {showCompletedOrders ? (
@@ -984,24 +1078,39 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
                       {showCompletedOrders ? "Sembunyikan" : "Lihat"}
                     </span>
                   </button>
-                  {showCompletedOrders && (
-                    <AcAmSpreadsheet
-                      tickets={completedFilteredTickets}
-                      groupingOptions={options.grouping}
-                      reqBatalOptions={options.alasan_req_batal}
-                      layoutPrefs={layoutPrefs}
-                      onChangeLayoutPrefs={updateLayoutPrefs}
-                      onAddReqBatalOption={handleAddReqBatalOption}
-                      onSaveRow={handleSaveRow}
-                      proofsByKey={proofsByKey}
-                      googleDriveReady={googleDriveReady}
-                      onSaveProof={handleSaveProof}
-                      caption="Pesanan Sudah Diselesaikan"
-                      showFormulaBar={false}
-                      referenceDate={tanggal}
-                      supervisorName={session.supervisor_name}
-                    />
-                  )}
+                  {showCompletedOrders &&
+                    (viewLayout === "MOBILE_CARDS" ? (
+                      <AcAmMobileCards
+                        tickets={completedFilteredTickets}
+                        groupingOptions={options.grouping}
+                        reqBatalOptions={options.alasan_req_batal}
+                        onAddReqBatalOption={handleAddReqBatalOption}
+                        onSaveRow={handleSaveRow}
+                        proofsByKey={proofsByKey}
+                        googleDriveReady={googleDriveReady}
+                        onSaveProof={handleSaveProof}
+                        referenceDate={tanggal}
+                        supervisorName={session.supervisor_name}
+                        isCompletedSection
+                      />
+                    ) : (
+                      <AcAmSpreadsheet
+                        tickets={completedFilteredTickets}
+                        groupingOptions={options.grouping}
+                        reqBatalOptions={options.alasan_req_batal}
+                        layoutPrefs={layoutPrefs}
+                        onChangeLayoutPrefs={updateLayoutPrefs}
+                        onAddReqBatalOption={handleAddReqBatalOption}
+                        onSaveRow={handleSaveRow}
+                        proofsByKey={proofsByKey}
+                        googleDriveReady={googleDriveReady}
+                        onSaveProof={handleSaveProof}
+                        caption="Pesanan Sudah Diselesaikan"
+                        showFormulaBar={false}
+                        referenceDate={tanggal}
+                        supervisorName={session.supervisor_name}
+                      />
+                    ))}
                 </div>
               )}
             </div>
