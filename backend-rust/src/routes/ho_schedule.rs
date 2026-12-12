@@ -266,6 +266,7 @@ pub struct PicComplianceDto {
     pub compliance_pct: i64,
     pub rating: String,
     pub rating_label: String,
+    pub region_label: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -802,6 +803,32 @@ pub async fn get_upload_schedule(
         cur = shift_date(cur, 1);
     }
 
+    let cache = state.cache.read().await;
+    let mut regions_by_pic: HashMap<String, BTreeSet<String>> = HashMap::new();
+    for b in &cache.branches {
+        let Some(reg_raw) = b.region.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let short_reg = reg_raw.to_uppercase().replace("REGION ", "REG ");
+        if let Some(pd) = b.pic_default.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            regions_by_pic
+                .entry(pd.to_uppercase())
+                .or_default()
+                .insert(short_reg.clone());
+        }
+        if let Some(pu) = b.pic_utama.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            for part in pu.split(|c: char| c == '&' || c == ',' || c == '/') {
+                let token = part.trim().to_uppercase();
+                if !token.is_empty() {
+                    regions_by_pic
+                        .entry(token)
+                        .or_default()
+                        .insert(short_reg.clone());
+                }
+            }
+        }
+    }
+
     let mut compliance_by_pic: Vec<PicComplianceDto> = pic_map
         .into_values()
         .map(|agg| {
@@ -822,6 +849,10 @@ pub async fn get_upload_schedule(
             } else {
                 ("SERING_KELEWAT", "Sering Kelewat")
             };
+            let region_label = regions_by_pic
+                .get(&agg.nama.trim().to_uppercase())
+                .filter(|set| !set.is_empty())
+                .map(|set| set.iter().cloned().collect::<Vec<_>>().join("/"));
 
             PicComplianceDto {
                 nama: agg.nama,
@@ -843,6 +874,7 @@ pub async fn get_upload_schedule(
                 compliance_pct,
                 rating: rating.to_string(),
                 rating_label: rating_label.to_string(),
+                region_label,
             }
         })
         .collect();
@@ -854,7 +886,6 @@ pub async fn get_upload_schedule(
             .then_with(|| a.nama.cmp(&b.nama))
     });
 
-    let cache = state.cache.read().await;
     let registered_users: Vec<Value> = cache
         .users
         .iter()

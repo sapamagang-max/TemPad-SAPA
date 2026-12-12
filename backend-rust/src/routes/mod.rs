@@ -329,6 +329,7 @@ pub fn tempad_router(state: AppState) -> Router {
         .route("/lookup/branches", get(tempad::lookup_branches))
         .route("/lookup/stores", get(tempad::lookup_stores))
         .route("/lookup/supervisors", get(tempad::lookup_supervisors))
+        .route("/lookup/pics", get(tempad::lookup_pics))
         // Dropdown Options
         .route("/options", get(tempad::get_options))
         .route("/options/req-batal", post(tempad::create_req_batal_option))

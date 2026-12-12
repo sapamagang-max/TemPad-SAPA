@@ -31,6 +31,7 @@ import {
   type SaveProofRequestPayload,
 } from "@/components/ProofAuthorizationDrawer";
 import { AcStoreSummaryList } from "@/components/AcStoreSummaryList";
+import { PicContactDirectory } from "@/components/PicContactDirectory";
 import { parseTicketToAcSpreadsheet } from "@/lib/ac-am-status";
 import { getWibTimeTag } from "@/lib/date";
 import { readDeviceCache, writeDeviceCache } from "@/lib/device-cache";
@@ -1043,6 +1044,21 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
             {lastLoadedLabel ? ` • Sync ${lastLoadedLabel}` : ""}
           </p>
         </div>
+      </div>
+
+      <div className="mt-4">
+        <PicContactDirectory
+          selectedCabang={resolvedCabang}
+          fixedIdentity={{
+            role: session.role,
+            supervisorName: session.supervisor_name,
+            cabang: resolvedCabang,
+            region:
+              tickets.find((t) => t.region?.trim())?.region?.trim() ?? "",
+          }}
+          collapsible
+          defaultExpanded={false}
+        />
       </div>
 
       {/* Drawer "Atur Kolom & Sel" — Tersimpan Otomatis di Perangkat */}

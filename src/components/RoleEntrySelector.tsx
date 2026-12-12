@@ -33,6 +33,7 @@ import {
   saveRecentSelection,
   type RecentSelection,
 } from "@/lib/direct-link";
+import { PicContactDirectory } from "@/components/PicContactDirectory";
 
 type SelectedRoleMode = "TOKO" | "AC_AM" | null;
 
@@ -981,6 +982,57 @@ export function RoleEntrySelector() {
               </div>
             </div>
           )}
+
+          <div className="mt-6 border-t border-slate-100 pt-5">
+            <PicContactDirectory
+              branches={branches}
+              supervisors={allSupervisors}
+              selectedCabang={selectedCabang}
+              inferredIdentity={(() => {
+                if (displayedSupervisors.length === 1) {
+                  const onlySup = displayedSupervisors[0];
+                  const reg =
+                    branches.find(
+                      (b) =>
+                        b.cabang.toUpperCase() === onlySup.cabang.toUpperCase()
+                    )?.region ?? "";
+                  return {
+                    role: onlySup.role,
+                    supervisorName: onlySup.nama,
+                    cabang: onlySup.cabang,
+                    region: reg,
+                  };
+                }
+                const recentSup = recentList.find(
+                  (r) =>
+                    (r.type === "AC" || r.type === "AM") &&
+                    (!selectedCabang ||
+                      r.cabang?.toUpperCase() === selectedCabang.toUpperCase())
+                );
+                const resolvedCabang =
+                  selectedCabang || recentSup?.cabang || "";
+                const reg = resolvedCabang
+                  ? branches.find(
+                      (b) =>
+                        b.cabang.toUpperCase() === resolvedCabang.toUpperCase()
+                    )?.region ?? ""
+                  : "";
+                return {
+                  role:
+                    supervisorRoleFilter === "AM"
+                      ? "AM"
+                      : supervisorRoleFilter === "AC"
+                      ? "AC"
+                      : recentSup?.type === "AM"
+                      ? "AM"
+                      : "AC",
+                  supervisorName: recentSup?.supervisor_name || "",
+                  cabang: resolvedCabang,
+                  region: reg,
+                };
+              })()}
+            />
+          </div>
         </section>
       )}
 

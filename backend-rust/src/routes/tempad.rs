@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
 use axum::{
@@ -707,6 +707,124 @@ pub async fn lookup_branches(State(state): State<AppState>) -> Json<Value> {
     });
 
     Json(json!({ "ok": true, "branches": branches }))
+}
+
+/// GET /api/lookup/pics — direktori kontak publik semua PIC HO aktif + region & cabang pegangan (100% RAM, aman tanpa pin_hash/catatan pribadi)
+pub async fn lookup_pics(State(state): State<AppState>) -> Json<Value> {
+    let cache = state.cache.read().await;
+
+    let mut branches_by_pic: HashMap<String, Vec<Value>> = HashMap::new();
+    let mut seen_branch_by_pic: HashMap<String, HashSet<String>> = HashMap::new();
+
+    for b in &cache.branches {
+        let branch_val = json!({
+            "cabang": b.cabang,
+            "region": b.region,
+            "koordinator": b.koordinator,
+        });
+        let cab_upper = b.cabang.trim().to_uppercase();
+
+        let mut pic_keys: Vec<String> = Vec::new();
+        if let Some(pd) = b.pic_default.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            pic_keys.push(pd.to_uppercase());
+        }
+        if let Some(pu) = b.pic_utama.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            for part in pu.split(|c: char| c == '&' || c == ',' || c == '/') {
+                let tok = part.trim().to_uppercase();
+                if !tok.is_empty() && !pic_keys.contains(&tok) {
+                    pic_keys.push(tok);
+                }
+            }
+        }
+
+        for pic_key in pic_keys {
+            let seen = seen_branch_by_pic.entry(pic_key.clone()).or_default();
+            if seen.insert(cab_upper.clone()) {
+                branches_by_pic
+                    .entry(pic_key)
+                    .or_default()
+                    .push(branch_val.clone());
+            }
+        }
+    }
+
+    let mut pics: Vec<Value> = cache
+        .users
+        .iter()
+        .filter(|u| u.is_active)
+        .map(|u| {
+            let key = u.nama.trim().to_uppercase();
+            let mut branches = branches_by_pic.get(&key).cloned().unwrap_or_default();
+            branches.sort_by(|a, b| {
+                a.get("region")
+                    .and_then(|v| v.as_str())
+                    .cmp(&b.get("region").and_then(|v| v.as_str()))
+                    .then_with(|| {
+                        a.get("cabang")
+                            .and_then(|v| v.as_str())
+                            .cmp(&b.get("cabang").and_then(|v| v.as_str()))
+                    })
+            });
+
+            let mut regions_set: BTreeSet<String> = BTreeSet::new();
+            for br in &branches {
+                if let Some(r) = br.get("region").and_then(|v| v.as_str()).map(str::trim) {
+                    if !r.is_empty() {
+                        regions_set.insert(r.to_uppercase());
+                    }
+                }
+            }
+            let regions: Vec<String> = regions_set.into_iter().collect();
+
+            json!({
+                "id": u.id.to_string(),
+                "nama": u.nama,
+                "nama_panggilan": u.nama_panggilan,
+                "no_kantor": u.no_kantor,
+                "jam_shift": u.jam_shift,
+                "regions": regions,
+                "branches": branches,
+            })
+        })
+        .collect();
+
+    // Urutkan: PIC yang memiliki nomor & memegang cabang tampil paling atas
+    pics.sort_by(|a, b| {
+        let a_has_branch = a
+            .get("branches")
+            .and_then(|v| v.as_array())
+            .map(|arr| !arr.is_empty())
+            .unwrap_or(false);
+        let b_has_branch = b
+            .get("branches")
+            .and_then(|v| v.as_array())
+            .map(|arr| !arr.is_empty())
+            .unwrap_or(false);
+        let a_has_phone = a
+            .get("no_kantor")
+            .and_then(|v| v.as_str())
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        let b_has_phone = b
+            .get("no_kantor")
+            .and_then(|v| v.as_str())
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+
+        b_has_branch
+            .cmp(&a_has_branch)
+            .then_with(|| b_has_phone.cmp(&a_has_phone))
+            .then_with(|| {
+                a.get("nama")
+                    .and_then(|v| v.as_str())
+                    .cmp(&b.get("nama").and_then(|v| v.as_str()))
+            })
+    });
+
+    Json(json!({
+        "ok": true,
+        "pics": pics,
+    }))
 }
 
 #[derive(Deserialize)]
