@@ -48,12 +48,22 @@ pub async fn health(
     }
 
     let cache = state.cache.read().await;
+    let (idle_secs, ticket_header_skips, ticket_delta_fetches, ticket_full_fetches) =
+        state.tickets.egress_stats();
     Json(json!({
         "ok": db_ok,
         "engine": "rust-axum-sqlx-ram",
         "googleDriveReady": state.gdrive.is_some(),
         "diskCacheActive": state.tickets.has_disk_cache(),
         "sseSubscribers": state.tickets.sse_subscriber_count(),
+        "egressSaver": {
+            "idleSeconds": idle_secs,
+            "storesHeaderSkips": cache.stores_header_skips,
+            "storesFullFetches": cache.stores_full_fetches,
+            "ticketHeaderSkips": ticket_header_skips,
+            "ticketDeltaFetches": ticket_delta_fetches,
+            "ticketFullFetches": ticket_full_fetches,
+        },
         "cache": {
             "users": cache.users.len(),
             "branches": cache.branches.len(),

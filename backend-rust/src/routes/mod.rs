@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::{
-    extract::{DefaultBodyLimit, Request},
+    extract::{DefaultBodyLimit, Request, State},
     http::{header, HeaderValue, Method},
     middleware::{self, Next},
     response::Response,
@@ -47,6 +47,16 @@ fn build_static_service(static_dir: &str) -> ServeDir<SetStatus<ServeFile>> {
     ServeDir::new(dir)
         .append_index_html_on_directories(true)
         .not_found_service(ServeFile::new(not_found_page))
+}
+
+/// Tandai aktivitas user riil (abaikan /api/health ping Railway) agar background sync
+/// bisa otomatis melambat (idle backoff) saat website tidak sedang dipakai -> hemat Egress!
+async fn track_http_activity(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    let path = req.uri().path();
+    if path.starts_with("/api/") && path != "/api/health" {
+        state.tickets.touch_http_activity();
+    }
+    next.run(req).await
 }
 
 /// Header Cache-Control optimal:
@@ -203,6 +213,10 @@ pub fn ho_router(state: AppState) -> Router {
     Router::new()
         .nest("/api", api)
         .fallback_service(build_static_service(&static_dir))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            track_http_activity,
+        ))
         .layer(middleware::from_fn(apply_cache_headers))
         .layer(CompressionLayer::new())
         .layer(cors)
@@ -256,6 +270,10 @@ pub fn tempad_router(state: AppState) -> Router {
         .route("/ac-am/{slug}", get(tempad::direct_ac_am_link))
         .route("/ac-am/{slug}/", get(tempad::direct_ac_am_link))
         .fallback_service(build_static_service(&static_dir))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            track_http_activity,
+        ))
         .layer(middleware::from_fn(apply_cache_headers))
         .layer(CompressionLayer::new())
         .layer(cors)

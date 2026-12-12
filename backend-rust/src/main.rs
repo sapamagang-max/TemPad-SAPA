@@ -11,7 +11,7 @@ mod ticket_cache;
 use std::future::poll_fn;
 use std::str::FromStr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::{
     extract::{Request, State},
@@ -19,6 +19,7 @@ use axum::{
     response::IntoResponse,
     Router,
 };
+use chrono::Timelike;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use tokio::net::TcpListener;
 use tower::Service;
@@ -28,10 +29,32 @@ use crate::{
     cache::MasterCache,
     config::{AppConfig, AppMode},
     db::DbPool,
-    models::today_date_wib,
+    models::{today_date_wib, wib_now},
     routes::{ho_router, tempad_router, AppState},
     ticket_cache::TicketDayCache,
 };
+
+/// Hitung interval tidur adaptif untuk background sync TicketDayCache agar super hemat Egress:
+/// - Ada tab SSE aktif & user aktif (<5 mnt): 6 detik (notifikasi & monitoring real-time)
+/// - Ada tab SSE terbuka tapi idle (>=5 mnt): 20 detik
+/// - Tidak ada SSE tapi ada trafik API (<3 mnt): 15 detik
+/// - Idle jam operasional (06:00-22:59 WIB): 120 detik (cek header 40 byte per 2 menit)
+/// - Idle tengah malam (23:00-05:59 WIB): 600 detik (cek header 40 byte per 10 menit)
+pub fn compute_delta_sync_sleep(sse_subs: usize, idle_secs: u64, wib_hour: u32) -> Duration {
+    if sse_subs > 0 {
+        if idle_secs < 300 {
+            Duration::from_secs(6)
+        } else {
+            Duration::from_secs(20)
+        }
+    } else if idle_secs < 180 {
+        Duration::from_secs(15)
+    } else if (6..=22).contains(&wib_hour) {
+        Duration::from_secs(120)
+    } else {
+        Duration::from_secs(600)
+    }
+}
 
 #[derive(Clone)]
 struct HostDispatchState {
@@ -182,12 +205,16 @@ async fn main() {
             }
         };
 
-    // Background task 1: Muat master_toko (21k+) & refresh periodik MasterCache (retry cepat 5s bila gagal)
+    // Background task 1: Muat master_toko (21k+) 1x saat startup lalu refresh hemat Egress:
+    // - Tabel master kecil (users/branches/dropdowns/workflow_nodes): per `cache_refresh_seconds` (30 mnt saat idle)
+    // - Tabel master_toko (21k+ baris): HANYA cek 1-baris header COUNT/MAX per `store_refresh_seconds` (60 mnt saat idle),
+    //   0 baris ditarik jika tidak ada perubahan kontak toko!
     {
         let pool_bg = pool.clone();
         let cache_bg = cache.clone();
         let tickets_bg = tickets.clone();
-        let interval_secs = config.cache_refresh_seconds;
+        let core_interval_secs = config.cache_refresh_seconds;
+        let store_interval_secs = config.store_refresh_seconds;
         tokio::spawn(async move {
             for attempt in 1..=6 {
                 let init_res = if core_ready {
@@ -229,19 +256,45 @@ async fn main() {
                 tokio::time::sleep(Duration::from_secs(5)).await;
             }
 
-            let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
+            let mut last_core = Instant::now();
+            let mut last_store_check = Instant::now();
+            let mut ticker = tokio::time::interval(Duration::from_secs(60));
             ticker.tick().await;
             loop {
                 ticker.tick().await;
-                if let Err(err) = cache_bg.refresh_all(&pool_bg).await {
-                    tracing::warn!("Gagal refresh periodik RAM cache: {err}");
+                let active = tickets_bg.is_active_recently(600);
+                let effective_core = if active {
+                    Duration::from_secs(core_interval_secs)
+                } else {
+                    Duration::from_secs(core_interval_secs.max(1800))
+                };
+                let effective_store = if active {
+                    Duration::from_secs(store_interval_secs)
+                } else {
+                    Duration::from_secs(store_interval_secs.max(3600))
+                };
+
+                if last_core.elapsed() >= effective_core {
+                    if let Err(err) = cache_bg.refresh_core(&pool_bg).await {
+                        tracing::warn!("Gagal refresh periodik RAM core cache: {err}");
+                    }
+                    last_core = Instant::now();
+                }
+
+                if last_store_check.elapsed() >= effective_store {
+                    if let Err(err) = cache_bg.refresh_stores_if_changed(&pool_bg).await {
+                        tracing::warn!("Gagal cek header master_toko: {err}");
+                    }
+                    last_store_check = Instant::now();
                 }
             }
         });
     }
 
-    // Background task 2: Warmup + sinkronisasi delta 8-detik untuk TicketDayCache hari ini
-    {
+    // Background task 2: Warmup + sinkronisasi adaptif TicketDayCache (khusus mode yang melayani HO).
+    // Pada mode khusus TemPad (`AppMode::Tempad`), TicketDayCache tidak dipakai untuk baca, sehingga
+    // dilewati agar tidak membuang Egress Supabase sama sekali!
+    if config.mode != AppMode::Tempad {
         let pool_t = pool.clone();
         let tickets_t = tickets.clone();
         tokio::spawn(async move {
@@ -260,10 +313,13 @@ async fn main() {
                 Err(_) => tracing::warn!("Timeout warmup TicketDayCache hari ini"),
             }
 
-            let mut ticker = tokio::time::interval(Duration::from_secs(4));
-            ticker.tick().await;
             loop {
-                ticker.tick().await;
+                let sleep_dur = compute_delta_sync_sleep(
+                    tickets_t.sse_subscriber_count(),
+                    tickets_t.idle_seconds(),
+                    wib_now().hour(),
+                );
+                tokio::time::sleep(sleep_dur).await;
                 if let Err(err) = tickets_t.sync_today_delta(&pool_t).await {
                     tracing::debug!("Delta sync TicketDayCache: {err}");
                 }
@@ -397,4 +453,19 @@ async fn shutdown_signal() {
         _ = terminate => {},
     }
     tracing::info!("Menerima sinyal shutdown, menutup server Rust dengan rapi...");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adaptive_delta_sync_sleep_scales_with_activity_and_hour() {
+        assert_eq!(compute_delta_sync_sleep(2, 10, 10), Duration::from_secs(6));
+        assert_eq!(compute_delta_sync_sleep(1, 400, 10), Duration::from_secs(20));
+        assert_eq!(compute_delta_sync_sleep(0, 60, 10), Duration::from_secs(15));
+        assert_eq!(compute_delta_sync_sleep(0, 600, 14), Duration::from_secs(120));
+        assert_eq!(compute_delta_sync_sleep(0, 600, 2), Duration::from_secs(600));
+        assert_eq!(compute_delta_sync_sleep(0, 600, 23), Duration::from_secs(600));
+    }
 }

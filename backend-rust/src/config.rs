@@ -39,6 +39,7 @@ pub struct AppConfig {
     pub tempad_static_dir: String,
     pub tempad_host: Option<String>,
     pub cache_refresh_seconds: u64,
+    pub store_refresh_seconds: u64,
     pub cookie_secure: bool,
     // Google Workspace / Google Drive (opsional — aktif otomatis bila env diisi)
     pub google_drive_folder_id: Option<String>,
@@ -186,16 +187,20 @@ impl AppConfig {
             .map(|s| s.trim().to_lowercase())
             .filter(|s| !s.is_empty());
 
-        // Di Railway/multi-service default lebih cepat (120 detik) agar perubahan cabang/toko dari HO cepat terlihat di TemPad
-        let default_refresh = match mode {
-            AppMode::Ho | AppMode::Tempad => 120,
-            _ => 300,
-        };
+        // Tabel master kecil (users, branches, dropdowns, workflow_nodes): default 300 detik (5 menit)
         let cache_refresh_seconds = env::var("CACHE_REFRESH_SECONDS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(default_refresh)
-            .max(30);
+            .unwrap_or(300)
+            .max(60);
+
+        // Cek header perubahan master_toko (21k+ toko): default 1800 detik (30 menit);
+        // hanya menarik ulang 21k baris jika COUNT(*) / MAX(updated_at) benar-benar berubah!
+        let store_refresh_seconds = env::var("STORE_REFRESH_SECONDS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(1800)
+            .max(300);
 
         // Auto-aktif HTTPS cookie saat berjalan di Railway jika COOKIE_SECURE tidak diset manual
         let running_on_railway = env::var("RAILWAY_ENVIRONMENT").is_ok()
@@ -270,6 +275,7 @@ impl AppConfig {
             tempad_static_dir,
             tempad_host,
             cache_refresh_seconds,
+            store_refresh_seconds,
             cookie_secure,
             google_drive_folder_id,
             google_service_account_json,

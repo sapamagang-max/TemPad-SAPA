@@ -1,11 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::Serialize;
 use serde_json::json;
+use sqlx::FromRow;
 use tokio::sync::{broadcast, RwLock};
 
 use crate::{
@@ -27,8 +31,18 @@ pub struct CachedDay {
     pub tickets: Vec<SnapshotTicketRow>,
     pub latest_pull_jam: Option<String>,
     pub max_updated_at: Option<DateTime<Utc>>,
+    pub max_id: i64,
+    pub total_jam_hits: i64,
     pub loaded_at: Instant,
     pub last_full_sync: Instant,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, FromRow)]
+struct DayHeaderSnapshot {
+    row_count: i64,
+    max_updated_at: Option<DateTime<Utc>>,
+    max_id: i64,
+    total_jam_hits: i64,
 }
 
 #[derive(Default)]
@@ -51,6 +65,10 @@ pub struct TicketDayCache {
     inner: Arc<RwLock<TicketCacheInner>>,
     cache_dir: Option<PathBuf>,
     events_tx: broadcast::Sender<String>,
+    last_http_activity_epoch: Arc<AtomicU64>,
+    header_check_skips: Arc<AtomicU64>,
+    delta_fetches: Arc<AtomicU64>,
+    full_fetches: Arc<AtomicU64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -510,15 +528,30 @@ fn compute_max_updated_at(tickets: &[SnapshotTicketRow]) -> Option<DateTime<Utc>
     tickets.iter().map(|t| t.updated_at).max()
 }
 
+fn compute_day_signature(tickets: &[SnapshotTicketRow]) -> (i64, i64) {
+    let mut max_id: i64 = 0;
+    let mut total_jam_hits: i64 = 0;
+    for t in tickets {
+        if t.id > max_id {
+            max_id = t.id;
+        }
+        total_jam_hits += i64::from(t.jam_count.unwrap_or(1));
+    }
+    (max_id, total_jam_hits)
+}
+
 fn build_cached_day(tanggal: NaiveDate, tickets: Vec<SnapshotTicketRow>) -> Arc<CachedDay> {
     let now = Instant::now();
     let latest_pull_jam = compute_latest_pull_jam(&tickets);
     let max_updated_at = compute_max_updated_at(&tickets);
+    let (max_id, total_jam_hits) = compute_day_signature(&tickets);
     Arc::new(CachedDay {
         tanggal,
         tickets,
         latest_pull_jam,
         max_updated_at,
+        max_id,
+        total_jam_hits,
         loaded_at: now,
         last_full_sync: now,
     })
@@ -654,11 +687,41 @@ impl TicketDayCache {
             }
         });
         let (events_tx, _) = broadcast::channel(128);
+        let now_epoch = Utc::now().timestamp().max(0) as u64;
         Self {
             inner: Arc::new(RwLock::new(TicketCacheInner::default())),
             cache_dir,
             events_tx,
+            last_http_activity_epoch: Arc::new(AtomicU64::new(now_epoch)),
+            header_check_skips: Arc::new(AtomicU64::new(0)),
+            delta_fetches: Arc::new(AtomicU64::new(0)),
+            full_fetches: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    pub fn touch_http_activity(&self) {
+        let now_epoch = Utc::now().timestamp().max(0) as u64;
+        self.last_http_activity_epoch
+            .store(now_epoch, Ordering::Relaxed);
+    }
+
+    pub fn idle_seconds(&self) -> u64 {
+        let now_epoch = Utc::now().timestamp().max(0) as u64;
+        let last = self.last_http_activity_epoch.load(Ordering::Relaxed);
+        now_epoch.saturating_sub(last)
+    }
+
+    pub fn is_active_recently(&self, threshold_secs: u64) -> bool {
+        self.sse_subscriber_count() > 0 || self.idle_seconds() < threshold_secs
+    }
+
+    pub fn egress_stats(&self) -> (u64, u64, u64, u64) {
+        (
+            self.idle_seconds(),
+            self.header_check_skips.load(Ordering::Relaxed),
+            self.delta_fetches.load(Ordering::Relaxed),
+            self.full_fetches.load(Ordering::Relaxed),
+        )
     }
 
     pub fn has_disk_cache(&self) -> bool {
@@ -907,17 +970,29 @@ impl TicketDayCache {
         let today = today_date_wib();
         let is_historical = tanggal < today - chrono::Duration::days(1);
         let ttl = if tanggal >= today - chrono::Duration::days(1) {
-            Duration::from_secs(15)
+            Duration::from_secs(20)
         } else {
             Duration::from_secs(600)
         };
 
         if !force_refresh {
-            {
+            let cached_opt = {
                 let g = self.inner.read().await;
-                if let Some(day) = g.days.get(&tanggal) {
-                    if day.loaded_at.elapsed() < ttl {
-                        return Ok(day.clone());
+                g.days.get(&tanggal).cloned()
+            };
+
+            if let Some(day) = cached_opt {
+                if day.loaded_at.elapsed() < ttl {
+                    return Ok(day);
+                }
+                // Untuk hari ini / kemarin yang sudah ada di RAM: lakukan Smart Header Check (~40 byte)
+                // alih-alih menarik ulang ribuan baris penuh!
+                if !is_historical {
+                    if self.sync_single_day_delta(pool, tanggal, false).await.is_ok() {
+                        let g = self.inner.read().await;
+                        if let Some(fresh_day) = g.days.get(&tanggal) {
+                            return Ok(fresh_day.clone());
+                        }
                     }
                 }
             }
@@ -933,7 +1008,19 @@ impl TicketDayCache {
             }
         }
 
+        self.reload_day_from_db(pool, tanggal).await
+    }
+
+    /// Tarik penuh 1 hari dari DB lalu perbarui RAM cache (+ disk snapshot bila historis).
+    async fn reload_day_from_db(
+        &self,
+        pool: &DbPool,
+        tanggal: NaiveDate,
+    ) -> Result<Arc<CachedDay>, String> {
+        let today = today_date_wib();
+        let is_historical = tanggal < today - chrono::Duration::days(1);
         let rows = fetch_day_rows(pool, tanggal).await?;
+        self.full_fetches.fetch_add(1, Ordering::Relaxed);
         if is_historical && !rows.is_empty() {
             self.write_disk_snapshot_bg(tanggal, rows.clone());
         }
@@ -1011,20 +1098,24 @@ impl TicketDayCache {
         list
     }
 
-    /// Sinkronisasi delta super-ringan di background untuk hari ini & kemarin (jika di-cache).
-    /// Hanya mengambil baris yang `updated_at > max_updated_at` dan langsung emit notifikasi TemPad live!
+    /// Sinkronisasi delta super-hemat Egress di background untuk hari ini & kemarin (jika aktif).
+    /// Memakai Smart Header Check (`COUNT/MAX(updated_at)/MAX(id)/SUM(jam_count)` ≈ 40 byte)
+    /// sehingga 0 baris tiket ditarik saat tidak ada perubahan data!
     pub async fn sync_today_delta(&self, pool: &DbPool) -> Result<(), String> {
         let today = today_date_wib();
         let yesterday = shift_date(today, -1);
 
         self.sync_single_day_delta(pool, today, true).await?;
 
-        let has_yesterday_cached = {
-            let g = self.inner.read().await;
-            g.days.contains_key(&yesterday)
-        };
-        if has_yesterday_cached {
-            let _ = self.sync_single_day_delta(pool, yesterday, false).await;
+        // Hanya cek kemarin jika sedang ada user aktif / SSE terbuka dan kemarin memang di-cache
+        if self.is_active_recently(300) {
+            let has_yesterday_cached = {
+                let g = self.inner.read().await;
+                g.days.contains_key(&yesterday)
+            };
+            if has_yesterday_cached {
+                let _ = self.sync_single_day_delta(pool, yesterday, false).await;
+            }
         }
         Ok(())
     }
@@ -1042,39 +1133,101 @@ impl TicketDayCache {
 
         let Some(day) = existing else {
             if warmup_if_missing {
-                let _ = self.get_day(pool, target_date, true).await?;
+                let _ = self.reload_day_from_db(pool, target_date).await?;
             }
             return Ok(());
         };
 
         let prev_max = day.max_updated_at;
+        let cached_count = day.tickets.len() as i64;
 
-        // Setiap 90 detik lakukan full sync agar penghapusan / upload masal ikut tersinkron sempurna
-        if day.last_full_sync.elapsed() >= Duration::from_secs(90) {
-            let refreshed = self.get_day(pool, target_date, true).await?;
-            if let Some(since) = prev_max {
-                let newly_updated: Vec<SnapshotTicketRow> = refreshed
-                    .tickets
-                    .iter()
-                    .filter(|r| r.updated_at > since)
-                    .cloned()
-                    .collect();
-                if !newly_updated.is_empty() {
-                    self.emit_tempad_activities_for_rows(&newly_updated).await;
-                    self.publish_event("delta_sync", &target_date.format("%Y-%m-%d").to_string());
+        // 1. Smart Header Check (~40 byte, 1 baris SQL) sebelum menyentuh payload ribuan baris!
+        match fetch_day_header(pool, target_date).await {
+            Ok(hdr) => {
+                let structure_same = hdr.row_count == cached_count
+                    && hdr.max_id == day.max_id
+                    && hdr.total_jam_hits == day.total_jam_hits;
+
+                // Kasus A: Tidak ada perubahan apapun di DB -> 0 baris ditarik!
+                if structure_same && hdr.max_updated_at == prev_max {
+                    // Safety net super jarang (30 menit) hanya saat ada user aktif
+                    let need_rare_safety_refresh = self.is_active_recently(300)
+                        && day.last_full_sync.elapsed() >= Duration::from_secs(1800)
+                        && hdr.row_count > 0;
+                    if !need_rare_safety_refresh {
+                        self.header_check_skips.fetch_add(1, Ordering::Relaxed);
+                        let mut g = self.inner.write().await;
+                        g.db_healthy = true;
+                        g.last_db_error = None;
+                        if let Some(cur) = g.days.get(&target_date).cloned() {
+                            let mut updated = (*cur).clone();
+                            updated.loaded_at = Instant::now();
+                            g.days.insert(target_date, Arc::new(updated));
+                        }
+                        return Ok(());
+                    }
                 }
+
+                // Kasus B: Hanya ada edit baris (status/kendala/TemPad) -> tarik delta baris berubah saja!
+                if structure_same {
+                    if let Some(since) = prev_max {
+                        if hdr.max_updated_at.map(|m| m > since).unwrap_or(false) {
+                            return self
+                                .apply_day_delta_fetch(pool, target_date, since)
+                                .await;
+                        }
+                    }
+                }
+
+                // Kasus C: Ada upload masal baru, jam baru, atau penghapusan baris -> full refresh 1x
+                let refreshed = self.reload_day_from_db(pool, target_date).await?;
+                if let Some(since) = prev_max {
+                    let newly_updated: Vec<SnapshotTicketRow> = refreshed
+                        .tickets
+                        .iter()
+                        .filter(|r| r.updated_at > since)
+                        .cloned()
+                        .collect();
+                    if !newly_updated.is_empty() {
+                        self.emit_tempad_activities_for_rows(&newly_updated).await;
+                        self.publish_event(
+                            "delta_sync",
+                            &target_date.format("%Y-%m-%d").to_string(),
+                        );
+                    }
+                } else if !refreshed.tickets.is_empty() {
+                    self.publish_event(
+                        "delta_sync",
+                        &target_date.format("%Y-%m-%d").to_string(),
+                    );
+                }
+                return Ok(());
             }
-            return Ok(());
+            Err(_) => {
+                // Fallback bila view/tabel monitoring_shipment_latest belum tersedia
+                if day.last_full_sync.elapsed() >= Duration::from_secs(600) {
+                    let _ = self.reload_day_from_db(pool, target_date).await?;
+                    return Ok(());
+                }
+                if let Some(since) = prev_max {
+                    return self.apply_day_delta_fetch(pool, target_date, since).await;
+                }
+                let _ = self.reload_day_from_db(pool, target_date).await?;
+                return Ok(());
+            }
         }
+    }
 
-        let Some(since) = prev_max else {
-            let _ = self.get_day(pool, target_date, true).await?;
-            return Ok(());
-        };
-
+    async fn apply_day_delta_fetch(
+        &self,
+        pool: &DbPool,
+        target_date: NaiveDate,
+        since: DateTime<Utc>,
+    ) -> Result<(), String> {
         let delta = fetch_day_delta(pool, target_date, since).await;
         match delta {
             Ok(changed) => {
+                self.delta_fetches.fetch_add(1, Ordering::Relaxed);
                 let had_changes = !changed.is_empty();
                 let changed_for_notif = changed.clone();
                 {
@@ -1092,6 +1245,7 @@ impl TicketDayCache {
                             let now = Instant::now();
                             let latest_pull_jam = compute_latest_pull_jam(&merged);
                             let max_updated_at = compute_max_updated_at(&merged);
+                            let (max_id, total_jam_hits) = compute_day_signature(&merged);
                             g.days.insert(
                                 target_date,
                                 Arc::new(CachedDay {
@@ -1099,6 +1253,8 @@ impl TicketDayCache {
                                     tickets: merged,
                                     latest_pull_jam,
                                     max_updated_at,
+                                    max_id,
+                                    total_jam_hits,
                                     loaded_at: now,
                                     last_full_sync: cur.last_full_sync,
                                 }),
@@ -1108,12 +1264,15 @@ impl TicketDayCache {
                 }
                 if had_changes {
                     self.emit_tempad_activities_for_rows(&changed_for_notif).await;
-                    self.publish_event("delta_sync", &target_date.format("%Y-%m-%d").to_string());
+                    self.publish_event(
+                        "delta_sync",
+                        &target_date.format("%Y-%m-%d").to_string(),
+                    );
                 }
                 Ok(())
             }
             Err(_) => {
-                let _ = self.get_day(pool, target_date, true).await?;
+                let _ = self.reload_day_from_db(pool, target_date).await?;
                 Ok(())
             }
         }
@@ -1134,6 +1293,7 @@ impl TicketDayCache {
                 }
                 let latest_pull_jam = compute_latest_pull_jam(&merged);
                 let max_updated_at = compute_max_updated_at(&merged);
+                let (max_id, total_jam_hits) = compute_day_signature(&merged);
                 g.days.insert(
                     tanggal,
                     Arc::new(CachedDay {
@@ -1141,6 +1301,8 @@ impl TicketDayCache {
                         tickets: merged,
                         latest_pull_jam,
                         max_updated_at,
+                        max_id,
+                        total_jam_hits,
                         loaded_at: Instant::now(),
                         last_full_sync: cur.last_full_sync,
                     }),
@@ -1314,6 +1476,27 @@ async fn fetch_day_rows(pool: &DbPool, tanggal: NaiveDate) -> Result<Vec<Snapsho
             }
         }
     }
+}
+
+async fn fetch_day_header(
+    pool: &DbPool,
+    tanggal: NaiveDate,
+) -> Result<DayHeaderSnapshot, String> {
+    sqlx::query_as::<_, DayHeaderSnapshot>(
+        r#"
+        SELECT
+          COUNT(*)::BIGINT AS row_count,
+          MAX(updated_at) AS max_updated_at,
+          COALESCE(MAX(latest_ticket_id), 0)::BIGINT AS max_id,
+          COALESCE(SUM(jam_count), 0)::BIGINT AS total_jam_hits
+        FROM public.monitoring_shipment_latest
+        WHERE tanggal = $1
+        "#,
+    )
+    .bind(tanggal)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| e.to_string())
 }
 
 async fn fetch_day_delta(
@@ -2674,5 +2857,22 @@ mod tests {
         assert_eq!(facets.region_counts.len(), 3);
         // Branch hanya menampilkan 2 cabang yang berasal dari Reg 1 YSI & Reg 2 HKL
         assert_eq!(facets.branch_counts.len(), 2);
+    }
+
+    #[test]
+    fn day_header_signature_tracks_count_max_id_and_jam_hits() {
+        let mut t1 = make_ticket(10, Some("APRIL"), Some("AC1"), Some("1001"), "S-1", "Reg 1", "CIKOKOL");
+        t1.jam_count = Some(2);
+        let mut t2 = make_ticket(25, Some("JENIFER"), Some("AC2"), Some("1002"), "S-2", "Reg 2", "BANDUNG");
+        t2.jam_count = Some(3);
+
+        let day = build_cached_day(
+            NaiveDate::from_ymd_opt(2026, 12, 12).unwrap(),
+            vec![t1, t2],
+        );
+        assert_eq!(day.tickets.len(), 2);
+        assert_eq!(day.max_id, 25);
+        assert_eq!(day.total_jam_hits, 5);
+        assert!(day.max_updated_at.is_some());
     }
 }

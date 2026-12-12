@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
-use chrono::{Datelike, NaiveDate};
+use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use serde::Serialize;
 use sqlx::Row;
 use uuid::Uuid;
@@ -59,6 +59,9 @@ pub struct MasterCacheData {
     pub stores: Vec<MasterTokoRow>,
     pub stores_by_code: HashMap<String, usize>,
     pub supervisors: Vec<SupervisorEntry>,
+    pub stores_max_updated_at: Option<DateTime<Utc>>,
+    pub stores_header_skips: u64,
+    pub stores_full_fetches: u64,
 }
 
 #[derive(Clone)]
@@ -168,12 +171,61 @@ impl MasterCache {
 
     pub async fn refresh_stores(&self, pool: &DbPool) -> Result<(), String> {
         let stores = fetch_stores(pool).await?;
+        let stores_max_updated_at = stores.iter().filter_map(|s| s.updated_at).max();
         let (stores_by_code, supervisors) = index_stores(&stores);
         let mut guard = self.inner.write().await;
         guard.stores = stores;
         guard.stores_by_code = stores_by_code;
         guard.supervisors = supervisors;
+        guard.stores_max_updated_at = stores_max_updated_at;
+        guard.stores_full_fetches = guard.stores_full_fetches.saturating_add(1);
         Ok(())
+    }
+
+    /// Hemat Egress (~99.9%): cek dulu 1 baris `COUNT(*), MAX(updated_at)` (~32 byte).
+    /// Hanya menarik ulang 21.000+ baris `master_toko` jika jumlah baris atau `updated_at` berubah!
+    pub async fn refresh_stores_if_changed(&self, pool: &DbPool) -> Result<bool, String> {
+        let (cached_count, cached_max) = {
+            let g = self.inner.read().await;
+            (g.stores.len(), g.stores_max_updated_at)
+        };
+
+        if cached_count == 0 {
+            self.refresh_stores(pool).await?;
+            return Ok(true);
+        }
+
+        let header_res: Result<(i64, Option<DateTime<Utc>>), sqlx::Error> = sqlx::query_as(
+            "SELECT COUNT(*)::BIGINT, MAX(updated_at) FROM public.master_toko",
+        )
+        .fetch_one(pool)
+        .await;
+
+        let (db_count, db_max) = match header_res {
+            Ok(pair) => pair,
+            Err(_) => {
+                let cnt: i64 =
+                    sqlx::query_scalar("SELECT COUNT(*)::BIGINT FROM public.master_toko")
+                        .fetch_one(pool)
+                        .await
+                        .map_err(|e| format!("header count master_toko: {e}"))?;
+                (cnt, cached_max)
+            }
+        };
+
+        if db_count == cached_count as i64 && db_max == cached_max {
+            let mut g = self.inner.write().await;
+            g.stores_header_skips = g.stores_header_skips.saturating_add(1);
+            return Ok(false);
+        }
+
+        tracing::info!(
+            cached_count,
+            db_count,
+            "Terdeteksi perubahan master_toko; memuat ulang RAM cache toko"
+        );
+        self.refresh_stores(pool).await?;
+        Ok(true)
     }
 }
 
