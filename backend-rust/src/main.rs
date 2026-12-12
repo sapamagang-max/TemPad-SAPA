@@ -156,6 +156,9 @@ async fn main() {
             } else {
                 cache_ddl.refresh_workflow_nodes(&pool_ddl).await;
             }
+            if let Err(err) = cache::ensure_upload_schedule_tables(&pool_ddl).await {
+                tracing::warn!("Auto-init tabel jadwal upload piket: {err}");
+            }
         });
     }
 

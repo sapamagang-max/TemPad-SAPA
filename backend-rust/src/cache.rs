@@ -2,14 +2,15 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
+use chrono::{Datelike, NaiveDate};
 use serde::Serialize;
 use sqlx::Row;
 use uuid::Uuid;
 
 use crate::db::DbPool;
 use crate::models::{
-    DropdownOptionRow, MasterCabangPicRow, MasterTokoRow, UserPicRow, WaTemplateRow,
-    WorkflowNodeRow,
+    today_date_wib, DropdownOptionRow, MasterCabangPicRow, MasterTokoRow, UserPicRow,
+    WaTemplateRow, WorkflowNodeRow,
 };
 
 #[derive(Clone, Debug, Serialize)]
@@ -790,6 +791,150 @@ pub async fn ensure_workflow_nodes_table(pool: &DbPool) -> Result<(), String> {
     tx.commit()
         .await
         .map_err(|e| format!("commit pengajuan_workflow_nodes: {e}"))?;
+
+    Ok(())
+}
+
+pub async fn ensure_upload_schedule_tables(pool: &DbPool) -> Result<(), String> {
+    let ddls = [
+        r#"
+        CREATE TABLE IF NOT EXISTS public.upload_schedule_members (
+          id TEXT PRIMARY KEY,
+          user_id UUID REFERENCES public.users_pic(id) ON DELETE SET NULL,
+          nama TEXT UNIQUE NOT NULL,
+          kategori TEXT NOT NULL DEFAULT 'PIC',
+          active_from DATE NOT NULL DEFAULT CURRENT_DATE,
+          inactive_from DATE,
+          is_active BOOLEAN NOT NULL DEFAULT TRUE,
+          urutan INTEGER NOT NULL DEFAULT 0,
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+        "#,
+        r#"
+        CREATE TABLE IF NOT EXISTS public.upload_shift_schedules (
+          tanggal DATE NOT NULL,
+          shift_code TEXT NOT NULL,
+          pic_nama TEXT NOT NULL,
+          pic_kategori TEXT NOT NULL DEFAULT 'PIC',
+          catatan TEXT,
+          updated_by TEXT,
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          PRIMARY KEY (tanggal, shift_code)
+        )
+        "#,
+        "CREATE INDEX IF NOT EXISTS idx_upload_shift_schedules_date ON public.upload_shift_schedules (tanggal ASC, shift_code ASC)",
+        r#"
+        CREATE TABLE IF NOT EXISTS public.upload_activity_logs (
+          id BIGSERIAL PRIMARY KEY,
+          session_key TEXT UNIQUE,
+          tanggal DATE NOT NULL,
+          jam TEXT NOT NULL,
+          shift_code TEXT NOT NULL,
+          uploaded_by TEXT NOT NULL,
+          uploaded_by_user_id TEXT,
+          total_rows INTEGER NOT NULL DEFAULT 0,
+          inserted_count INTEGER NOT NULL DEFAULT 0,
+          updated_count INTEGER NOT NULL DEFAULT 0,
+          unchanged_count INTEGER NOT NULL DEFAULT 0,
+          ds_count INTEGER NOT NULL DEFAULT 0,
+          reg_count INTEGER NOT NULL DEFAULT 0,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+        "#,
+        "CREATE INDEX IF NOT EXISTS idx_upload_activity_logs_date_shift ON public.upload_activity_logs (tanggal DESC, shift_code, uploaded_by)",
+    ];
+
+    for ddl in ddls {
+        sqlx::query(ddl)
+            .execute(pool)
+            .await
+            .map_err(|e| format!("ddl upload schedule tables: {e}"))?;
+    }
+
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| format!("begin tx upload_schedule_members: {e}"))?;
+
+    sqlx::query("SELECT pg_advisory_xact_lock(7018018)")
+        .persistent(false)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| format!("lock upload_schedule_members: {e}"))?;
+
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*)::BIGINT FROM public.upload_schedule_members")
+        .persistent(false)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap_or(0);
+
+    if count == 0 {
+        let user_rows = sqlx::query(
+            r#"
+            SELECT id, nama, role
+            FROM public.users_pic
+            WHERE is_active = true
+            ORDER BY CASE WHEN role = 'pic' THEN 0 ELSE 1 END, nama ASC
+            "#,
+        )
+        .persistent(false)
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap_or_default();
+
+        let pic_only: Vec<_> = user_rows
+            .iter()
+            .filter(|r| r.get::<String, _>("role") == "pic")
+            .collect();
+        let chosen = if !pic_only.is_empty() {
+            pic_only
+        } else {
+            user_rows.iter().collect()
+        };
+
+        if !chosen.is_empty() {
+            let today = today_date_wib();
+            let first_of_month =
+                NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap_or(today);
+
+            let mut ids = Vec::with_capacity(chosen.len());
+            let mut user_ids = Vec::with_capacity(chosen.len());
+            let mut names = Vec::with_capacity(chosen.len());
+            let mut urutans = Vec::with_capacity(chosen.len());
+            for (idx, r) in chosen.iter().enumerate() {
+                let uid: Uuid = r.get("id");
+                let nama: String = r.get("nama");
+                ids.push(format!("usr_{uid}"));
+                user_ids.push(uid);
+                names.push(nama.trim().to_uppercase());
+                urutans.push(((idx + 1) * 10) as i32);
+            }
+
+            sqlx::query(
+                r#"
+                INSERT INTO public.upload_schedule_members (
+                  id, user_id, nama, kategori, active_from, is_active, urutan, updated_at
+                )
+                SELECT u.id, u.user_id, u.nama, 'PIC', $5, TRUE, u.urutan, NOW()
+                FROM UNNEST($1::text[], $2::uuid[], $3::text[], $4::int4[]) AS u(id, user_id, nama, urutan)
+                ON CONFLICT (nama) DO NOTHING
+                "#,
+            )
+            .persistent(false)
+            .bind(&ids)
+            .bind(&user_ids)
+            .bind(&names)
+            .bind(&urutans)
+            .bind(first_of_month)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| format!("seed upload_schedule_members: {e}"))?;
+        }
+    }
+
+    tx.commit()
+        .await
+        .map_err(|e| format!("commit upload_schedule_members: {e}"))?;
 
     Ok(())
 }

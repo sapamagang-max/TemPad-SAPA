@@ -2,6 +2,7 @@ pub mod ho_admin;
 pub mod ho_auth;
 pub mod ho_home;
 pub mod ho_monitoring;
+pub mod ho_schedule;
 pub mod ho_upload;
 pub mod tempad;
 
@@ -131,10 +132,23 @@ pub fn ho_router(state: AppState) -> Router {
             "/profile",
             get(ho_monitoring::get_profile).patch(ho_monitoring::patch_profile),
         )
-        // Upload
+        // Upload & Jadwal Piket PIC
         .route("/upload/init", get(ho_upload::upload_init))
         .route("/upload/tickets", post(ho_upload::upload_tickets))
         .route("/upload/contacts", post(ho_upload::upload_contacts))
+        .route("/upload/schedule", get(ho_schedule::get_upload_schedule))
+        .route(
+            "/upload/schedule/members",
+            post(ho_schedule::manage_schedule_member),
+        )
+        .route(
+            "/upload/schedule/assignments",
+            axum::routing::put(ho_schedule::update_shift_assignment),
+        )
+        .route(
+            "/upload/schedule/generate",
+            post(ho_schedule::generate_fair_schedule),
+        )
         // Admin
         .route("/admin/init", get(ho_admin::admin_init))
         .route(
@@ -177,7 +191,13 @@ pub fn ho_router(state: AppState) -> Router {
         .route("/admin/cache/refresh", post(ho_admin::force_refresh_cache));
 
     let cors = CorsLayer::new()
-        .allow_methods([Method::GET, Method::POST, Method::PATCH, Method::DELETE])
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PATCH,
+            Method::PUT,
+            Method::DELETE,
+        ])
         .allow_headers([header::CONTENT_TYPE, header::COOKIE, header::AUTHORIZATION]);
 
     Router::new()
@@ -220,7 +240,13 @@ pub fn tempad_router(state: AppState) -> Router {
         .route("/ac-am/summary", get(tempad::ac_am_summary));
 
     let cors = CorsLayer::new()
-        .allow_methods([Method::GET, Method::POST, Method::PATCH, Method::DELETE])
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PATCH,
+            Method::PUT,
+            Method::DELETE,
+        ])
         .allow_headers([header::CONTENT_TYPE, header::COOKIE, header::AUTHORIZATION]);
 
     Router::new()

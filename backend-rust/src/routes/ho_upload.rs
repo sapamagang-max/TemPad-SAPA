@@ -13,7 +13,7 @@ use crate::{
         clean_opt_str, current_hour_wib, detect_tipe_from_store_name, today_date_wib,
         today_string_wib,
     },
-    routes::AppState,
+    routes::{ho_schedule::derive_shift_code_from_jam, AppState},
 };
 
 /// GET /api/upload/init — 100% dari RAM cache (0 query DB, tidak lagi COUNT(*) 21k toko setiap buka menu!)
@@ -31,10 +31,46 @@ pub async fn upload_init(
         }
     }
 
+    let today = today_date_wib();
+    #[derive(FromRow)]
+    struct TodaySchedRow {
+        shift_code: String,
+        pic_nama: String,
+        pic_kategori: String,
+    }
+    let today_rows = sqlx::query_as::<_, TodaySchedRow>(
+        "SELECT shift_code, pic_nama, pic_kategori FROM public.upload_shift_schedules WHERE tanggal = $1",
+    )
+    .bind(today)
+    .fetch_all(&state.pool)
+    .await
+    .unwrap_or_default();
+
+    let mut pagi_pic: Option<String> = None;
+    let mut pagi_kat: Option<String> = None;
+    let mut siang_pic: Option<String> = None;
+    let mut siang_kat: Option<String> = None;
+    for r in today_rows {
+        if r.shift_code == "PAGI" {
+            pagi_pic = Some(r.pic_nama);
+            pagi_kat = Some(r.pic_kategori);
+        } else if r.shift_code == "SIANG" {
+            siang_pic = Some(r.pic_nama);
+            siang_kat = Some(r.pic_kategori);
+        }
+    }
+
     Ok(Json(json!({
         "ok": true,
         "cabangPicMap": cabang_pic_map,
         "masterTokoCount": cache.stores.len(),
+        "todaySchedule": {
+            "tanggal": today.format("%Y-%m-%d").to_string(),
+            "pagiPic": pagi_pic,
+            "pagiKategori": pagi_kat,
+            "siangPic": siang_pic,
+            "siangKategori": siang_kat,
+        },
         "user": session,
     })))
 }
@@ -66,6 +102,7 @@ pub struct TicketUploadRow {
 #[serde(rename_all = "camelCase")]
 pub struct UploadTicketsBody {
     pub jam: Option<String>,
+    pub upload_session_id: Option<String>,
     #[allow(dead_code)]
     pub is_last_batch: Option<bool>,
     pub rows: Vec<TicketUploadRow>,
@@ -179,7 +216,7 @@ pub async fn upload_tickets(
     jar: CookieJar,
     Json(body): Json<UploadTicketsBody>,
 ) -> Result<Json<Value>, HoError> {
-    let _session = require_ho_session(&jar, &state.config.ho_auth_secret)?;
+    let session = require_ho_session(&jar, &state.config.ho_auth_secret)?;
 
     if body.rows.is_empty() || body.rows.len() > 2500 {
         return Err(HoError::bad_request(
@@ -416,6 +453,47 @@ pub async fn upload_tickets(
     } else {
         0
     };
+
+    // Catat aktivitas upload ke upload_activity_logs (akumulasi per sesi upload)
+    let shift_code = derive_shift_code_from_jam(&jam);
+    let session_key = body
+        .upload_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("sess::{s}"))
+        .unwrap_or_else(|| format!("auto::{tanggal}::{jam}::{}", session.nama));
+    let uploader_name = session.nama.trim().to_uppercase();
+    let _ = sqlx::query(
+        r#"
+        INSERT INTO public.upload_activity_logs (
+          session_key, tanggal, jam, shift_code, uploaded_by, uploaded_by_user_id,
+          total_rows, inserted_count, updated_count, unchanged_count, ds_count, reg_count
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+        ON CONFLICT (session_key) DO UPDATE SET
+          total_rows = public.upload_activity_logs.total_rows + EXCLUDED.total_rows,
+          inserted_count = public.upload_activity_logs.inserted_count + EXCLUDED.inserted_count,
+          updated_count = public.upload_activity_logs.updated_count + EXCLUDED.updated_count,
+          unchanged_count = public.upload_activity_logs.unchanged_count + EXCLUDED.unchanged_count,
+          ds_count = public.upload_activity_logs.ds_count + EXCLUDED.ds_count,
+          reg_count = public.upload_activity_logs.reg_count + EXCLUDED.reg_count
+        "#,
+    )
+    .bind(&session_key)
+    .bind(tanggal_date)
+    .bind(&jam)
+    .bind(shift_code)
+    .bind(&uploader_name)
+    .bind(&session.user_id)
+    .bind(payload_rows.len() as i32)
+    .bind(inserted_count)
+    .bind(updated_count)
+    .bind(unchanged_count as i32)
+    .bind(ds_count as i32)
+    .bind(reg_count as i32)
+    .execute(&state.pool)
+    .await;
 
     // Segarkan RAM TicketDayCache untuk tanggal yang baru diupload agar langsung muncul di Monitoring & Bento
     state.tickets.invalidate_date(tanggal_date).await;
