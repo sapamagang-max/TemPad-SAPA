@@ -189,7 +189,7 @@ export function AppShell({ session, branchInfo, children }: AppShellProps) {
     <div className="flex min-h-dvh flex-col bg-[#F1F5F9] text-slate-900">
       {/* Slim Spreadsheet Application Bar */}
       <header className="sticky top-0 z-30 border-b border-[#0B5A30] bg-[#107C41] text-white">
-        <div className="mx-auto flex w-full max-w-[1680px] items-center justify-between gap-3 px-3 py-2 sm:px-4">
+        <div className="flex w-full items-center justify-between gap-3 px-3 py-2 sm:px-5">
           <div className="flex min-w-0 items-center gap-2.5">
             <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-white/15 ring-1 ring-white/25">
               <FileSpreadsheet className="h-4.5 w-4.5 text-white" aria-hidden="true" />
@@ -260,7 +260,7 @@ export function AppShell({ session, branchInfo, children }: AppShellProps) {
         </div>
       </header>
 
-      <main className="mx-auto flex w-full max-w-[1680px] flex-1 flex-col px-2 py-2.5 sm:px-4 sm:py-3">
+      <main className="flex w-full flex-1 flex-col px-2 py-2.5 sm:px-4 sm:py-3">
         {children}
       </main>
     </div>

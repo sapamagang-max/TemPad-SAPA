@@ -1,21 +1,19 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   Building2,
   Check,
-  ChevronDown,
-  ChevronUp,
-  Clock,
   Copy,
-  ExternalLink,
+  Headphones,
   MapPin,
   MessageCircle,
   Phone,
   RefreshCw,
   Search,
   Send,
+  Sparkles,
   UserCheck,
   X,
 } from "lucide-react";
@@ -61,8 +59,6 @@ interface PicContactDirectoryProps {
   selectedCabang?: string;
   inferredIdentity?: Partial<AcAmSenderIdentity> | null;
   fixedIdentity?: AcAmSenderIdentity | null;
-  collapsible?: boolean;
-  defaultExpanded?: boolean;
 }
 
 const PIC_DIRECTORY_CACHE_KEY = "tempad:lookup:pics_v1";
@@ -83,6 +79,20 @@ export function formatPhoneToWaNumber(raw?: string | null): string | null {
   }
   if (digits.length < 9) return null;
   return digits;
+}
+
+function normalizeBranchKey(raw?: string | null): string {
+  return (raw ?? "").trim().replace(/\s+/g, " ").toUpperCase();
+}
+
+function branchMatches(aRaw?: string | null, bRaw?: string | null): boolean {
+  const a = normalizeBranchKey(aRaw);
+  const b = normalizeBranchKey(bRaw);
+  if (!a || !b || a === "-" || b === "-") return false;
+  if (a === b) return true;
+  const aNoDc = a.replace(/^DC\s+/, "");
+  const bNoDc = b.replace(/^DC\s+/, "");
+  return Boolean(aNoDc && bNoDc && aNoDc === bNoDc);
 }
 
 function buildWaTemplateMessage(
@@ -116,9 +126,12 @@ function readSavedSender(): Partial<AcAmSenderIdentity> | null {
     const parsed = JSON.parse(raw) as Partial<AcAmSenderIdentity>;
     if (!parsed || typeof parsed !== "object") return null;
     return {
-      role: parsed.role === "AM" ? "AM" : parsed.role === "AC" ? "AC" : undefined,
+      role:
+        parsed.role === "AM" ? "AM" : parsed.role === "AC" ? "AC" : undefined,
       supervisorName:
-        typeof parsed.supervisorName === "string" ? parsed.supervisorName : undefined,
+        typeof parsed.supervisorName === "string"
+          ? parsed.supervisorName
+          : undefined,
       cabang: typeof parsed.cabang === "string" ? parsed.cabang : undefined,
       region: typeof parsed.region === "string" ? parsed.region : undefined,
     };
@@ -142,47 +155,76 @@ export function PicContactDirectory({
   selectedCabang = "",
   inferredIdentity = null,
   fixedIdentity = null,
-  collapsible = false,
-  defaultExpanded = true,
 }: PicContactDirectoryProps) {
-  const [expanded, setExpanded] = useState(defaultExpanded);
+  const [isOpen, setIsOpen] = useState(false);
+  const [dismissedBannerKey, setDismissedBannerKey] = useState<string | null>(
+    null
+  );
+
   const [pics, setPics] = useState<PublicPicDirectoryProfile[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const [searchQuery, setSearchQuery] = useState("");
-  const [regionFilter, setRegionFilter] = useState("ALL");
+  const [quickAcQuery, setQuickAcQuery] = useState("");
   const [expandedBranchesPicIds, setExpandedBranchesPicIds] = useState<
     Record<string, boolean>
   >({});
   const [copiedPhoneId, setCopiedPhoneId] = useState<string | null>(null);
 
-  const [savedSender, setSavedSender] = useState<Partial<AcAmSenderIdentity> | null>(
-    null
+  const [savedSender, setSavedSender] =
+    useState<Partial<AcAmSenderIdentity> | null>(null);
+  const [draftSender, setDraftSender] = useState<Partial<AcAmSenderIdentity>>(
+    {}
   );
-  const [draftSender, setDraftSender] = useState<Partial<AcAmSenderIdentity>>({});
-  const [showSenderEditor, setShowSenderEditor] = useState(false);
 
-  // Modal state when identity is incomplete or user clicks "Edit Pesan"
-  const [modalTargetPic, setModalTargetPic] =
+  // Inline compact WA confirmation step inside the floating card when identity is incomplete
+  const [confirmTargetPic, setConfirmTargetPic] =
     useState<PublicPicDirectoryProfile | null>(null);
-  const [modalForm, setModalForm] = useState<AcAmSenderIdentity>({
+  const [confirmForm, setConfirmForm] = useState<AcAmSenderIdentity>({
     role: "AC",
     supervisorName: "",
     cabang: "",
     region: "",
   });
-  const [modalCustomMessage, setModalCustomMessage] = useState("");
-  const [modalError, setModalError] = useState<string | null>(null);
+  const [confirmMsg, setConfirmMsg] = useState("");
+  const [confirmError, setConfirmError] = useState<string | null>(null);
 
-  // Hydrate cached sender identity once cleanly on client
+  const wrapperRef = useRef<HTMLDivElement | null>(null);
+
+  // Hydrate cached sender identity cleanly
   useEffect(() => {
     const id = setTimeout(() => {
       setSavedSender(readSavedSender());
     }, 0);
     return () => clearTimeout(id);
   }, []);
+
+  // Close popover on Escape or outside click
+  useEffect(() => {
+    if (!isOpen) return;
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape") {
+        if (confirmTargetPic) setConfirmTargetPic(null);
+        else setIsOpen(false);
+      }
+    }
+    function onMouseDown(e: MouseEvent) {
+      if (
+        wrapperRef.current &&
+        !wrapperRef.current.contains(e.target as Node)
+      ) {
+        setIsOpen(false);
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    document.addEventListener("mousedown", onMouseDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("mousedown", onMouseDown);
+    };
+  }, [isOpen, confirmTargetPic]);
 
   const fetchPics = useCallback(async (force = false) => {
     if (!force) {
@@ -198,11 +240,8 @@ export function PicContactDirectory({
       }
     }
 
-    if (force) {
-      setRefreshing(true);
-    } else {
-      setLoading(true);
-    }
+    if (force) setRefreshing(true);
+    else setLoading(true);
     setErrorMsg(null);
 
     try {
@@ -231,40 +270,39 @@ export function PicContactDirectory({
     return () => clearTimeout(id);
   }, [fetchPics]);
 
-  // Combine branch->region map from prop branches AND fetched PIC branch assignments
+  // Combined branch -> region lookup
   const branchRegionMap = useMemo(() => {
     const map = new Map<string, string>();
     for (const b of branches) {
-      const cab = b.cabang.trim().toUpperCase();
+      const key = normalizeBranchKey(b.cabang);
       const reg = b.region?.trim();
-      if (cab && reg && !map.has(cab)) {
-        map.set(cab, reg);
+      if (key && reg && !map.has(key)) {
+        map.set(key, reg);
       }
     }
     for (const pic of pics) {
       for (const b of pic.branches) {
-        const cab = b.cabang.trim().toUpperCase();
+        const key = normalizeBranchKey(b.cabang);
         const reg = b.region?.trim();
-        if (cab && reg && !map.has(cab)) {
-          map.set(cab, reg);
+        if (key && reg && !map.has(key)) {
+          map.set(key, reg);
         }
       }
     }
     return map;
   }, [branches, pics]);
 
-  // All branch options sorted alphabetically for dropdowns
   const allBranchOptions = useMemo(() => {
     const map = new Map<string, BranchLite>();
     for (const b of branches) {
-      const key = b.cabang.trim().toUpperCase();
+      const key = normalizeBranchKey(b.cabang);
       if (key && !map.has(key)) {
         map.set(key, { cabang: b.cabang.trim(), region: b.region });
       }
     }
     for (const pic of pics) {
       for (const b of pic.branches) {
-        const key = b.cabang.trim().toUpperCase();
+        const key = normalizeBranchKey(b.cabang);
         if (key && !map.has(key)) {
           map.set(key, { cabang: b.cabang.trim(), region: b.region });
         }
@@ -275,12 +313,13 @@ export function PicContactDirectory({
     );
   }, [branches, pics]);
 
+  // Resolve AC/AM identity (prioritizes fixedIdentity -> quickAcQuery/draft -> live inferredIdentity -> saved)
   const effectiveSender: AcAmSenderIdentity = useMemo(() => {
     if (fixedIdentity) {
       const cleanCabang = fixedIdentity.cabang.trim();
       const resolvedRegion =
         fixedIdentity.region.trim() ||
-        branchRegionMap.get(cleanCabang.toUpperCase()) ||
+        branchRegionMap.get(normalizeBranchKey(cleanCabang)) ||
         "";
       return {
         role: fixedIdentity.role,
@@ -290,26 +329,30 @@ export function PicContactDirectory({
       };
     }
 
-    const role: "AC" | "AM" =
-      draftSender.role ??
-      inferredIdentity?.role ??
-      savedSender?.role ??
-      "AC";
+    const inferredCabang = (
+      selectedCabang ||
+      inferredIdentity?.cabang ||
+      ""
+    ).trim();
+    const inferredName = (inferredIdentity?.supervisorName || "").trim();
 
-    const cabang =
-      (draftSender.cabang !== undefined
+    const role: "AC" | "AM" =
+      draftSender.role ?? inferredIdentity?.role ?? savedSender?.role ?? "AC";
+
+    const cabang = (
+      draftSender.cabang !== undefined
         ? draftSender.cabang
-        : selectedCabang || inferredIdentity?.cabang || savedSender?.cabang || ""
-      ).trim();
+        : inferredCabang || savedSender?.cabang || ""
+    ).trim();
 
     const supervisorName = (
       draftSender.supervisorName !== undefined
         ? draftSender.supervisorName
-        : inferredIdentity?.supervisorName || savedSender?.supervisorName || ""
+        : inferredName || savedSender?.supervisorName || ""
     ).trim();
 
     const mappedRegion = cabang
-      ? branchRegionMap.get(cabang.toUpperCase()) || ""
+      ? branchRegionMap.get(normalizeBranchKey(cabang)) || ""
       : "";
 
     const region = (
@@ -328,46 +371,61 @@ export function PicContactDirectory({
     branchRegionMap,
   ]);
 
+  const activeCabang =
+    effectiveSender.cabang && effectiveSender.cabang !== "-"
+      ? effectiveSender.cabang
+      : selectedCabang;
+
+  const activeRegion =
+    effectiveSender.region ||
+    (activeCabang
+      ? branchRegionMap.get(normalizeBranchKey(activeCabang)) || ""
+      : "");
+
   const isIdentityReady = Boolean(
     effectiveSender.supervisorName.trim() &&
-      effectiveSender.cabang.trim() &&
-      effectiveSender.cabang.trim() !== "-"
+      activeCabang.trim() &&
+      activeCabang.trim() !== "-"
   );
 
-  const regionOptions = useMemo(() => {
-    const set = new Set<string>();
-    for (const pic of pics) {
-      for (const r of pic.regions) {
-        const clean = r.trim();
-        if (clean) set.add(clean);
-      }
+  // Smart PIC Recommendations based on active Cabang (e.g., AC ABDUL MANAP -> DC LOMBOK -> PIC ANA)
+  const recommendedPics = useMemo(() => {
+    if (!activeCabang || activeCabang === "-") return [];
+    const exactBranch = pics.filter((pic) =>
+      pic.branches.some((b) => branchMatches(b.cabang, activeCabang))
+    );
+    if (exactBranch.length > 0) return exactBranch;
+
+    if (activeRegion) {
+      return pics.filter((pic) =>
+        pic.regions.some(
+          (r) => r.trim().toUpperCase() === activeRegion.trim().toUpperCase()
+        )
+      );
     }
-    return Array.from(set).sort((a, b) => a.localeCompare(b));
-  }, [pics]);
+    return [];
+  }, [pics, activeCabang, activeRegion]);
 
-  const activeCabangUpper = useMemo(() => {
-    const cab = (effectiveSender.cabang || selectedCabang || "").trim().toUpperCase();
-    return cab && cab !== "-" ? cab : "";
-  }, [effectiveSender.cabang, selectedCabang]);
+  const recommendedIdSet = useMemo(
+    () => new Set(recommendedPics.map((p) => p.id)),
+    [recommendedPics]
+  );
 
-  const activeRegionUpper = useMemo(() => {
-    const reg =
-      effectiveSender.region.trim() ||
-      (activeCabangUpper ? branchRegionMap.get(activeCabangUpper) || "" : "");
-    return reg.toUpperCase();
-  }, [effectiveSender.region, activeCabangUpper, branchRegionMap]);
+  const primaryRecommendation = recommendedPics[0] ?? null;
+  const bannerKey = primaryRecommendation
+    ? `${primaryRecommendation.id}:${normalizeBranchKey(activeCabang)}:${effectiveSender.supervisorName}`
+    : null;
+  const showFloatingRecBubble =
+    !isOpen &&
+    Boolean(primaryRecommendation) &&
+    Boolean(activeCabang) &&
+    dismissedBannerKey !== bannerKey;
 
-  const filteredPics = useMemo(() => {
+  // Filtered & sorted list of other PICs
+  const filteredOtherPics = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-
     const list = pics.filter((pic) => {
-      if (regionFilter !== "ALL") {
-        const hasRegion = pic.regions.some(
-          (r) => r.trim().toUpperCase() === regionFilter.toUpperCase()
-        );
-        if (!hasRegion) return false;
-      }
-
+      if (!q && recommendedIdSet.has(pic.id)) return false;
       if (!q) return true;
       const haystack = [
         pic.nama,
@@ -375,64 +433,35 @@ export function PicContactDirectory({
         pic.no_kantor || "",
         pic.jam_shift || "",
         ...pic.regions,
-        ...pic.branches.map((b) => `${b.cabang} ${b.region || ""} ${b.koordinator || ""}`),
+        ...pic.branches.map((b) => `${b.cabang} ${b.region || ""}`),
       ]
         .join(" ")
         .toLowerCase();
-
       return haystack.includes(q);
     });
 
-    // Prioritize PIC handling active cabang/region first, then alphabetical
     return [...list].sort((a, b) => {
-      const aBranchMatch = activeCabangUpper
-        ? a.branches.some((br) => br.cabang.trim().toUpperCase() === activeCabangUpper)
-        : false;
-      const bBranchMatch = activeCabangUpper
-        ? b.branches.some((br) => br.cabang.trim().toUpperCase() === activeCabangUpper)
-        : false;
-      if (aBranchMatch !== bBranchMatch) return aBranchMatch ? -1 : 1;
-
-      const aRegionMatch = activeRegionUpper
-        ? a.regions.some((r) => r.trim().toUpperCase() === activeRegionUpper)
-        : false;
-      const bRegionMatch = activeRegionUpper
-        ? b.regions.some((r) => r.trim().toUpperCase() === activeRegionUpper)
-        : false;
-      if (aRegionMatch !== bRegionMatch) return aRegionMatch ? -1 : 1;
-
-      const aHasWa = Boolean(formatPhoneToWaNumber(a.no_kantor));
-      const bHasWa = Boolean(formatPhoneToWaNumber(b.no_kantor));
-      if (aHasWa !== bHasWa) return aHasWa ? -1 : 1;
-
+      const aRec = recommendedIdSet.has(a.id);
+      const bRec = recommendedIdSet.has(b.id);
+      if (aRec !== bRec) return aRec ? -1 : 1;
       return (a.nama_panggilan || a.nama).localeCompare(
         b.nama_panggilan || b.nama
       );
     });
-  }, [pics, regionFilter, searchQuery, activeCabangUpper, activeRegionUpper]);
+  }, [pics, searchQuery, recommendedIdSet]);
 
-  const supervisorSuggestions = useMemo(() => {
-    const cabangTarget = (modalTargetPic ? modalForm.cabang : effectiveSender.cabang)
-      .trim()
-      .toUpperCase();
-    const filtered = cabangTarget
-      ? supervisors.filter(
-          (s) => s.cabang.trim().toUpperCase() === cabangTarget
-        )
-      : supervisors;
-
-    // Deduplicate by role+nama
-    const seen = new Set<string>();
-    const out: SupervisorLite[] = [];
-    for (const s of filtered) {
-      const key = `${s.role}:${s.nama.toUpperCase()}`;
-      if (!seen.has(key)) {
-        seen.add(key);
-        out.push(s);
-      }
-    }
-    return out.slice(0, 60);
-  }, [supervisors, modalTargetPic, modalForm.cabang, effectiveSender.cabang]);
+  // Quick AC/AM lookup matches inside popover
+  const quickAcMatches = useMemo(() => {
+    const q = quickAcQuery.trim().toLowerCase();
+    if (!q || fixedIdentity) return [];
+    return supervisors
+      .filter(
+        (s) =>
+          s.nama.toLowerCase().includes(q) ||
+          s.cabang.toLowerCase().includes(q)
+      )
+      .slice(0, 5);
+  }, [quickAcQuery, supervisors, fixedIdentity]);
 
   const handleCopyPhone = (picId: string, phone: string) => {
     if (typeof navigator !== "undefined" && navigator.clipboard) {
@@ -440,725 +469,353 @@ export function PicContactDirectory({
       setCopiedPhoneId(picId);
       setTimeout(() => {
         setCopiedPhoneId((prev) => (prev === picId ? null : prev));
-      }, 1600);
+      }, 1500);
     }
   };
 
-  const openModalForPic = (pic: PublicPicDirectoryProfile) => {
+  const openConfirmForPic = (pic: PublicPicDirectoryProfile) => {
     const initial: AcAmSenderIdentity = {
       role: effectiveSender.role,
       supervisorName: effectiveSender.supervisorName,
       cabang:
-        effectiveSender.cabang && effectiveSender.cabang !== "-"
-          ? effectiveSender.cabang
+        activeCabang && activeCabang !== "-"
+          ? activeCabang
           : pic.branches[0]?.cabang || "",
       region:
-        effectiveSender.region ||
-        (effectiveSender.cabang
-          ? branchRegionMap.get(effectiveSender.cabang.toUpperCase()) || ""
+        activeRegion ||
+        (activeCabang
+          ? branchRegionMap.get(normalizeBranchKey(activeCabang)) || ""
           : pic.branches[0]?.region || ""),
     };
-    setModalTargetPic(pic);
-    setModalForm(initial);
-    setModalCustomMessage(buildWaTemplateMessage(pic, initial));
-    setModalError(null);
+    setConfirmTargetPic(pic);
+    setConfirmForm(initial);
+    setConfirmMsg(buildWaTemplateMessage(pic, initial));
+    setConfirmError(null);
   };
 
   const handleClickWhatsApp = (
     pic: PublicPicDirectoryProfile,
-    forceOpenModal = false
+    forceEdit = false
   ) => {
     const waDigits = formatPhoneToWaNumber(pic.no_kantor);
     if (!waDigits) return;
 
-    if (!forceOpenModal && isIdentityReady) {
-      if (!fixedIdentity) {
-        writeSavedSender(effectiveSender);
-      }
-      const message = buildWaTemplateMessage(pic, effectiveSender);
-      const url = buildWhatsAppUrl(waDigits, message);
+    if (!forceEdit && isIdentityReady) {
+      const cleanSender: AcAmSenderIdentity = {
+        role: effectiveSender.role,
+        supervisorName: effectiveSender.supervisorName,
+        cabang: activeCabang,
+        region: activeRegion,
+      };
+      if (!fixedIdentity) writeSavedSender(cleanSender);
+      const url = buildWhatsAppUrl(
+        waDigits,
+        buildWaTemplateMessage(pic, cleanSender)
+      );
       window.open(url, "_blank", "noopener,noreferrer");
       return;
     }
 
-    openModalForPic(pic);
+    openConfirmForPic(pic);
   };
 
-  const updateModalFormField = (patch: Partial<AcAmSenderIdentity>) => {
-    setModalForm((prev) => {
+  const updateConfirmField = (patch: Partial<AcAmSenderIdentity>) => {
+    setConfirmForm((prev) => {
       const next: AcAmSenderIdentity = { ...prev, ...patch };
       if (patch.cabang !== undefined && patch.region === undefined) {
         next.region =
-          branchRegionMap.get(patch.cabang.trim().toUpperCase()) || prev.region;
+          branchRegionMap.get(normalizeBranchKey(patch.cabang)) || prev.region;
       }
-      if (modalTargetPic) {
-        setModalCustomMessage(buildWaTemplateMessage(modalTargetPic, next));
+      if (confirmTargetPic) {
+        setConfirmMsg(buildWaTemplateMessage(confirmTargetPic, next));
       }
       return next;
     });
-    setModalError(null);
+    setConfirmError(null);
   };
 
-  const handleConfirmModalWhatsApp = () => {
-    if (!modalTargetPic) return;
-    const waDigits = formatPhoneToWaNumber(modalTargetPic.no_kantor);
+  const handleSubmitConfirmWa = () => {
+    if (!confirmTargetPic) return;
+    const waDigits = formatPhoneToWaNumber(confirmTargetPic.no_kantor);
     if (!waDigits) {
-      setModalError("Nomor WhatsApp PIC belum tersedia.");
+      setConfirmError("Nomor WA PIC belum tersedia.");
       return;
     }
-
-    const cleanName = modalForm.supervisorName.trim();
-    const cleanCabang = modalForm.cabang.trim();
+    const cleanName = confirmForm.supervisorName.trim();
+    const cleanCabang = confirmForm.cabang.trim();
     if (!cleanName || !cleanCabang) {
-      setModalError("Mohon isi Nama AC/AM dan pilih Cabang Anda terlebih dahulu.");
+      setConfirmError("Isi Nama AC/AM dan pilih Cabang dulu ya.");
       return;
     }
-
     const cleanSender: AcAmSenderIdentity = {
-      role: modalForm.role,
+      role: confirmForm.role,
       supervisorName: cleanName.toUpperCase(),
       cabang: cleanCabang.toUpperCase(),
       region:
-        modalForm.region.trim().toUpperCase() ||
-        branchRegionMap.get(cleanCabang.toUpperCase()) ||
+        confirmForm.region.trim().toUpperCase() ||
+        branchRegionMap.get(normalizeBranchKey(cleanCabang)) ||
         "",
     };
-
     if (!fixedIdentity) {
       writeSavedSender(cleanSender);
       setSavedSender(cleanSender);
       setDraftSender(cleanSender);
     }
-
     const text =
-      modalCustomMessage.trim() ||
-      buildWaTemplateMessage(modalTargetPic, cleanSender);
-    const url = buildWhatsAppUrl(waDigits, text);
-    window.open(url, "_blank", "noopener,noreferrer");
-    setModalTargetPic(null);
+      confirmMsg.trim() || buildWaTemplateMessage(confirmTargetPic, cleanSender);
+    window.open(buildWhatsAppUrl(waDigits, text), "_blank", "noopener,noreferrer");
+    setConfirmTargetPic(null);
   };
 
-  const toggleExpandBranches = (picId: string) => {
-    setExpandedBranchesPicIds((prev) => ({
-      ...prev,
-      [picId]: !prev[picId],
-    }));
+  const handleSelectQuickSupervisor = (sup: SupervisorLite) => {
+    const reg = branchRegionMap.get(normalizeBranchKey(sup.cabang)) || "";
+    const next: AcAmSenderIdentity = {
+      role: sup.role,
+      supervisorName: sup.nama,
+      cabang: sup.cabang,
+      region: reg,
+    };
+    setDraftSender(next);
+    setSavedSender(next);
+    writeSavedSender(next);
+    setQuickAcQuery("");
+  };
+
+  const renderCompactPicCard = (
+    pic: PublicPicDirectoryProfile,
+    isRecommended: boolean
+  ) => {
+    const displayName = (pic.nama_panggilan || pic.nama).trim();
+    const waDigits = formatPhoneToWaNumber(pic.no_kantor);
+    const isExpanded = Boolean(expandedBranchesPicIds[pic.id]);
+    const maxBranches = 4;
+    const visibleBranches = isExpanded
+      ? pic.branches
+      : pic.branches.slice(0, maxBranches);
+    const remainingCount = pic.branches.length - visibleBranches.length;
+
+    return (
+      <div
+        key={pic.id}
+        className={`rounded-xl border p-2.5 transition ${
+          isRecommended
+            ? "pic-rec-card border-emerald-400 bg-gradient-to-br from-emerald-50 via-white to-teal-50"
+            : "border-slate-200 bg-white hover:border-emerald-300"
+        }`}
+      >
+        {isRecommended && (
+          <div className="mb-1.5 flex items-center justify-between gap-1.5">
+            <span className="inline-flex items-center gap-1 rounded-full bg-emerald-600 px-2 py-0.5 text-[10px] font-extrabold text-white shadow-xs">
+              <Sparkles className="h-3 w-3 text-amber-200" />
+              REKOMENDASI PIC {activeCabang}
+            </span>
+          </div>
+        )}
+
+        {/* Row 1: Name + WA Action */}
+        <div className="flex items-start justify-between gap-2">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <p className="truncate text-xs font-extrabold text-slate-900">
+                {displayName}
+              </p>
+              {pic.regions.slice(0, 2).map((reg) => (
+                <span
+                  key={reg}
+                  className="inline-flex items-center gap-0.5 rounded bg-sky-100 px-1.5 py-0.5 text-[10px] font-bold text-sky-900"
+                >
+                  <MapPin className="h-2.5 w-2.5" />
+                  {reg}
+                </span>
+              ))}
+            </div>
+
+            {/* Row 2: Phone */}
+            <div className="mt-1 flex items-center gap-1.5 text-[11px] text-slate-600">
+              <Phone className="h-3 w-3 shrink-0 text-emerald-600" />
+              <span className="truncate font-mono font-bold text-slate-800">
+                {pic.no_kantor?.trim() || "Nomor belum diisi"}
+              </span>
+              {pic.no_kantor?.trim() && (
+                <button
+                  type="button"
+                  onClick={() => handleCopyPhone(pic.id, pic.no_kantor!.trim())}
+                  className="rounded p-0.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                  title="Salin nomor"
+                >
+                  {copiedPhoneId === pic.id ? (
+                    <Check className="h-3 w-3 text-emerald-600" />
+                  ) : (
+                    <Copy className="h-3 w-3" />
+                  )}
+                </button>
+              )}
+            </div>
+          </div>
+
+          <button
+            type="button"
+            disabled={!waDigits}
+            onClick={() => handleClickWhatsApp(pic, false)}
+            className={`inline-flex shrink-0 items-center gap-1 rounded-lg px-2.5 py-1.5 text-[11px] font-extrabold text-white shadow-xs transition active:scale-95 disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-400 ${
+              isRecommended
+                ? "bg-emerald-600 hover:bg-emerald-700"
+                : "bg-[#107C41] hover:bg-emerald-800"
+            }`}
+            title={
+              waDigits
+                ? `Chat WhatsApp ke ${displayName}`
+                : "Nomor WA belum tersedia"
+            }
+          >
+            <MessageCircle className="h-3.5 w-3.5" />
+            <span>WA</span>
+          </button>
+        </div>
+
+        {/* Row 3: Branches handled */}
+        <div className="mt-2 border-t border-slate-100 pt-1.5">
+          <div className="flex flex-wrap items-center gap-1">
+            <Building2 className="h-3 w-3 shrink-0 text-amber-600" />
+            {pic.branches.length > 0 ? (
+              <>
+                {visibleBranches.map((br) => {
+                  const isMatch = branchMatches(br.cabang, activeCabang);
+                  return (
+                    <span
+                      key={`${br.cabang}-${br.region || ""}`}
+                      className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                        isMatch
+                          ? "bg-emerald-600 text-white"
+                          : "bg-slate-100 text-slate-700"
+                      }`}
+                    >
+                      {br.cabang}
+                    </span>
+                  );
+                })}
+                {remainingCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setExpandedBranchesPicIds((prev) => ({
+                        ...prev,
+                        [pic.id]: true,
+                      }))
+                    }
+                    className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-bold text-slate-500 hover:bg-slate-200"
+                  >
+                    +{remainingCount}
+                  </button>
+                )}
+                {isExpanded && pic.branches.length > maxBranches && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setExpandedBranchesPicIds((prev) => ({
+                        ...prev,
+                        [pic.id]: false,
+                      }))
+                    }
+                    className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-bold text-slate-500 hover:bg-slate-200"
+                  >
+                    Ringkas
+                  </button>
+                )}
+              </>
+            ) : (
+              <span className="text-[10px] italic text-slate-400">
+                Belum ada cabang terdaftar
+              </span>
+            )}
+          </div>
+        </div>
+      </div>
+    );
   };
 
   return (
-    <section
-      id="pic-contact-directory"
-      className="rounded-2xl border border-emerald-200/90 bg-white shadow-sm overflow-hidden"
+    <div
+      ref={wrapperRef}
+      className="fixed right-4 bottom-4 z-40 flex flex-col items-end gap-2 sm:right-5 sm:bottom-5"
     >
-      {/* Header Section */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-emerald-100 bg-gradient-to-r from-emerald-50/90 via-teal-50/70 to-white px-4 py-3.5 sm:px-5">
-        <div className="flex items-start gap-3">
-          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-600 text-white shadow-sm">
-            <MessageCircle className="h-5 w-5" />
-          </div>
-          <div>
-            <div className="flex flex-wrap items-center gap-2">
-              <h2 className="text-sm font-bold text-slate-900 sm:text-base">
-                Kontak PIC HO (WhatsApp Langsung)
-              </h2>
-              <span className="rounded-full border border-emerald-200 bg-emerald-100/80 px-2 py-0.5 text-[11px] font-semibold text-emerald-800">
-                {pics.length} PIC Aktif
-              </span>
-            </div>
-            <p className="mt-0.5 text-xs text-slate-600">
-              Informasi Nomor PIC, Region, dan daftar Cabang yang dipegang agar
-              AC/AM mudah menghubungi PIC via WhatsApp dengan format chat otomatis.
-            </p>
-          </div>
-        </div>
-
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => void fetchPics(true)}
-            disabled={refreshing}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-50 disabled:opacity-50"
-            title="Muat ulang profil kontak PIC terbaru"
-          >
-            <RefreshCw
-              className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`}
-            />
-            <span className="hidden sm:inline">Refresh</span>
-          </button>
-
-          {collapsible && (
-            <button
-              type="button"
-              onClick={() => setExpanded((prev) => !prev)}
-              className="inline-flex items-center gap-1 rounded-xl border border-emerald-200 bg-white px-3 py-1.5 text-xs font-semibold text-emerald-700 hover:bg-emerald-50"
-            >
-              {expanded ? (
-                <>
-                  Tutup <ChevronUp className="h-3.5 w-3.5" />
-                </>
-              ) : (
-                <>
-                  Lihat Kontak PIC <ChevronDown className="h-3.5 w-3.5" />
-                </>
-              )}
-            </button>
-          )}
-        </div>
-      </div>
-
-      {(!collapsible || expanded) && (
-        <div className="space-y-4 p-4 sm:p-5">
-          {/* Sender Identity Strip for WA Template */}
-          <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2 text-xs text-slate-700">
-                <UserCheck className="h-4 w-4 shrink-0 text-emerald-600" />
-                {isIdentityReady ? (
-                  <span>
-                    Template WA sebagai:{" "}
-                    <strong className="text-slate-900">
-                      {effectiveSender.role} {effectiveSender.supervisorName}
-                    </strong>{" "}
-                    •{" "}
-                    <span className="font-semibold text-emerald-700">
-                      {effectiveSender.region
-                        ? `${effectiveSender.region} — `
-                        : ""}
-                      Cabang {effectiveSender.cabang}
-                    </span>
-                  </span>
-                ) : (
-                  <span className="text-slate-600">
-                    Isi identitas Anda (<strong>Role AC/AM, Nama, Cabang</strong>)
-                    atau klik langsung <strong>Chat WhatsApp</strong> untuk mengisi
-                    sebelum chat terkirim.
-                  </span>
-                )}
+      {/* Compact Floating Popover Card */}
+      {isOpen && (
+        <div className="pic-popover-enter flex max-h-[76vh] w-[min(calc(100vw-2rem),372px)] flex-col overflow-hidden rounded-2xl border border-emerald-200 bg-white shadow-2xl shadow-emerald-950/20">
+          {/* Compact Header */}
+          <div className="flex shrink-0 items-center justify-between gap-2 bg-gradient-to-r from-[#107C41] to-emerald-600 px-3.5 py-2.5 text-white">
+            <div className="flex items-center gap-2">
+              <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-white/15">
+                <Headphones className="h-4 w-4" />
               </div>
-
-              {!fixedIdentity && (
-                <button
-                  type="button"
-                  onClick={() => setShowSenderEditor((v) => !v)}
-                  className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-100"
-                >
-                  {showSenderEditor
-                    ? "Sembunyikan Identitas"
-                    : isIdentityReady
-                    ? "Ubah Pengirim"
-                    : "Atur Identitas Saya"}
-                </button>
-              )}
+              <div>
+                <h3 className="text-xs font-extrabold leading-tight">
+                  Kontak PIC HO
+                </h3>
+                <p className="text-[10px] text-emerald-100">
+                  {pics.length} PIC aktif • klik WA langsung chat
+                </p>
+              </div>
             </div>
 
-            {!fixedIdentity && showSenderEditor && (
-              <div className="mt-3 grid grid-cols-1 gap-2 border-t border-slate-200 pt-3 sm:grid-cols-12">
-                <div className="sm:col-span-2">
-                  <label className="mb-1 block text-[10px] font-semibold uppercase tracking-wide text-slate-500">
-                    Jabatan
-                  </label>
-                  <div className="grid grid-cols-2 rounded-lg border border-slate-200 bg-white p-0.5">
-                    {(["AC", "AM"] as const).map((r) => (
-                      <button
-                        key={r}
-                        type="button"
-                        onClick={() =>
-                          setDraftSender((p) => ({ ...p, role: r }))
-                        }
-                        className={`rounded-md py-1 text-xs font-bold transition ${
-                          effectiveSender.role === r
-                            ? "bg-emerald-600 text-white"
-                            : "text-slate-600 hover:bg-slate-100"
-                        }`}
-                      >
-                        {r}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="sm:col-span-4">
-                  <label className="mb-1 block text-[10px] font-semibold uppercase tracking-wide text-slate-500">
-                    Cabang Anda
-                  </label>
-                  <select
-                    value={effectiveSender.cabang}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      setDraftSender((p) => ({
-                        ...p,
-                        cabang: val,
-                        region: val
-                          ? branchRegionMap.get(val.toUpperCase()) || ""
-                          : "",
-                      }));
-                    }}
-                    className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-800 outline-none focus:border-emerald-500"
-                  >
-                    <option value="">-- Pilih Cabang --</option>
-                    {allBranchOptions.map((b) => (
-                      <option key={b.cabang} value={b.cabang}>
-                        {b.cabang}
-                        {b.region ? ` (${b.region})` : ""}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div className="sm:col-span-4">
-                  <label className="mb-1 block text-[10px] font-semibold uppercase tracking-wide text-slate-500">
-                    Nama AC / AM Anda
-                  </label>
-                  <input
-                    type="text"
-                    list="pic-dir-supervisor-suggestions"
-                    value={effectiveSender.supervisorName}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      const matched = supervisors.find(
-                        (s) => s.nama.toUpperCase() === val.trim().toUpperCase()
-                      );
-                      setDraftSender((p) => ({
-                        ...p,
-                        supervisorName: val,
-                        ...(matched
-                          ? {
-                              role: matched.role,
-                              cabang: matched.cabang,
-                              region:
-                                branchRegionMap.get(
-                                  matched.cabang.toUpperCase()
-                                ) || "",
-                            }
-                          : {}),
-                      }));
-                    }}
-                    placeholder="Ketik / pilih nama Anda..."
-                    className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-800 outline-none focus:border-emerald-500"
-                  />
-                  <datalist id="pic-dir-supervisor-suggestions">
-                    {supervisorSuggestions.map((s) => (
-                      <option
-                        key={`${s.role}-${s.cabang}-${s.nama}`}
-                        value={s.nama}
-                      >
-                        {s.role} • {s.cabang}
-                      </option>
-                    ))}
-                  </datalist>
-                </div>
-
-                <div className="sm:col-span-2">
-                  <label className="mb-1 block text-[10px] font-semibold uppercase tracking-wide text-slate-500">
-                    Region
-                  </label>
-                  <input
-                    type="text"
-                    value={effectiveSender.region}
-                    onChange={(e) =>
-                      setDraftSender((p) => ({ ...p, region: e.target.value }))
-                    }
-                    placeholder="Otomatis"
-                    className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-800 outline-none focus:border-emerald-500"
-                  />
-                </div>
-              </div>
-            )}
-          </div>
-
-          {/* Search & Region Filter */}
-          <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
-            <div className="relative flex-1">
-              <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Cari nama PIC, nomor WA, region, atau nama cabang (contoh: MEDAN / REGION 5)..."
-                className="w-full rounded-xl border border-slate-200 bg-slate-50/70 py-2 pl-9 pr-8 text-xs font-medium text-slate-800 placeholder:text-slate-400 focus:border-emerald-500 focus:bg-white focus:outline-none sm:text-sm"
-              />
-              {searchQuery && (
-                <button
-                  type="button"
-                  onClick={() => setSearchQuery("")}
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              )}
-            </div>
-
-            {regionOptions.length > 0 && (
-              <div className="flex flex-wrap items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => setRegionFilter("ALL")}
-                  className={`rounded-lg px-2.5 py-1.5 text-[11px] font-semibold transition ${
-                    regionFilter === "ALL"
-                      ? "bg-slate-900 text-white"
-                      : "border border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
-                  }`}
-                >
-                  Semua Region
-                </button>
-                {regionOptions.map((reg) => (
-                  <button
-                    key={reg}
-                    type="button"
-                    onClick={() => setRegionFilter(reg)}
-                    className={`rounded-lg px-2.5 py-1.5 text-[11px] font-semibold transition ${
-                      regionFilter === reg
-                        ? "bg-emerald-600 text-white"
-                        : "border border-slate-200 bg-white text-slate-600 hover:bg-emerald-50 hover:text-emerald-700"
-                    }`}
-                  >
-                    {reg}
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
-
-          {/* Content States */}
-          {loading ? (
-            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-              {[1, 2, 3, 4].map((n) => (
-                <div
-                  key={n}
-                  className="h-44 animate-pulse rounded-2xl border border-slate-100 bg-slate-100/70 p-4"
-                />
-              ))}
-            </div>
-          ) : errorMsg ? (
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-700">
-              <div className="flex items-center gap-2">
-                <AlertCircle className="h-4 w-4 shrink-0" />
-                <span>{errorMsg}</span>
-              </div>
+            <div className="flex items-center gap-1">
               <button
                 type="button"
                 onClick={() => void fetchPics(true)}
-                className="rounded-lg bg-rose-600 px-3 py-1 font-semibold text-white hover:bg-rose-700"
+                disabled={refreshing}
+                aria-label="Muat ulang kontak PIC"
+                className="rounded-lg p-1.5 text-emerald-100 hover:bg-white/15 hover:text-white disabled:opacity-50"
               >
-                Coba Lagi
+                <RefreshCw
+                  className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`}
+                />
               </button>
-            </div>
-          ) : filteredPics.length === 0 ? (
-            <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50 px-4 py-8 text-center text-xs text-slate-500">
-              Tidak ada profil PIC yang cocok dengan pencarian{" "}
-              {searchQuery ? (
-                <strong className="text-slate-700">&ldquo;{searchQuery}&rdquo;</strong>
-              ) : (
-                "filter region tersebut"
-              )}
-              .
-            </div>
-          ) : (
-            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-              {filteredPics.map((pic) => {
-                const displayName = (pic.nama_panggilan || pic.nama).trim();
-                const fullName = pic.nama.trim();
-                const showSubFullName =
-                  pic.nama_panggilan &&
-                  pic.nama_panggilan.trim().toUpperCase() !==
-                    fullName.toUpperCase();
-
-                const waDigits = formatPhoneToWaNumber(pic.no_kantor);
-                const isBranchMatch = activeCabangUpper
-                  ? pic.branches.some(
-                      (b) => b.cabang.trim().toUpperCase() === activeCabangUpper
-                    )
-                  : false;
-                const isRegionMatch =
-                  !isBranchMatch && activeRegionUpper
-                    ? pic.regions.some(
-                        (r) => r.trim().toUpperCase() === activeRegionUpper
-                      )
-                    : false;
-
-                const isBranchesExpanded = Boolean(expandedBranchesPicIds[pic.id]);
-                const maxVisibleBranches = 6;
-                const visibleBranches = isBranchesExpanded
-                  ? pic.branches
-                  : pic.branches.slice(0, maxVisibleBranches);
-                const hiddenBranchCount =
-                  pic.branches.length - visibleBranches.length;
-
-                return (
-                  <article
-                    key={pic.id}
-                    className={`flex flex-col justify-between rounded-2xl border p-4 transition ${
-                      isBranchMatch
-                        ? "border-emerald-300 bg-emerald-50/40 ring-1 ring-emerald-200"
-                        : isRegionMatch
-                        ? "border-sky-200 bg-sky-50/25"
-                        : "border-slate-200 bg-white hover:border-emerald-200"
-                    }`}
-                  >
-                    <div className="space-y-3">
-                      {/* Top Row: Avatar + Name + Shift */}
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="flex items-start gap-3">
-                          <div
-                            className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-sm font-extrabold ${
-                              isBranchMatch
-                                ? "bg-emerald-600 text-white"
-                                : "bg-slate-800 text-white"
-                            }`}
-                          >
-                            {displayName.slice(0, 2).toUpperCase()}
-                          </div>
-                          <div>
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <h3 className="text-sm font-bold text-slate-900">
-                                {displayName}
-                              </h3>
-                              {isBranchMatch && (
-                                <span className="rounded-full bg-emerald-600 px-2 py-0.5 text-[10px] font-bold text-white">
-                                  PIC Cabang Anda
-                                </span>
-                              )}
-                              {isRegionMatch && (
-                                <span className="rounded-full bg-sky-600 px-2 py-0.5 text-[10px] font-bold text-white">
-                                  1 Region
-                                </span>
-                              )}
-                            </div>
-                            {showSubFullName && (
-                              <p className="text-[11px] font-medium text-slate-500">
-                                {fullName}
-                              </p>
-                            )}
-                            {pic.jam_shift && (
-                              <p className="mt-0.5 inline-flex items-center gap-1 text-[11px] font-medium text-slate-600">
-                                <Clock className="h-3 w-3 text-slate-400" />
-                                Shift: {pic.jam_shift}
-                              </p>
-                            )}
-                          </div>
-                        </div>
-                      </div>
-
-                      {/* Phone Box */}
-                      <div className="flex items-center justify-between gap-2 rounded-xl border border-slate-200/80 bg-slate-50 px-3 py-2">
-                        <div className="flex items-center gap-2 min-w-0">
-                          <Phone className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
-                          <div className="min-w-0">
-                            <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">
-                              Nomor PIC / WhatsApp Kantor
-                            </p>
-                            <p className="truncate font-mono text-xs font-bold text-slate-800">
-                              {pic.no_kantor?.trim() || "Belum diisi di Profil PIC"}
-                            </p>
-                          </div>
-                        </div>
-                        {pic.no_kantor?.trim() && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              handleCopyPhone(pic.id, pic.no_kantor!.trim())
-                            }
-                            className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-semibold text-slate-600 hover:bg-slate-100"
-                            title="Salin nomor telepon PIC"
-                          >
-                            {copiedPhoneId === pic.id ? (
-                              <>
-                                <Check className="h-3 w-3 text-emerald-600" />
-                                Disalin
-                              </>
-                            ) : (
-                              <>
-                                <Copy className="h-3 w-3" />
-                                Salin
-                              </>
-                            )}
-                          </button>
-                        )}
-                      </div>
-
-                      {/* Region & Branch Handling */}
-                      <div className="space-y-2 text-xs">
-                        <div>
-                          <div className="mb-1 flex items-center gap-1 text-[11px] font-semibold text-slate-500">
-                            <MapPin className="h-3.5 w-3.5 text-sky-600" />
-                            <span>Region yang Dipegang:</span>
-                          </div>
-                          {pic.regions.length > 0 ? (
-                            <div className="flex flex-wrap gap-1.5">
-                              {pic.regions.map((reg) => (
-                                <span
-                                  key={reg}
-                                  className={`rounded-md border px-2 py-0.5 text-[11px] font-bold ${
-                                    activeRegionUpper &&
-                                    reg.trim().toUpperCase() === activeRegionUpper
-                                      ? "border-sky-300 bg-sky-100 text-sky-900"
-                                      : "border-slate-200 bg-slate-100 text-slate-700"
-                                  }`}
-                                >
-                                  {reg}
-                                </span>
-                              ))}
-                            </div>
-                          ) : (
-                            <p className="text-[11px] italic text-slate-400">
-                              Belum ter-mapping ke region khusus
-                            </p>
-                          )}
-                        </div>
-
-                        <div>
-                          <div className="mb-1 flex items-center gap-1 text-[11px] font-semibold text-slate-500">
-                            <Building2 className="h-3.5 w-3.5 text-amber-600" />
-                            <span>
-                              Cabang Penanganan ({pic.branches.length}):
-                            </span>
-                          </div>
-                          {pic.branches.length > 0 ? (
-                            <div className="flex flex-wrap gap-1">
-                              {visibleBranches.map((br) => {
-                                const isCurrentBranch =
-                                  activeCabangUpper &&
-                                  br.cabang.trim().toUpperCase() ===
-                                    activeCabangUpper;
-                                return (
-                                  <span
-                                    key={`${br.cabang}-${br.region || ""}`}
-                                    title={
-                                      [
-                                        br.region ? `Region: ${br.region}` : null,
-                                        br.koordinator
-                                          ? `Korwil: ${br.koordinator}`
-                                          : null,
-                                      ]
-                                        .filter(Boolean)
-                                        .join(" • ") || undefined
-                                    }
-                                    className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold ${
-                                      isCurrentBranch
-                                        ? "border-emerald-300 bg-emerald-100 text-emerald-900"
-                                        : "border-amber-200/80 bg-amber-50/70 text-amber-900"
-                                    }`}
-                                  >
-                                    {br.cabang}
-                                  </span>
-                                );
-                              })}
-                              {hiddenBranchCount > 0 && (
-                                <button
-                                  type="button"
-                                  onClick={() => toggleExpandBranches(pic.id)}
-                                  className="rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-semibold text-slate-600 hover:bg-slate-100"
-                                >
-                                  +{hiddenBranchCount} cabang lainnya
-                                </button>
-                              )}
-                              {isBranchesExpanded &&
-                                pic.branches.length > maxVisibleBranches && (
-                                  <button
-                                    type="button"
-                                    onClick={() => toggleExpandBranches(pic.id)}
-                                    className="rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-semibold text-slate-600 hover:bg-slate-100"
-                                  >
-                                    Ringkas
-                                  </button>
-                                )}
-                            </div>
-                          ) : (
-                            <p className="text-[11px] italic text-slate-400">
-                              Belum ada cabang terdaftar di Master Cabang
-                            </p>
-                          )}
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* Action Bar */}
-                    <div className="mt-4 flex items-center gap-2 border-t border-slate-100 pt-3">
-                      <button
-                        type="button"
-                        disabled={!waDigits}
-                        onClick={() => handleClickWhatsApp(pic, false)}
-                        className="inline-flex flex-1 items-center justify-center gap-2 rounded-xl bg-emerald-600 px-3 py-2 text-xs font-bold text-white shadow-sm transition hover:bg-emerald-700 disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-400"
-                      >
-                        <MessageCircle className="h-4 w-4" />
-                        {waDigits ? "Chat WhatsApp PIC" : "Nomor WA Belum Ada"}
-                        {waDigits && <ExternalLink className="h-3.5 w-3.5 opacity-80" />}
-                      </button>
-
-                      {waDigits && (
-                        <button
-                          type="button"
-                          onClick={() => handleClickWhatsApp(pic, true)}
-                          className="rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-[11px] font-semibold text-slate-600 hover:bg-slate-50"
-                          title="Lihat atau edit template pesan WhatsApp sebelum membuka WA"
-                        >
-                          Template
-                        </button>
-                      )}
-                    </div>
-                  </article>
-                );
-              })}
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* Modal Identitas & Preview Template Chat WhatsApp */}
-      {modalTargetPic && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-xs"
-          onClick={() => setModalTargetPic(null)}
-        >
-          <div
-            className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white shadow-2xl overflow-hidden"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between border-b border-slate-100 bg-emerald-600 px-5 py-3.5 text-white">
-              <div className="flex items-center gap-2.5">
-                <MessageCircle className="h-5 w-5" />
-                <div>
-                  <h3 className="text-sm font-bold">
-                    Chat WhatsApp ke{" "}
-                    {modalTargetPic.nama_panggilan || modalTargetPic.nama}
-                  </h3>
-                  <p className="text-[11px] text-emerald-100">
-                    {modalTargetPic.no_kantor} •{" "}
-                    {modalTargetPic.regions.join(", ") || "PIC HO"}
-                  </p>
-                </div>
-              </div>
               <button
                 type="button"
-                onClick={() => setModalTargetPic(null)}
-                className="rounded-lg p-1 text-emerald-100 hover:bg-emerald-700 hover:text-white"
+                onClick={() => {
+                  setConfirmTargetPic(null);
+                  setIsOpen(false);
+                }}
+                aria-label="Tutup kontak PIC"
+                className="rounded-lg p-1.5 text-emerald-100 hover:bg-white/15 hover:text-white"
               >
-                <X className="h-5 w-5" />
+                <X className="h-4 w-4" />
               </button>
             </div>
+          </div>
 
-            <div className="space-y-3.5 p-5 text-xs">
-              <p className="rounded-lg bg-emerald-50 px-3 py-2 text-emerald-800">
-                Lengkapi identitas singkat Anda di bawah agar pesan WhatsApp
-                otomatis memperkenalkan{" "}
-                <strong>AC/AM siapa, Region, dan Cabang mana</strong>.
-              </p>
+          {/* Inline WA Identity Confirmation Step (only when user clicks WA without full identity) */}
+          {confirmTargetPic ? (
+            <div className="space-y-3 overflow-y-auto p-3.5 text-xs">
+              <div className="flex items-center justify-between">
+                <p className="font-extrabold text-slate-900">
+                  Chat WA ke{" "}
+                  {confirmTargetPic.nama_panggilan || confirmTargetPic.nama}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setConfirmTargetPic(null)}
+                  className="text-[11px] font-bold text-slate-500 hover:text-slate-800"
+                >
+                  Kembali
+                </button>
+              </div>
 
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="grid grid-cols-3 gap-2">
                 <div>
-                  <label className="mb-1 block font-semibold text-slate-700">
-                    Jabatan Anda
+                  <label className="mb-1 block text-[10px] font-bold text-slate-500">
+                    Jabatan
                   </label>
-                  <div className="grid grid-cols-2 rounded-xl border border-slate-200 bg-slate-50 p-1">
+                  <div className="grid grid-cols-2 rounded-lg border border-slate-200 bg-slate-50 p-0.5">
                     {(["AC", "AM"] as const).map((r) => (
                       <button
                         key={r}
                         type="button"
-                        onClick={() => updateModalFormField({ role: r })}
-                        className={`rounded-lg py-1.5 text-xs font-bold transition ${
-                          modalForm.role === r
-                            ? "bg-emerald-600 text-white shadow-xs"
-                            : "text-slate-600 hover:bg-white"
+                        onClick={() => updateConfirmField({ role: r })}
+                        className={`rounded py-1 text-[11px] font-extrabold ${
+                          confirmForm.role === r
+                            ? "bg-emerald-600 text-white"
+                            : "text-slate-600"
                         }`}
                       >
                         {r}
@@ -1167,117 +824,328 @@ export function PicContactDirectory({
                   </div>
                 </div>
 
-                <div>
-                  <label className="mb-1 block font-semibold text-slate-700">
-                    Cabang Anda
-                  </label>
-                  <select
-                    value={modalForm.cabang}
-                    onChange={(e) =>
-                      updateModalFormField({ cabang: e.target.value })
-                    }
-                    className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-800 outline-none focus:border-emerald-500"
-                  >
-                    <option value="">-- Pilih Cabang --</option>
-                    {allBranchOptions.map((b) => (
-                      <option key={b.cabang} value={b.cabang}>
-                        {b.cabang}
-                        {b.region ? ` (${b.region})` : ""}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div>
-                  <label className="mb-1 block font-semibold text-slate-700">
+                <div className="col-span-2">
+                  <label className="mb-1 block text-[10px] font-bold text-slate-500">
                     Nama AC / AM
                   </label>
                   <input
                     type="text"
-                    list="pic-modal-supervisor-suggestions"
-                    value={modalForm.supervisorName}
+                    value={confirmForm.supervisorName}
                     onChange={(e) => {
                       const val = e.target.value;
-                      const matched = supervisors.find(
+                      const match = supervisors.find(
                         (s) => s.nama.toUpperCase() === val.trim().toUpperCase()
                       );
-                      updateModalFormField({
+                      updateConfirmField({
                         supervisorName: val,
-                        ...(matched
-                          ? { role: matched.role, cabang: matched.cabang }
+                        ...(match
+                          ? { role: match.role, cabang: match.cabang }
                           : {}),
                       });
                     }}
-                    placeholder="Contoh: BUDI SANTOSO"
-                    className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-800 outline-none focus:border-emerald-500"
+                    placeholder="Contoh: ABDUL MANAP"
+                    className="w-full rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-semibold outline-none focus:border-emerald-500"
                   />
-                  <datalist id="pic-modal-supervisor-suggestions">
-                    {supervisorSuggestions.map((s) => (
-                      <option
-                        key={`${s.role}-${s.cabang}-${s.nama}`}
-                        value={s.nama}
-                      >
-                        {s.role} • {s.cabang}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="mb-1 block text-[10px] font-bold text-slate-500">
+                    Cabang Anda
+                  </label>
+                  <select
+                    value={confirmForm.cabang}
+                    onChange={(e) =>
+                      updateConfirmField({ cabang: e.target.value })
+                    }
+                    className="w-full rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs font-semibold outline-none focus:border-emerald-500"
+                  >
+                    <option value="">-- Pilih Cabang --</option>
+                    {allBranchOptions.map((b) => (
+                      <option key={b.cabang} value={b.cabang}>
+                        {b.cabang}
                       </option>
                     ))}
-                  </datalist>
+                  </select>
                 </div>
 
                 <div>
-                  <label className="mb-1 block font-semibold text-slate-700">
+                  <label className="mb-1 block text-[10px] font-bold text-slate-500">
                     Region
                   </label>
                   <input
                     type="text"
-                    value={modalForm.region}
+                    value={confirmForm.region}
                     onChange={(e) =>
-                      updateModalFormField({ region: e.target.value })
+                      updateConfirmField({ region: e.target.value })
                     }
-                    placeholder="Contoh: REGION 5"
-                    className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-800 outline-none focus:border-emerald-500"
+                    placeholder="Otomatis"
+                    className="w-full rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-semibold outline-none focus:border-emerald-500"
                   />
                 </div>
               </div>
 
               <div>
-                <label className="mb-1 block font-semibold text-slate-700">
-                  Template Pesan WhatsApp (bisa diedit)
+                <label className="mb-1 block text-[10px] font-bold text-slate-500">
+                  Template Pesan WA
                 </label>
                 <textarea
                   rows={3}
-                  value={modalCustomMessage}
-                  onChange={(e) => setModalCustomMessage(e.target.value)}
-                  className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-800 outline-none focus:border-emerald-500 focus:bg-white"
+                  value={confirmMsg}
+                  onChange={(e) => setConfirmMsg(e.target.value)}
+                  className="w-full rounded-lg border border-slate-200 bg-slate-50 p-2 text-[11px] text-slate-800 outline-none focus:border-emerald-500 focus:bg-white"
                 />
               </div>
 
-              {modalError && (
-                <p className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-medium text-rose-700">
-                  {modalError}
+              {confirmError && (
+                <p className="rounded-lg bg-rose-50 px-2.5 py-1.5 text-[11px] font-semibold text-rose-700">
+                  {confirmError}
                 </p>
               )}
-            </div>
 
-            <div className="flex items-center justify-end gap-2 border-t border-slate-100 bg-slate-50 px-5 py-3">
               <button
                 type="button"
-                onClick={() => setModalTargetPic(null)}
-                className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-100"
-              >
-                Batal
-              </button>
-              <button
-                type="button"
-                onClick={handleConfirmModalWhatsApp}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-bold text-white shadow-sm hover:bg-emerald-700"
+                onClick={handleSubmitConfirmWa}
+                className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-emerald-600 py-2 text-xs font-extrabold text-white hover:bg-emerald-700"
               >
                 <Send className="h-3.5 w-3.5" />
-                Buka WhatsApp Sekarang
+                <span>Buka WhatsApp Sekarang</span>
               </button>
             </div>
-          </div>
+          ) : (
+            <div className="flex flex-1 flex-col overflow-hidden">
+              {/* Compact Identity / Quick AC-AM Recommendation Detector */}
+              <div className="shrink-0 space-y-2 border-b border-slate-100 bg-slate-50/80 px-3 py-2.5">
+                {isIdentityReady ? (
+                  <div className="flex items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50/70 px-2.5 py-1.5 text-[11px]">
+                    <div className="flex min-w-0 items-center gap-1.5 text-emerald-950">
+                      <UserCheck className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
+                      <span className="truncate font-bold">
+                        {effectiveSender.role} {effectiveSender.supervisorName} •{" "}
+                        {activeCabang}
+                      </span>
+                    </div>
+                    {!fixedIdentity && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setDraftSender({
+                            role: "AC",
+                            supervisorName: "",
+                            cabang: "",
+                            region: "",
+                          })
+                        }
+                        className="shrink-0 text-[10px] font-bold text-emerald-700 underline hover:text-emerald-900"
+                      >
+                        Ganti
+                      </button>
+                    )}
+                  </div>
+                ) : (
+                  !fixedIdentity &&
+                  supervisors.length > 0 && (
+                    <div className="relative">
+                      <Sparkles className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-emerald-600" />
+                      <input
+                        type="text"
+                        value={quickAcQuery}
+                        onChange={(e) => setQuickAcQuery(e.target.value)}
+                        placeholder="Ketik nama AC/AM Anda (cth: ABDUL MANAP)..."
+                        className="w-full rounded-lg border border-emerald-200 bg-white py-1.5 pr-7 pl-8 text-[11px] font-semibold text-slate-800 placeholder:text-slate-400 focus:border-emerald-500 focus:outline-none"
+                      />
+                      {quickAcQuery && (
+                        <button
+                          type="button"
+                          onClick={() => setQuickAcQuery("")}
+                          className="absolute top-1/2 right-2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                      {quickAcMatches.length > 0 && (
+                        <div className="mt-1 max-h-36 space-y-1 overflow-y-auto rounded-lg border border-emerald-200 bg-white p-1 shadow-md">
+                          {quickAcMatches.map((sup) => (
+                            <button
+                              key={`${sup.role}:${sup.cabang}:${sup.nama}`}
+                              type="button"
+                              onClick={() => handleSelectQuickSupervisor(sup)}
+                              className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1 text-left text-[11px] hover:bg-emerald-50"
+                            >
+                              <span className="truncate font-bold text-slate-900">
+                                {sup.role} {sup.nama}
+                              </span>
+                              <span className="shrink-0 rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-bold text-emerald-800">
+                                {sup.cabang}
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )
+                )}
+
+                {/* Mini PIC Search */}
+                <div className="relative">
+                  <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Cari nama PIC, nomor, region, cabang..."
+                    className="w-full rounded-lg border border-slate-200 bg-white py-1.5 pr-7 pl-8 text-[11px] font-medium text-slate-800 placeholder:text-slate-400 focus:border-emerald-500 focus:outline-none"
+                  />
+                  {searchQuery && (
+                    <button
+                      type="button"
+                      onClick={() => setSearchQuery("")}
+                      className="absolute top-1/2 right-2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* Scrollable Compact PIC List */}
+              <div className="flex-1 space-y-2 overflow-y-auto bg-slate-50/40 p-3">
+                {loading ? (
+                  <div className="space-y-2">
+                    {[1, 2, 3].map((i) => (
+                      <div
+                        key={i}
+                        className="h-20 animate-pulse rounded-xl bg-slate-100"
+                      />
+                    ))}
+                  </div>
+                ) : errorMsg ? (
+                  <div className="flex items-center justify-between gap-2 rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs text-rose-700">
+                    <span className="flex items-center gap-1.5">
+                      <AlertCircle className="h-4 w-4 shrink-0" />
+                      {errorMsg}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void fetchPics(true)}
+                      className="rounded-lg bg-rose-600 px-2 py-1 text-[11px] font-bold text-white"
+                    >
+                      Ulangi
+                    </button>
+                  </div>
+                ) : (
+                  <>
+                    {/* Highlighted Smart Recommendation Section */}
+                    {!searchQuery && recommendedPics.length > 0 && (
+                      <div className="space-y-1.5">
+                        <p className="px-0.5 text-[10px] font-extrabold uppercase tracking-wide text-emerald-700">
+                          {effectiveSender.supervisorName
+                            ? `Rekomendasi untuk ${effectiveSender.role} ${effectiveSender.supervisorName} (${activeCabang})`
+                            : `Rekomendasi PIC untuk Cabang ${activeCabang}`}
+                        </p>
+                        {recommendedPics.map((pic) =>
+                          renderCompactPicCard(pic, true)
+                        )}
+                      </div>
+                    )}
+
+                    {/* All Other PICs */}
+                    {filteredOtherPics.length > 0 && (
+                      <div className="space-y-1.5">
+                        {!searchQuery && recommendedPics.length > 0 && (
+                          <p className="px-0.5 pt-1 text-[10px] font-extrabold uppercase tracking-wide text-slate-400">
+                            PIC HO Lainnya ({filteredOtherPics.length})
+                          </p>
+                        )}
+                        {filteredOtherPics.map((pic) =>
+                          renderCompactPicCard(
+                            pic,
+                            recommendedIdSet.has(pic.id)
+                          )
+                        )}
+                      </div>
+                    )}
+
+                    {recommendedPics.length === 0 &&
+                      filteredOtherPics.length === 0 && (
+                        <p className="py-6 text-center text-xs text-slate-400">
+                          Tidak ada PIC yang cocok dengan pencarian.
+                        </p>
+                      )}
+                  </>
+                )}
+              </div>
+            </div>
+          )}
         </div>
       )}
-    </section>
+
+      {/* Floating Smart Recommendation Mini-Bubble beside/above FAB */}
+      {showFloatingRecBubble && primaryRecommendation && (
+        <div className="pic-rec-pop pic-rec-card flex max-w-[270px] items-center gap-2 rounded-2xl border border-emerald-300 bg-white px-3 py-2 text-left shadow-xl">
+          <button
+            type="button"
+            onClick={() => setIsOpen(true)}
+            className="flex min-w-0 flex-1 items-center gap-2 text-left"
+          >
+            <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-emerald-100 text-emerald-700">
+              <Sparkles className="h-4 w-4" />
+            </div>
+            <div className="min-w-0">
+              <p className="truncate text-[10px] font-extrabold uppercase tracking-wide text-emerald-700">
+                Rekomendasi PIC {activeCabang}
+              </p>
+              <p className="truncate text-xs font-extrabold text-slate-900">
+                Hubungi{" "}
+                {primaryRecommendation.nama_panggilan ||
+                  primaryRecommendation.nama}
+              </p>
+            </div>
+          </button>
+          <button
+            type="button"
+            onClick={() => setDismissedBannerKey(bannerKey)}
+            aria-label="Tutup rekomendasi"
+            className="shrink-0 rounded-md p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* Compact Floating Action Button (FAB) */}
+      <button
+        type="button"
+        onClick={() => setIsOpen((v) => !v)}
+        aria-expanded={isOpen}
+        aria-label="Buka Kontak PIC HO"
+        title={
+          primaryRecommendation
+            ? `Kontak PIC HO • Rekomendasi: ${primaryRecommendation.nama_panggilan || primaryRecommendation.nama}`
+            : "Kontak PIC HO (WhatsApp)"
+        }
+        className="group relative inline-flex h-12 items-center gap-2 rounded-full bg-gradient-to-br from-[#107C41] to-emerald-600 px-3.5 text-white shadow-lg shadow-emerald-900/30 ring-2 ring-white transition hover:scale-105 hover:from-emerald-700 hover:to-emerald-600 active:scale-95"
+      >
+        {/* Subtle pulse ring when a smart recommendation is ready */}
+        {!isOpen && primaryRecommendation && (
+          <span className="pointer-events-none absolute -inset-1 rounded-full border-2 border-emerald-400 opacity-75 animate-ping" />
+        )}
+
+        <div className="relative flex items-center justify-center">
+          {isOpen ? (
+            <X className="h-5 w-5" />
+          ) : (
+            <Headphones className="h-5 w-5" />
+          )}
+          {!isOpen && primaryRecommendation && (
+            <span className="absolute -top-1.5 -right-1.5 flex h-3 w-3 items-center justify-center rounded-full bg-amber-400 ring-2 ring-emerald-700" />
+          )}
+        </div>
+        <span className="text-xs font-extrabold tracking-tight">
+          {isOpen ? "Tutup" : "PIC"}
+        </span>
+      </button>
+    </div>
   );
 }

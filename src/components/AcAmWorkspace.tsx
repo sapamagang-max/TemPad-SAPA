@@ -1046,20 +1046,15 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
         </div>
       </div>
 
-      <div className="mt-4">
-        <PicContactDirectory
-          selectedCabang={resolvedCabang}
-          fixedIdentity={{
-            role: session.role,
-            supervisorName: session.supervisor_name,
-            cabang: resolvedCabang,
-            region:
-              tickets.find((t) => t.region?.trim())?.region?.trim() ?? "",
-          }}
-          collapsible
-          defaultExpanded={false}
-        />
-      </div>
+      <PicContactDirectory
+        selectedCabang={resolvedCabang}
+        fixedIdentity={{
+          role: session.role,
+          supervisorName: session.supervisor_name,
+          cabang: resolvedCabang,
+          region: tickets.find((t) => t.region?.trim())?.region?.trim() ?? "",
+        }}
+      />
 
       {/* Drawer "Atur Kolom & Sel" — Tersimpan Otomatis di Perangkat */}
       {showLayoutPanel && (

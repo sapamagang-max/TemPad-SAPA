@@ -734,7 +734,7 @@ export function RoleEntrySelector() {
                 )}
               </div>
 
-              <div className="max-h-72 space-y-1.5 overflow-y-auto pr-0.5">
+              <div className="grid max-h-[440px] grid-cols-1 gap-2 overflow-y-auto pr-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
                 {storeResults.map((store) => {
                   const key = `TOKO:${store.kode_toko}`;
                   const isBusy = submittingKey === key;
@@ -915,7 +915,7 @@ export function RoleEntrySelector() {
                 </span>
               </div>
 
-              <div className="max-h-72 space-y-1.5 overflow-y-auto pr-0.5">
+              <div className="grid max-h-[440px] grid-cols-1 gap-2 overflow-y-auto pr-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
                 {displayedSupervisors.map((sup) => {
                   const key = `${sup.role}:${sup.cabang}:${sup.nama}`;
                   const isBusy = submittingKey === key;
@@ -983,56 +983,66 @@ export function RoleEntrySelector() {
             </div>
           )}
 
-          <div className="mt-6 border-t border-slate-100 pt-5">
-            <PicContactDirectory
-              branches={branches}
-              supervisors={allSupervisors}
-              selectedCabang={selectedCabang}
-              inferredIdentity={(() => {
-                if (displayedSupervisors.length === 1) {
-                  const onlySup = displayedSupervisors[0];
-                  const reg =
-                    branches.find(
-                      (b) =>
-                        b.cabang.toUpperCase() === onlySup.cabang.toUpperCase()
-                    )?.region ?? "";
-                  return {
-                    role: onlySup.role,
-                    supervisorName: onlySup.nama,
-                    cabang: onlySup.cabang,
-                    region: reg,
-                  };
-                }
-                const recentSup = recentList.find(
-                  (r) =>
-                    (r.type === "AC" || r.type === "AM") &&
-                    (!selectedCabang ||
-                      r.cabang?.toUpperCase() === selectedCabang.toUpperCase())
-                );
-                const resolvedCabang =
-                  selectedCabang || recentSup?.cabang || "";
-                const reg = resolvedCabang
-                  ? branches.find(
-                      (b) =>
-                        b.cabang.toUpperCase() === resolvedCabang.toUpperCase()
-                    )?.region ?? ""
-                  : "";
+          <PicContactDirectory
+            branches={branches}
+            supervisors={allSupervisors}
+            selectedCabang={selectedCabang}
+            inferredIdentity={(() => {
+              const uniqueCabangs = new Set(
+                displayedSupervisors.map((s) => s.cabang.trim().toUpperCase())
+              );
+              const activeSup =
+                displayedSupervisors.length === 1
+                  ? displayedSupervisors[0]
+                  : supervisorQuery.trim().length >= 3 &&
+                      displayedSupervisors.length > 0 &&
+                      uniqueCabangs.size === 1
+                    ? displayedSupervisors[0]
+                    : null;
+
+              if (activeSup) {
+                const reg =
+                  branches.find(
+                    (b) =>
+                      b.cabang.toUpperCase() === activeSup.cabang.toUpperCase()
+                  )?.region ?? "";
                 return {
-                  role:
-                    supervisorRoleFilter === "AM"
-                      ? "AM"
-                      : supervisorRoleFilter === "AC"
-                      ? "AC"
-                      : recentSup?.type === "AM"
-                      ? "AM"
-                      : "AC",
-                  supervisorName: recentSup?.supervisor_name || "",
-                  cabang: resolvedCabang,
+                  role: activeSup.role,
+                  supervisorName: activeSup.nama,
+                  cabang: activeSup.cabang,
                   region: reg,
                 };
-              })()}
-            />
-          </div>
+              }
+
+              const recentSup = recentList.find(
+                (r) =>
+                  (r.type === "AC" || r.type === "AM") &&
+                  (!selectedCabang ||
+                    r.cabang?.toUpperCase() === selectedCabang.toUpperCase())
+              );
+              const resolvedCabang =
+                selectedCabang || recentSup?.cabang || "";
+              const reg = resolvedCabang
+                ? branches.find(
+                    (b) =>
+                      b.cabang.toUpperCase() === resolvedCabang.toUpperCase()
+                  )?.region ?? ""
+                : "";
+              return {
+                role:
+                  supervisorRoleFilter === "AM"
+                    ? "AM"
+                    : supervisorRoleFilter === "AC"
+                    ? "AC"
+                    : recentSup?.type === "AM"
+                    ? "AM"
+                    : "AC",
+                supervisorName: recentSup?.supervisor_name || "",
+                cabang: resolvedCabang,
+                region: reg,
+              };
+            })()}
+          />
         </section>
       )}
 
