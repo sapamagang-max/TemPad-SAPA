@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::{extract::State, Json};
 use axum_extra::extract::cookie::CookieJar;
@@ -10,11 +11,40 @@ use crate::{
     auth::{require_ho_session, require_ho_super_admin},
     error::HoError,
     models::{
-        clean_opt_str, current_hour_wib, detect_tipe_from_store_name, today_date_wib,
-        today_string_wib,
+        clean_opt_str, current_hour_wib, detect_tipe_from_store_name, normalize_jam_sort_key,
+        today_date_wib, today_string_wib,
     },
     routes::{ho_schedule::derive_shift_code_from_jam, AppState},
 };
+
+/// Cache sekali deteksi apakah Migrasi 019 (1 baris per shipment per hari di `monitoring_tickets`)
+/// sudah aktif di Supabase. Sekali bernilai `true`, tidak perlu query Carry-Forward lagi!
+static SINGLE_ROW_SCHEMA_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+async fn is_single_row_schema_active(pool: &crate::db::DbPool) -> bool {
+    if SINGLE_ROW_SCHEMA_ACTIVE.load(Ordering::Relaxed) {
+        return true;
+    }
+    let exists: bool = sqlx::query_scalar(
+        r#"
+        SELECT EXISTS (
+          SELECT 1
+          FROM information_schema.columns
+          WHERE table_schema = 'public'
+            AND table_name = 'monitoring_tickets'
+            AND column_name = 'jam_history'
+        )
+        "#,
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap_or(false);
+
+    if exists {
+        SINGLE_ROW_SCHEMA_ACTIVE.store(true, Ordering::Relaxed);
+    }
+    exists
+}
 
 /// GET /api/upload/init — 100% dari RAM cache (`MasterCache` + `ScheduleCache`, 0 query DB saat hangat!)
 pub async fn upload_init(
@@ -134,6 +164,31 @@ struct ExistingCompareRow {
     pod_ac: Option<String>,
     apv_am: Option<String>,
     pic: Option<String>,
+    jam_history: Vec<String>,
+    last_jam: String,
+    status: String,
+    updated_by: Option<String>,
+    kendala: Option<String>,
+    grouping: Option<String>,
+    kondisi_motor: Option<String>,
+    gli: bool,
+}
+
+fn has_operational_progress(ex: &ExistingCompareRow) -> bool {
+    let st = ex.status.trim().to_lowercase();
+    (!st.is_empty() && st != "belum")
+        || !norm(ex.updated_by.as_deref()).is_empty()
+        || !norm(ex.kendala.as_deref()).is_empty()
+        || !norm(ex.grouping.as_deref()).is_empty()
+        || !norm(ex.kondisi_motor.as_deref()).is_empty()
+        || ex.gli
+}
+
+fn jam_already_recorded(ex: &ExistingCompareRow, incoming_jam: &str) -> bool {
+    let target_key = normalize_jam_sort_key(incoming_jam);
+    ex.jam_history
+        .iter()
+        .any(|j| normalize_jam_sort_key(j) == target_key)
 }
 
 fn norm(s: Option<&str>) -> &str {
@@ -312,7 +367,8 @@ pub async fn upload_tickets(
         }
     }
 
-    // 2. Cek baris existing di (tanggal, jam) dalam 1 query SQL Postgres ANY($3)
+    // 2. Cek baris existing pada tanggal hari ini (1 baris per shipment via monitoring_shipment_latest)
+    //    Bekerja optimal baik setelah Migrasi 019 (VIEW 1-to-1) maupun sebelum 019 (tabel snapshot 015).
     let unique_shipments: Vec<String> = payload_rows
         .iter()
         .map(|r| r.shipment.clone())
@@ -320,17 +376,23 @@ pub async fn upload_tickets(
         .into_iter()
         .collect();
 
+    let single_row_active = is_single_row_schema_active(&state.pool).await;
+    let incoming_jam_key = normalize_jam_sort_key(&jam);
+
     let existing_rows = sqlx::query_as::<_, ExistingCompareRow>(
         r#"
         SELECT tipe, shipment, kode_toko, nama_toko, cabang, region, nama_konsumen,
                payment, status_order_pusat, order_type, ship_date, ship_hour, sla,
-               nama_ac, no_ac, nama_am, no_am, pod_ac, apv_am, pic
-        FROM public.monitoring_tickets
-        WHERE tanggal = $1 AND jam = $2 AND shipment = ANY($3)
+               nama_ac, no_ac, nama_am, no_am, pod_ac, apv_am, pic,
+               COALESCE(jam_history, ARRAY[jam]) AS jam_history,
+               COALESCE(last_jam, jam) AS last_jam,
+               COALESCE(status, 'Belum') AS status,
+               updated_by, kendala, "grouping", kondisi_motor, COALESCE(gli, false) AS gli
+        FROM public.monitoring_shipment_latest
+        WHERE tanggal = $1 AND shipment = ANY($2)
         "#,
     )
     .bind(tanggal_date)
-    .bind(&jam)
     .bind(&unique_shipments)
     .fetch_all(&state.pool)
     .await
@@ -343,12 +405,32 @@ pub async fn upload_tickets(
 
     let mut to_upsert: Vec<&UpsertTicketPayload> = Vec::new();
     let mut unchanged_count = 0usize;
+    let mut preserved_ops_count = 0i64;
 
     for row in &payload_rows {
         let key = format!("{}::{}", row.tipe, row.shipment);
         match existing_map.get(&key) {
-            Some(ex) if !has_ticket_changes(ex, row) => unchanged_count += 1,
-            _ => to_upsert.push(row),
+            Some(ex) => {
+                let same_jam_already = jam_already_recorded(ex, &jam);
+                let newer_or_same_hour =
+                    incoming_jam_key >= normalize_jam_sort_key(&ex.last_jam);
+                let fields_changed = if newer_or_same_hour {
+                    has_ticket_changes(ex, row)
+                } else {
+                    // Backfill jam lebih lama tidak boleh menimpa SLA/status pusat yang lebih baru
+                    false
+                };
+
+                if same_jam_already && !fields_changed {
+                    unchanged_count += 1;
+                } else {
+                    if !same_jam_already && has_operational_progress(ex) {
+                        preserved_ops_count += 1;
+                    }
+                    to_upsert.push(row);
+                }
+            }
+            None => to_upsert.push(row),
         }
     }
 
@@ -371,8 +453,13 @@ pub async fn upload_tickets(
         updated_count = upd;
     }
 
-    // 3. Carry-Forward dalam SATU statement SQL (50x lebih cepat dibanding loop HTTP per shipment!)
-    let carried_forward_count: i64 = if !unique_shipments.is_empty() {
+    // 3. Carry-Forward:
+    //    - Setelah Migrasi 019 (single-row per shipment/hari), status operasional OTOMATIS tetap
+    //      menempel di baris yang sama -> 0 query Carry-Forward tambahan!
+    //    - Fallback legacy hanya berjalan jika Migrasi 019 belum dieksekusi di Supabase.
+    let carried_forward_count: i64 = if single_row_active {
+        preserved_ops_count
+    } else if !unique_shipments.is_empty() {
         let res = sqlx::query(
             r#"
             WITH latest_responded AS (
@@ -653,4 +740,60 @@ pub async fn upload_contacts(
         "unchangedCount": unchanged_count,
         "warning": Value::Null,
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_existing(jams: &[&str], status: &str, updated_by: Option<&str>) -> ExistingCompareRow {
+        ExistingCompareRow {
+            tipe: "DS".to_string(),
+            shipment: "SHP001".to_string(),
+            kode_toko: Some("K001".to_string()),
+            nama_toko: Some("TOKO A".to_string()),
+            cabang: Some("DC MEDAN".to_string()),
+            region: Some("REGION 5".to_string()),
+            nama_konsumen: None,
+            payment: None,
+            status_order_pusat: None,
+            order_type: None,
+            ship_date: None,
+            ship_hour: None,
+            sla: Some("1 Jam".to_string()),
+            nama_ac: None,
+            no_ac: None,
+            nama_am: None,
+            no_am: None,
+            pod_ac: None,
+            apv_am: None,
+            pic: Some("SYAIFUL".to_string()),
+            jam_history: jams.iter().map(|s| s.to_string()).collect(),
+            last_jam: jams.last().copied().unwrap_or("07:00").to_string(),
+            status: status.to_string(),
+            updated_by: updated_by.map(str::to_string),
+            kendala: None,
+            grouping: None,
+            kondisi_motor: None,
+            gli: false,
+        }
+    }
+
+    #[test]
+    fn jam_dedup_matches_normalized_hour_formats() {
+        let ex = sample_existing(&["07:00", "08:00"], "Belum", None);
+        assert!(jam_already_recorded(&ex, "07:00"));
+        assert!(jam_already_recorded(&ex, "7.00"));
+        assert!(jam_already_recorded(&ex, "8:00"));
+        assert!(!jam_already_recorded(&ex, "09:00"));
+    }
+
+    #[test]
+    fn operational_progress_detected_accurately() {
+        let untouched = sample_existing(&["07:00"], "Belum", None);
+        assert!(!has_operational_progress(&untouched));
+
+        let progressed = sample_existing(&["07:00"], "Proses", Some("TOKO:K001"));
+        assert!(has_operational_progress(&progressed));
+    }
 }

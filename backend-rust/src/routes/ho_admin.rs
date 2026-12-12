@@ -1405,21 +1405,21 @@ pub async fn run_export(
         sqlx::query_as::<_, SnapshotTicketRow>(
             r#"
             SELECT
-              id, tanggal, jam, tipe, shipment,
+              latest_ticket_id AS id, tanggal, jam, tipe, shipment,
               kode_toko, nama_toko, cabang, region, nama_konsumen, payment,
               status_order_pusat, order_type, ship_date, ship_hour, sla,
               nama_ac, no_ac, nama_am, no_am, pod_ac, apv_am, pic,
-              status, kondisi_motor, jumlah_personil, nama_pejabat, kendala, grouping,
+              status, kondisi_motor, jumlah_personil, nama_pejabat, kendala, "grouping",
               status_konfirmasi_toko, input_pusat_bantuan, kategori_pusat_bantuan,
               input_admin_tools, gli, updated_by, updated_at,
-              jam AS first_jam, jam AS last_jam, 1 AS jam_count, ARRAY[jam] AS jam_history
-            FROM public.monitoring_tickets
+              first_jam, last_jam, jam_count, jam_history
+            FROM public.monitoring_shipment_latest
             WHERE ($1::DATE IS NULL OR tanggal >= $1)
               AND ($2::DATE IS NULL OR tanggal <= $2)
               AND ($3::TEXT IS NULL OR cabang = $3)
               AND ($4::TEXT IS NULL OR pic = $4)
               AND ($5::TEXT IS NULL OR tipe = $5)
-            ORDER BY tanggal DESC, id DESC
+            ORDER BY tanggal DESC, latest_ticket_id DESC
             LIMIT $6
             "#,
         )

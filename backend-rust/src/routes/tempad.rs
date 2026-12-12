@@ -21,7 +21,7 @@ use crate::{
     error::TempadError,
     models::{
         clean_opt_str, get_sla_priority_score, is_sampai_tujuan, is_ticket_done,
-        normalize_jam_sort_key, parse_date_or_today, parse_jam_to_minutes, shift_date,
+        parse_date_or_today, parse_jam_to_minutes, shift_date,
         today_string_wib, MasterTokoRow, SnapshotTicketRow, DEFAULT_PEMBATALAN_CATEGORIES,
         DEFAULT_REQ_BATAL_CATEGORIES,
     },
@@ -1564,7 +1564,7 @@ async fn apply_update_in_tx(
             .or(ticket.nama_pejabat.as_deref()),
     );
 
-    let updated_rows = sqlx::query_as::<_, SnapshotTicketRow>(
+    let updated_count = sqlx::query(
         r#"
         UPDATE public.monitoring_tickets
         SET
@@ -1578,15 +1578,6 @@ async fn apply_update_in_tx(
           updated_by = $13,
           updated_at = $14
         WHERE tanggal = $15 AND tipe = $16 AND shipment = $17
-        RETURNING
-          id, tanggal, jam, tipe, shipment,
-          kode_toko, nama_toko, cabang, region, nama_konsumen, payment,
-          status_order_pusat, order_type, ship_date, ship_hour, sla,
-          nama_ac, no_ac, nama_am, no_am, pod_ac, apv_am, pic,
-          status, kondisi_motor, jumlah_personil, nama_pejabat, kendala, grouping,
-          status_konfirmasi_toko, input_pusat_bantuan, kategori_pusat_bantuan,
-          input_admin_tools, gli, updated_by, updated_at,
-          jam AS first_jam, jam AS last_jam, 1 AS jam_count, ARRAY[jam] AS jam_history
         "#,
     )
     .persistent(false)
@@ -1607,31 +1598,40 @@ async fn apply_update_in_tx(
     .bind(ticket.tanggal)
     .bind(&ticket.tipe)
     .bind(&ticket.shipment)
-    .fetch_all(&mut **tx)
+    .execute(&mut **tx)
     .await
-    .map_err(|e| TempadError::internal(e.to_string()))?;
+    .map_err(|e| TempadError::internal(e.to_string()))?
+    .rows_affected();
 
-    let mut jams: Vec<String> = updated_rows.iter().map(|r| r.jam.clone()).collect();
-    jams.sort_by(|a, b| normalize_jam_sort_key(a).cmp(&normalize_jam_sort_key(b)));
-    jams.dedup();
-    let first_jam = jams.first().cloned();
-    let last_jam = jams.last().cloned();
-    let jam_count = jams.len() as i32;
+    if updated_count == 0 {
+        return Err(TempadError::internal("Tiket gagal diperbarui."));
+    }
 
-    let mut target = updated_rows
-        .iter()
-        .max_by(|a, b| {
-            normalize_jam_sort_key(&a.jam)
-                .cmp(&normalize_jam_sort_key(&b.jam))
-                .then_with(|| a.id.cmp(&b.id))
-        })
-        .cloned()
-        .ok_or_else(|| TempadError::internal("Tiket gagal diperbarui."))?;
-
-    target.first_jam = first_jam;
-    target.last_jam = last_jam;
-    target.jam_count = Some(jam_count);
-    target.jam_history = Some(jams);
+    // Baca snapshot pasca-update (mempertahankan first_jam/last_jam/jam_history sebelum & sesudah Migrasi 019)
+    let target = sqlx::query_as::<_, SnapshotTicketRow>(
+        r#"
+        SELECT
+          latest_ticket_id AS id, tanggal, jam, tipe, shipment,
+          kode_toko, nama_toko, cabang, region, nama_konsumen, payment,
+          status_order_pusat, order_type, ship_date, ship_hour, sla,
+          nama_ac, no_ac, nama_am, no_am, pod_ac, apv_am, pic,
+          status, kondisi_motor, jumlah_personil, nama_pejabat, kendala, "grouping",
+          status_konfirmasi_toko, input_pusat_bantuan, kategori_pusat_bantuan,
+          input_admin_tools, gli, updated_by, updated_at,
+          first_jam, last_jam, jam_count, jam_history
+        FROM public.monitoring_shipment_latest
+        WHERE tanggal = $1 AND tipe = $2 AND shipment = $3
+        LIMIT 1
+        "#,
+    )
+    .persistent(false)
+    .bind(ticket.tanggal)
+    .bind(&ticket.tipe)
+    .bind(&ticket.shipment)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|e| TempadError::internal(e.to_string()))?
+    .ok_or_else(|| TempadError::internal("Snapshot tiket tidak ditemukan."))?;
 
     // Catat log audit ke tempad_submission_logs (best-effort; jika tabel belum ada tidak membatalkan)
     let (actor_name, actor_pos): (String, Option<String>) = match session {

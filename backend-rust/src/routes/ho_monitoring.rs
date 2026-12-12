@@ -24,7 +24,7 @@ use crate::{
     cache::default_workflow_nodes,
     error::HoError,
     models::{
-        clean_opt_str, is_ticket_done, normalize_jam_sort_key, normalize_phone,
+        clean_opt_str, is_ticket_done, normalize_phone,
         parse_date_or_today, shift_date, today_string_wib, MonitoringTicketDto, SnapshotTicketRow,
         SubmissionLogRow, WaTemplateRow,
     },
@@ -669,7 +669,7 @@ pub async fn patch_ticket(
     };
 
     let now = chrono::Utc::now();
-    let updated_rows = sqlx::query_as::<_, SnapshotTicketRow>(
+    let updated_count = sqlx::query(
         r#"
         UPDATE public.monitoring_tickets
         SET
@@ -687,15 +687,6 @@ pub async fn patch_ticket(
           updated_by = $12,
           updated_at = $13
         WHERE tanggal = $14 AND tipe = $15 AND shipment = $16
-        RETURNING
-          id, tanggal, jam, tipe, shipment,
-          kode_toko, nama_toko, cabang, region, nama_konsumen, payment,
-          status_order_pusat, order_type, ship_date, ship_hour, sla,
-          nama_ac, no_ac, nama_am, no_am, pod_ac, apv_am, pic,
-          status, kondisi_motor, jumlah_personil, nama_pejabat, kendala, grouping,
-          status_konfirmasi_toko, input_pusat_bantuan, kategori_pusat_bantuan,
-          input_admin_tools, gli, updated_by, updated_at,
-          jam AS first_jam, jam AS last_jam, 1 AS jam_count, ARRAY[jam] AS jam_history
         "#,
     )
     .bind(&status)
@@ -714,31 +705,39 @@ pub async fn patch_ticket(
     .bind(tanggal)
     .bind(&tipe)
     .bind(&shipment)
-    .fetch_all(&state.pool)
+    .execute(&state.pool)
     .await
-    .map_err(|e| HoError::internal("menyimpan perubahan tiket", e))?;
+    .map_err(|e| HoError::internal("menyimpan perubahan tiket", e))?
+    .rows_affected();
 
-    let mut jams: Vec<String> = updated_rows.iter().map(|r| r.jam.clone()).collect();
-    jams.sort_by(|a, b| normalize_jam_sort_key(a).cmp(&normalize_jam_sort_key(b)));
-    jams.dedup();
-    let first_jam = jams.first().cloned();
-    let last_jam = jams.last().cloned();
-    let jam_count = jams.len() as i32;
+    if updated_count == 0 {
+        return Err(HoError::internal("menyimpan perubahan tiket", "Baris tidak kembali"));
+    }
 
-    let mut target_row = updated_rows
-        .iter()
-        .max_by(|a, b| {
-            normalize_jam_sort_key(&a.jam)
-                .cmp(&normalize_jam_sort_key(&b.jam))
-                .then_with(|| a.id.cmp(&b.id))
-        })
-        .cloned()
-        .ok_or_else(|| HoError::internal("menyimpan perubahan tiket", "Baris tidak kembali"))?;
-
-    target_row.first_jam = first_jam;
-    target_row.last_jam = last_jam;
-    target_row.jam_count = Some(jam_count);
-    target_row.jam_history = Some(jams);
+    // Baca snapshot terbaru (kompatibel penuh sebelum & sesudah Migrasi 019 tanpa merusak jam_history!)
+    let target_row = sqlx::query_as::<_, SnapshotTicketRow>(
+        r#"
+        SELECT
+          latest_ticket_id AS id, tanggal, jam, tipe, shipment,
+          kode_toko, nama_toko, cabang, region, nama_konsumen, payment,
+          status_order_pusat, order_type, ship_date, ship_hour, sla,
+          nama_ac, no_ac, nama_am, no_am, pod_ac, apv_am, pic,
+          status, kondisi_motor, jumlah_personil, nama_pejabat, kendala, "grouping",
+          status_konfirmasi_toko, input_pusat_bantuan, kategori_pusat_bantuan,
+          input_admin_tools, gli, updated_by, updated_at,
+          first_jam, last_jam, jam_count, jam_history
+        FROM public.monitoring_shipment_latest
+        WHERE tanggal = $1 AND tipe = $2 AND shipment = $3
+        LIMIT 1
+        "#,
+    )
+    .bind(tanggal)
+    .bind(&tipe)
+    .bind(&shipment)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|e| HoError::internal("membaca snapshot tiket terbaru", e))?
+    .ok_or_else(|| HoError::internal("menyimpan perubahan tiket", "Baris snapshot tidak ditemukan"))?;
 
     state.tickets.upsert_ticket_in_ram(target_row.clone()).await;
 
@@ -1770,7 +1769,7 @@ pub async fn process_special_request(
     };
 
     let now = chrono::Utc::now();
-    let updated_rows = sqlx::query_as::<_, SnapshotTicketRow>(
+    let updated_count = sqlx::query(
         r#"
         UPDATE public.monitoring_tickets
         SET
@@ -1780,15 +1779,6 @@ pub async fn process_special_request(
           updated_by = $4,
           updated_at = $5
         WHERE tanggal = $6 AND tipe = $7 AND shipment = $8
-        RETURNING
-          id, tanggal, jam, tipe, shipment,
-          kode_toko, nama_toko, cabang, region, nama_konsumen, payment,
-          status_order_pusat, order_type, ship_date, ship_hour, sla,
-          nama_ac, no_ac, nama_am, no_am, pod_ac, apv_am, pic,
-          status, kondisi_motor, jumlah_personil, nama_pejabat, kendala, "grouping",
-          status_konfirmasi_toko, input_pusat_bantuan, kategori_pusat_bantuan,
-          input_admin_tools, gli, updated_by, updated_at,
-          jam AS first_jam, jam AS last_jam, 1 AS jam_count, ARRAY[jam] AS jam_history
         "#,
     )
     .bind(&next_status)
@@ -1799,31 +1789,46 @@ pub async fn process_special_request(
     .bind(tanggal)
     .bind(&tipe)
     .bind(&shipment)
-    .fetch_all(&state.pool)
+    .execute(&state.pool)
     .await
-    .map_err(|e| HoError::internal("memproses status pengajuan AC/AM", e))?;
+    .map_err(|e| HoError::internal("memproses status pengajuan AC/AM", e))?
+    .rows_affected();
 
-    let mut jams: Vec<String> = updated_rows.iter().map(|r| r.jam.clone()).collect();
-    jams.sort_by(|a, b| normalize_jam_sort_key(a).cmp(&normalize_jam_sort_key(b)));
-    jams.dedup();
-    let first_jam = jams.first().cloned();
-    let last_jam = jams.last().cloned();
-    let jam_count = jams.len() as i32;
+    if updated_count == 0 {
+        return Err(HoError::internal(
+            "memproses status pengajuan AC/AM",
+            "Baris tidak kembali",
+        ));
+    }
 
-    let mut target_row = updated_rows
-        .iter()
-        .max_by(|a, b| {
-            normalize_jam_sort_key(&a.jam)
-                .cmp(&normalize_jam_sort_key(&b.jam))
-                .then_with(|| a.id.cmp(&b.id))
-        })
-        .cloned()
-        .ok_or_else(|| HoError::internal("memproses status pengajuan AC/AM", "Baris tidak kembali"))?;
-
-    target_row.first_jam = first_jam;
-    target_row.last_jam = last_jam;
-    target_row.jam_count = Some(jam_count);
-    target_row.jam_history = Some(jams);
+    let target_row = sqlx::query_as::<_, SnapshotTicketRow>(
+        r#"
+        SELECT
+          latest_ticket_id AS id, tanggal, jam, tipe, shipment,
+          kode_toko, nama_toko, cabang, region, nama_konsumen, payment,
+          status_order_pusat, order_type, ship_date, ship_hour, sla,
+          nama_ac, no_ac, nama_am, no_am, pod_ac, apv_am, pic,
+          status, kondisi_motor, jumlah_personil, nama_pejabat, kendala, "grouping",
+          status_konfirmasi_toko, input_pusat_bantuan, kategori_pusat_bantuan,
+          input_admin_tools, gli, updated_by, updated_at,
+          first_jam, last_jam, jam_count, jam_history
+        FROM public.monitoring_shipment_latest
+        WHERE tanggal = $1 AND tipe = $2 AND shipment = $3
+        LIMIT 1
+        "#,
+    )
+    .bind(tanggal)
+    .bind(&tipe)
+    .bind(&shipment)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|e| HoError::internal("membaca snapshot pengajuan terbaru", e))?
+    .ok_or_else(|| {
+        HoError::internal(
+            "memproses status pengajuan AC/AM",
+            "Baris snapshot tidak ditemukan",
+        )
+    })?;
 
     state.tickets.upsert_ticket_in_ram(target_row.clone()).await;
 
