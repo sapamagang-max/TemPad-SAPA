@@ -122,7 +122,7 @@ export function RoleEntrySelector() {
   const isGantiMode = searchParams.get("ganti") === "1";
 
   const [mode, setMode] = useState<SelectedRoleMode>(
-    prefillToko
+    prefillToko || prefillMode === "toko"
       ? "TOKO"
       : prefillMode === "ac-am" || prefillQuery
         ? "AC_AM"

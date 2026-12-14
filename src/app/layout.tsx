@@ -1,4 +1,5 @@
 import type { Metadata, Viewport } from "next";
+import { DeployMaintenanceGuard } from "@/components/DeployMaintenanceGuard";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -22,6 +23,7 @@ export default function RootLayout({
     <html lang="id" className="h-full antialiased">
       <body className="min-h-full flex flex-col bg-[#F8FAFC] text-slate-900">
         {children}
+        <DeployMaintenanceGuard />
       </body>
     </html>
   );

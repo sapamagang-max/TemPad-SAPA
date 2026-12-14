@@ -309,36 +309,37 @@ export function buildSistemSapaPayloadFromAcSheet(input: {
   const cat = input.kategoriAlasan.trim();
   const detailText = cat && desc ? `(${cat}) ${desc}` : cat ? `(${cat})` : desc;
 
-  // Semua pengisian AC/AM otomatis menandai STATUS PENANGANAN Monitoring = "Selesai",
-  // sedangkan GRUPING / ALASAN dibiarkan kosong (null) agar divalidasi & diproses PIC di menu Pengajuan AC/AM.
+  // Semua pengisian AC/AM tetap berstatus "Belum" di Monitoring HO agar diproses/divalidasi
+  // terlebih dahulu oleh PIC di menu Pengajuan & Validasi AC/AM (bukan otomatis "Selesai").
+  // GRUPING / ALASAN juga dibiarkan null agar tetap murni memisahkan Pilihan AC vs Validasi PIC HO.
   switch (input.statusPesanan) {
     case "REQ BATAL":
       return {
-        status: "Selesai",
+        status: "Belum",
         grouping: null,
         kendala: detailText ? `${TAG_REQ_BATAL} ${detailText}` : TAG_REQ_BATAL,
       };
     case "AKAN DIKIRIM":
       return {
-        status: "Selesai",
+        status: "Belum",
         grouping: null,
         kendala: detailText ? `${TAG_AKAN_DIKIRIM} ${detailText}` : TAG_AKAN_DIKIRIM,
       };
     case "SELESAI KIRIM":
       return {
-        status: "Selesai",
+        status: "Belum",
         grouping: null,
         kendala: detailText ? `${TAG_SELESAI_KIRIM} ${detailText}` : TAG_SELESAI_KIRIM,
       };
     case "BARANG DARI DC BELUM DIKIRIM":
       return {
-        status: "Selesai",
+        status: "Belum",
         grouping: null,
         kendala: desc ? `${TAG_DC_BELUM} ${desc}` : TAG_DC_BELUM,
       };
     case "BARANG SUDAH DITERIMA TIDAK BISA POD":
       return {
-        status: "Selesai",
+        status: "Belum",
         grouping: null,
         kendala: desc ? `${TAG_TIDAK_POD} ${desc}` : TAG_TIDAK_POD,
       };
@@ -356,7 +357,7 @@ export function buildSistemSapaPayloadFromAcSheet(input: {
       };
     default:
       return {
-        status: "Selesai",
+        status: "Belum",
         grouping: null,
         kendala: desc || null,
       };

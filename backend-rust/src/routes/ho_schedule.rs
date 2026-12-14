@@ -1335,7 +1335,7 @@ pub async fn manage_schedule_member(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AssignmentBody {
-    pub action: Option<String>, // "assign" (default) | "swap"
+    pub action: Option<String>, // "assign" (default) | "swap" | "swap_pic"
     pub tanggal: Option<String>,
     pub shift_code: Option<String>,
     pub pic_nama: Option<String>,
@@ -1345,6 +1345,13 @@ pub struct AssignmentBody {
     pub from_shift: Option<String>,
     pub to_tanggal: Option<String>,
     pub to_shift: Option<String>,
+    // Untuk action = "swap_pic" (tukar jadwal / ganti PIC berhalangan pada rentang tanggal)
+    pub swap_mode: Option<String>, // "SWAP" | "REPLACE"
+    pub pic_a: Option<String>,
+    pub pic_b: Option<String>,
+    pub start_date: Option<String>,
+    pub end_date: Option<String>,
+    pub shift_filter: Option<String>, // "ALL" | "PAGI" | "SIANG"
 }
 
 fn norm_shift(raw: Option<&str>) -> Option<String> {
@@ -1484,6 +1491,198 @@ pub async fn update_shift_assignment(
 
         state.schedule_cache.invalidate_all().await;
         return Ok(Json(json!({ "ok": true })));
+    }
+
+    if action == "swap_pic" {
+        let mode = body
+            .swap_mode
+            .as_deref()
+            .unwrap_or("REPLACE")
+            .trim()
+            .to_uppercase();
+        let pic_a = body
+            .pic_a
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_uppercase())
+            .ok_or_else(|| {
+                HoError::bad_request(
+                    "PIC Asal Wajib Dipilih",
+                    "Pilih PIC yang berhalangan atau ingin ditukar jadwalnya.",
+                    "Pilih nama PIC asal.",
+                )
+            })?;
+        let pic_b = body
+            .pic_b
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_uppercase())
+            .ok_or_else(|| {
+                HoError::bad_request(
+                    "PIC Pengganti / Tujuan Wajib Dipilih",
+                    "Pilih PIC pengganti atau pasangan tukar jadwal.",
+                    "Pilih nama PIC tujuan.",
+                )
+            })?;
+        if pic_a == pic_b {
+            return Err(HoError::bad_request(
+                "PIC Sama",
+                "PIC asal dan PIC tujuan tidak boleh sama.",
+                "Pilih dua nama PIC yang berbeda.",
+            ));
+        }
+        let start_d = body
+            .start_date
+            .as_deref()
+            .and_then(parse_naive_date)
+            .ok_or_else(|| {
+                HoError::bad_request(
+                    "Tanggal Mulai Tidak Valid",
+                    "Format tanggal mulai harus YYYY-MM-DD.",
+                    "Pilih tanggal mulai.",
+                )
+            })?;
+        let end_d = body
+            .end_date
+            .as_deref()
+            .and_then(parse_naive_date)
+            .unwrap_or(start_d);
+        if end_d < start_d {
+            return Err(HoError::bad_request(
+                "Rentang Tanggal Tidak Valid",
+                "Tanggal selesai harus sama dengan atau setelah tanggal mulai.",
+                "Perbaiki rentang tanggal.",
+            ));
+        }
+
+        let shift_opt = norm_shift(body.shift_filter.as_deref());
+        let kat_a: String = sqlx::query_scalar(
+            "SELECT kategori FROM public.upload_schedule_members WHERE UPPER(nama) = UPPER($1) LIMIT 1",
+        )
+        .bind(&pic_a)
+        .fetch_optional(&state.pool)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "PIC".to_string());
+        let kat_b: String = sqlx::query_scalar(
+            "SELECT kategori FROM public.upload_schedule_members WHERE UPPER(nama) = UPPER($1) LIMIT 1",
+        )
+        .bind(&pic_b)
+        .fetch_optional(&state.pool)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "PIC".to_string());
+
+        let mut tx = state
+            .pool
+            .begin()
+            .await
+            .map_err(|e| HoError::internal("membuka transaksi tukar PIC", e))?;
+
+        let affected: u64 = if mode == "SWAP" {
+            let tmp_name = "__TMP_SWAP_PIC__";
+            let res_a = sqlx::query(
+                r#"
+                UPDATE public.upload_shift_schedules
+                SET pic_nama = $1
+                WHERE tanggal BETWEEN $2 AND $3
+                  AND UPPER(pic_nama) = UPPER($4)
+                  AND ($5::text IS NULL OR shift_code = $5)
+                "#,
+            )
+            .persistent(false)
+            .bind(tmp_name)
+            .bind(start_d)
+            .bind(end_d)
+            .bind(&pic_a)
+            .bind(&shift_opt)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| HoError::internal("tahap 1 tukar PIC", e))?
+            .rows_affected();
+
+            let res_b = sqlx::query(
+                r#"
+                UPDATE public.upload_shift_schedules
+                SET pic_nama = $1, pic_kategori = $2, updated_by = $3, updated_at = NOW()
+                WHERE tanggal BETWEEN $4 AND $5
+                  AND UPPER(pic_nama) = UPPER($6)
+                  AND ($7::text IS NULL OR shift_code = $7)
+                "#,
+            )
+            .persistent(false)
+            .bind(&pic_a)
+            .bind(&kat_a)
+            .bind(&admin.nama)
+            .bind(start_d)
+            .bind(end_d)
+            .bind(&pic_b)
+            .bind(&shift_opt)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| HoError::internal("tahap 2 tukar PIC", e))?
+            .rows_affected();
+
+            sqlx::query(
+                r#"
+                UPDATE public.upload_shift_schedules
+                SET pic_nama = $1, pic_kategori = $2, updated_by = $3, updated_at = NOW()
+                WHERE tanggal BETWEEN $4 AND $5
+                  AND pic_nama = $6
+                  AND ($7::text IS NULL OR shift_code = $7)
+                "#,
+            )
+            .persistent(false)
+            .bind(&pic_b)
+            .bind(&kat_b)
+            .bind(&admin.nama)
+            .bind(start_d)
+            .bind(end_d)
+            .bind(tmp_name)
+            .bind(&shift_opt)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| HoError::internal("tahap 3 tukar PIC", e))?;
+
+            res_a + res_b
+        } else {
+            // REPLACE: ganti semua jadwal pic_a menjadi pic_b
+            sqlx::query(
+                r#"
+                UPDATE public.upload_shift_schedules
+                SET pic_nama = $1, pic_kategori = $2, updated_by = $3, updated_at = NOW()
+                WHERE tanggal BETWEEN $4 AND $5
+                  AND UPPER(pic_nama) = UPPER($6)
+                  AND ($7::text IS NULL OR shift_code = $7)
+                "#,
+            )
+            .persistent(false)
+            .bind(&pic_b)
+            .bind(&kat_b)
+            .bind(&admin.nama)
+            .bind(start_d)
+            .bind(end_d)
+            .bind(&pic_a)
+            .bind(&shift_opt)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| HoError::internal("mengganti PIC berhalangan", e))?
+            .rows_affected()
+        };
+
+        tx.commit()
+            .await
+            .map_err(|e| HoError::internal("menyimpan pertukaran jadwal PIC", e))?;
+
+        state.schedule_cache.invalidate_all().await;
+        return Ok(Json(json!({
+            "ok": true,
+            "affectedCount": affected,
+        })));
     }
 
     // Default: assign / clear 1 cell

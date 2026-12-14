@@ -40,7 +40,7 @@ export function AppShell({ session, branchInfo, children }: AppShellProps) {
       await fetch("/api/auth/logout", { method: "POST" });
     } finally {
       clearDeviceCacheByPrefix("");
-      router.replace("/?ganti=1");
+      router.replace(session.role === "TOKO" ? "/toko/?ganti=1" : "/?ganti=1");
     }
   }
 

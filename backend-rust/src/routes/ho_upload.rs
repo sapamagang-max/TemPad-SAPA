@@ -311,13 +311,15 @@ pub async fn upload_tickets(
             let nama_ac = matched_toko
                 .and_then(|t| t.nama_ac.clone())
                 .or_else(|| clean_opt_str(row.nama_ac));
-            let no_ac = clean_opt_str(row.no_ac)
-                .or_else(|| matched_toko.and_then(|t| t.no_ac.clone()));
+            let no_ac = matched_toko
+                .and_then(|t| t.no_ac.clone())
+                .or_else(|| clean_opt_str(row.no_ac));
             let nama_am = matched_toko
                 .and_then(|t| t.nama_am.clone())
                 .or_else(|| clean_opt_str(row.nama_am));
-            let no_am = clean_opt_str(row.no_am)
-                .or_else(|| matched_toko.and_then(|t| t.no_am.clone()));
+            let no_am = matched_toko
+                .and_then(|t| t.no_am.clone())
+                .or_else(|| clean_opt_str(row.no_am));
 
             let key = format!("{resolved_tipe}::{shipment}");
             dedup_map.insert(

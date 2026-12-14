@@ -253,6 +253,8 @@ pub struct WaTemplateRow {
     pub auto_rule: String,
     pub is_active: bool,
     pub created_by: Option<String>,
+    pub owner_user_id: Option<String>,
+    pub is_shared: bool,
     pub updated_at: DateTime<Utc>,
 }
 

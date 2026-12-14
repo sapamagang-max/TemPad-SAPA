@@ -112,7 +112,7 @@ pub fn normalize_preferences_json(raw: &Value) -> Value {
     let auto_filter_my_pic = obj
         .and_then(|o| o.get("auto_filter_my_pic"))
         .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+        .unwrap_or(true);
     let custom_settings: Vec<Value> = obj
         .and_then(|o| o.get("custom_settings"))
         .and_then(|v| v.as_array())

@@ -20,7 +20,7 @@ use crate::{
     },
     error::TempadError,
     models::{
-        clean_opt_str, get_sla_priority_score, is_sampai_tujuan, is_ticket_done,
+        clean_opt_str, current_hour_wib, get_sla_priority_score, is_sampai_tujuan, is_ticket_done,
         parse_date_or_today, parse_jam_to_minutes, shift_date,
         today_string_wib, MasterTokoRow, SnapshotTicketRow, DEFAULT_PEMBATALAN_CATEGORIES,
         DEFAULT_REQ_BATAL_CATEGORIES,
@@ -1526,7 +1526,26 @@ async fn apply_update_in_tx(
 ) -> Result<(TempadTicketDto, SnapshotTicketRow), TempadError> {
     let now = chrono::Utc::now();
 
-    let next_status = report.status.trim().to_string();
+    let raw_next_status = report.status.trim().to_string();
+    // Pengajuan/laporan dari AC/AM di TemPad-SAPA HARUS berstatus "Belum" di Monitoring HO
+    // sampai PIC HO memproses/memvalidasinya (kecuali sudah berstatus akhir dari HO seperti Sudah Batal / Sudah Dikirim).
+    let is_supervisor_session = !matches!(session, TempadSession::Toko { .. });
+    let raw_lower = raw_next_status.to_lowercase();
+    let is_ho_final_status = matches!(
+        raw_lower.as_str(),
+        "sudah batal"
+            | "pembatalan selesai"
+            | "pembatalan ditolak"
+            | "sudah dikirim"
+            | "titik sudah disesuaikan"
+            | "pod ditolak"
+            | "status pesanan sudah selesai"
+    );
+    let next_status = if is_supervisor_session && !is_ho_final_status {
+        "Belum".to_string()
+    } else {
+        raw_next_status
+    };
     let default_konfirmasi = if matches!(session, TempadSession::Toko { .. }) {
         "Sudah Chat / Telepon Toko"
     } else {
@@ -2043,6 +2062,357 @@ pub async fn ac_am_summary(
         "stores": stores,
         "tickets": tickets,
         "proofsByKey": proofs_by_key,
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateAcAmTicketBody {
+    pub shipment: String,
+    pub nama_konsumen: String,
+    pub tanggal: Option<String>,
+    pub kode_toko: Option<String>,
+    pub tipe: Option<String>,
+    pub status: Option<String>,
+    pub grouping: Option<String>,
+    pub kendala: Option<String>,
+}
+
+/// POST /api/ac-am/tickets — AC/AM dapat menambahkan baris pesanan secara manual
+/// Wajib: No. Shipment dan Nama Konsumen.
+pub async fn create_ac_am_ticket(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Json(body): Json<CreateAcAmTicketBody>,
+) -> Result<Json<Value>, TempadError> {
+    let session = require_tempad_session(&jar, &state.config.tempad_auth_secret)?;
+    let (role_str, session_cabang, sup_name) = match &session {
+        TempadSession::Ac {
+            cabang,
+            supervisor_name,
+        } => ("AC", cabang.clone(), supervisor_name.clone()),
+        TempadSession::Am {
+            cabang,
+            supervisor_name,
+        } => ("AM", cabang.clone(), supervisor_name.clone()),
+        TempadSession::Toko { .. } => {
+            return Err(TempadError::forbidden(
+                "Penambahan baris manual hanya tersedia untuk peran AC / AM.",
+            ));
+        }
+    };
+
+    let shipment = body.shipment.trim().to_uppercase();
+    if shipment.len() < 3 || shipment.len() > 80 {
+        return Err(TempadError::bad_request(
+            "No. Shipment wajib diisi (minimal 3 karakter).",
+        ));
+    }
+    let nama_konsumen = body.nama_konsumen.trim().to_string();
+    if nama_konsumen.len() < 2 || nama_konsumen.len() > 120 {
+        return Err(TempadError::bad_request(
+            "Nama Konsumen wajib diisi (minimal 2 karakter).",
+        ));
+    }
+
+    let tanggal = parse_date_or_today(body.tanggal.as_deref());
+    let jam_now = current_hour_wib().replace('.', ":");
+    let kode_toko_req = clean_opt_str(body.kode_toko).map(|s| s.to_uppercase());
+
+    // Lengkapi metadata toko, cabang, region, AC/AM, dan PIC dari RAM MasterCache
+    let (
+        kode_toko,
+        nama_toko,
+        cabang,
+        region,
+        nama_ac,
+        no_ac,
+        nama_am,
+        no_am,
+        pic,
+        store_default_tipe,
+    ) = {
+        let cache = state.cache.read().await;
+        let matched_store = kode_toko_req
+            .as_deref()
+            .and_then(|code| cache.stores_by_code.get(code).copied())
+            .and_then(|idx| cache.stores.get(idx))
+            .cloned();
+
+        let fallback_store = if matched_store.is_none() {
+            cache
+                .supervised_stores(role_str, &session_cabang, &sup_name)
+                .into_iter()
+                .next()
+                .cloned()
+        } else {
+            None
+        };
+
+        let resolved_cabang = matched_store
+            .as_ref()
+            .and_then(|s| s.cabang.as_deref())
+            .map(|c| c.trim().to_string())
+            .filter(|s| !s.is_empty() && s != "-")
+            .or_else(|| {
+                let sc = session_cabang.trim().to_string();
+                if !sc.is_empty() && sc != "-" {
+                    Some(sc)
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                fallback_store
+                    .as_ref()
+                    .and_then(|s| s.cabang.as_deref())
+                    .map(|c| c.trim().to_string())
+                    .filter(|s| !s.is_empty() && s != "-")
+            });
+
+        let branch_row = resolved_cabang
+            .as_deref()
+            .and_then(|cab| cache.branches_by_name.get(&cab.to_uppercase()).copied())
+            .and_then(|idx| cache.branches.get(idx));
+
+        let resolved_region = branch_row.and_then(|b| b.region.clone());
+        let resolved_pic = branch_row
+            .and_then(|b| b.pic_default.clone())
+            .filter(|p| !p.trim().is_empty());
+
+        let (ac_name, ac_phone, am_name, am_phone) = if role_str == "AC" {
+            (
+                Some(sup_name.clone()),
+                matched_store
+                    .as_ref()
+                    .and_then(|s| s.no_ac.clone())
+                    .or_else(|| fallback_store.as_ref().and_then(|s| s.no_ac.clone())),
+                matched_store
+                    .as_ref()
+                    .and_then(|s| s.nama_am.clone())
+                    .or_else(|| fallback_store.as_ref().and_then(|s| s.nama_am.clone())),
+                matched_store
+                    .as_ref()
+                    .and_then(|s| s.no_am.clone())
+                    .or_else(|| fallback_store.as_ref().and_then(|s| s.no_am.clone())),
+            )
+        } else {
+            (
+                matched_store.as_ref().and_then(|s| s.nama_ac.clone()),
+                matched_store.as_ref().and_then(|s| s.no_ac.clone()),
+                Some(sup_name.clone()),
+                matched_store
+                    .as_ref()
+                    .and_then(|s| s.no_am.clone())
+                    .or_else(|| fallback_store.as_ref().and_then(|s| s.no_am.clone())),
+            )
+        };
+
+        let st_tipe = matched_store
+            .as_ref()
+            .and_then(|s| s.tipe_toko.as_deref())
+            .map(|t| if t.eq_ignore_ascii_case("DS") { "DS" } else { "REG" })
+            .unwrap_or("REG")
+            .to_string();
+
+        (
+            matched_store
+                .as_ref()
+                .map(|s| s.kode_toko.trim().to_uppercase())
+                .or(kode_toko_req),
+            matched_store.as_ref().map(|s| s.nama_toko.trim().to_string()),
+            resolved_cabang,
+            resolved_region,
+            ac_name,
+            ac_phone,
+            am_name,
+            am_phone,
+            resolved_pic,
+            st_tipe,
+        )
+    };
+
+    let tipe = match body
+        .tipe
+        .as_deref()
+        .map(|s| s.trim().to_uppercase())
+        .as_deref()
+    {
+        Some("DS") => "DS".to_string(),
+        Some("REG") => "REG".to_string(),
+        _ => store_default_tipe,
+    };
+
+    let next_grouping = clean_opt_str(body.grouping);
+    let next_kendala = clean_opt_str(body.kendala);
+    let has_initial_report = body
+        .status
+        .as_deref()
+        .map(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("belum"))
+        .unwrap_or(false)
+        || next_grouping.is_some()
+        || next_kendala.is_some();
+
+    let next_status = if has_initial_report {
+        let req_st = body
+            .status
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Belum");
+        if req_st.eq_ignore_ascii_case("selesai") {
+            "Belum".to_string()
+        } else {
+            req_st.to_string()
+        }
+    } else {
+        "Belum".to_string()
+    };
+
+    let next_konfirmasi = if has_initial_report {
+        Some(if role_str == "AM" {
+            "Sudah Dikonfirmasi AM".to_string()
+        } else {
+            "Sudah Dikonfirmasi AC".to_string()
+        })
+    } else {
+        None
+    };
+
+    let updated_by = if has_initial_report {
+        Some(session.build_updated_by(None))
+    } else {
+        None
+    };
+
+    // Cegah duplikat shipment pada tanggal yang sama
+    let dup_exists: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM public.monitoring_tickets WHERE tanggal = $1 AND tipe = $2 AND UPPER(shipment) = UPPER($3) LIMIT 1",
+    )
+    .bind(tanggal)
+    .bind(&tipe)
+    .bind(&shipment)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|e| TempadError::internal(e.to_string()))?;
+
+    if dup_exists.is_some() {
+        return Err(TempadError::bad_request(format!(
+            "No. Shipment {shipment} ({tipe}) sudah terdaftar pada tanggal {}.",
+            tanggal.format("%Y-%m-%d")
+        )));
+    }
+
+    let now = chrono::Utc::now();
+    let mut tx = state
+        .pool
+        .begin()
+        .await
+        .map_err(|e| TempadError::internal(e.to_string()))?;
+
+    sqlx::query(
+        r#"
+        INSERT INTO public.monitoring_tickets (
+          tanggal, jam, tipe, shipment,
+          kode_toko, nama_toko, cabang, region,
+          nama_konsumen, status_order_pusat, sla,
+          nama_ac, no_ac, nama_am, no_am, pic,
+          status, status_konfirmasi_toko, "grouping", kendala,
+          updated_by, updated_at
+        )
+        VALUES (
+          $1, $2, $3, $4,
+          $5, $6, $7, $8,
+          $9, 'Input Manual AC/AM', '1. < 30 Menit',
+          $10, $11, $12, $13, $14,
+          $15, $16, $17, $18,
+          $19, $20
+        )
+        "#,
+    )
+    .persistent(false)
+    .bind(tanggal)
+    .bind(&jam_now)
+    .bind(&tipe)
+    .bind(&shipment)
+    .bind(&kode_toko)
+    .bind(&nama_toko)
+    .bind(&cabang)
+    .bind(&region)
+    .bind(&nama_konsumen)
+    .bind(&nama_ac)
+    .bind(&no_ac)
+    .bind(&nama_am)
+    .bind(&no_am)
+    .bind(&pic)
+    .bind(&next_status)
+    .bind(&next_konfirmasi)
+    .bind(&next_grouping)
+    .bind(&next_kendala)
+    .bind(&updated_by)
+    .bind(now)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| TempadError::internal(format!("Gagal menambah baris pesanan: {e}")))?;
+
+    let target = sqlx::query_as::<_, SnapshotTicketRow>(
+        r#"
+        SELECT
+          latest_ticket_id AS id, tanggal, jam, tipe, shipment,
+          kode_toko, nama_toko, cabang, region, nama_konsumen, payment,
+          status_order_pusat, order_type, ship_date, ship_hour, sla,
+          nama_ac, no_ac, nama_am, no_am, pod_ac, apv_am, pic,
+          status, kondisi_motor, jumlah_personil, nama_pejabat, kendala, "grouping",
+          status_konfirmasi_toko, input_pusat_bantuan, kategori_pusat_bantuan,
+          input_admin_tools, gli, updated_by, updated_at,
+          first_jam, last_jam, jam_count, jam_history
+        FROM public.monitoring_shipment_latest
+        WHERE tanggal = $1 AND tipe = $2 AND shipment = $3
+        LIMIT 1
+        "#,
+    )
+    .persistent(false)
+    .bind(tanggal)
+    .bind(&tipe)
+    .bind(&shipment)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| TempadError::internal(e.to_string()))?
+    .ok_or_else(|| TempadError::internal("Baris pesanan baru tidak ditemukan setelah disimpan."))?;
+
+    if has_initial_report {
+        let _ = sqlx::query(
+            r#"
+            INSERT INTO public.tempad_submission_logs (
+              tanggal, shipment, kode_toko, actor_role, actor_name, actor_position,
+              submitted_status, submitted_grouping, submitted_kendala
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            "#,
+        )
+        .persistent(false)
+        .bind(tanggal)
+        .bind(&shipment)
+        .bind(kode_toko.as_deref().unwrap_or("-"))
+        .bind(role_str)
+        .bind(&sup_name)
+        .bind(Some(role_str.to_string()))
+        .bind(&next_status)
+        .bind(&next_grouping)
+        .bind(&next_kendala)
+        .execute(&mut *tx)
+        .await;
+    }
+
+    tx.commit()
+        .await
+        .map_err(|e| TempadError::internal(e.to_string()))?;
+
+    let dto = TempadTicketDto::from_snapshot(&target);
+    state.tickets.upsert_ticket_in_ram(target).await;
+
+    Ok(Json(json!({
+        "ok": true,
+        "ticket": dto,
     })))
 }
 

@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { AppShell } from "@/components/AppShell";
+import { TokoEntryPortal } from "@/components/TokoEntryPortal";
 import { TokoWorkspace } from "@/components/TokoWorkspace";
 import { getWibTodayDate } from "@/lib/date";
 import {
@@ -23,15 +24,33 @@ const ME_CACHE_TTL_MS = 10 * 60 * 1000;
 
 export default function TokoPage() {
   const [payload, setPayload] = useState<CachedTokoMe | null>(null);
+  const [showStorePicker, setShowStorePicker] = useState(false);
+  const [supBanner, setSupBanner] = useState<{
+    role: string;
+    name: string;
+  } | null>(null);
 
   useEffect(() => {
     let cancelled = false;
-    const viaLink =
-      typeof window !== "undefined" &&
-      new URLSearchParams(window.location.search).get("via") === "link";
+    const sp =
+      typeof window !== "undefined"
+        ? new URLSearchParams(window.location.search)
+        : new URLSearchParams();
+    const viaLink = sp.get("via") === "link";
+    const isGanti = sp.get("ganti") === "1";
 
     void Promise.resolve().then(() => {
       if (cancelled) return;
+      if (isGanti) {
+        clearDeviceCacheByPrefix("tempad:me");
+        setPayload(null);
+        setShowStorePicker(true);
+        if (typeof window !== "undefined") {
+          window.history.replaceState({}, "", "/toko/");
+        }
+        return;
+      }
+
       if (!viaLink) {
         const cached = readDeviceCache<CachedTokoMe>(
           ME_CACHE_KEY,
@@ -51,7 +70,10 @@ export default function TokoPage() {
         .then(async (res) => {
           if (res.status === 401) {
             clearDeviceCacheByPrefix("tempad:me");
-            window.location.replace("/");
+            if (!cancelled) {
+              setPayload(null);
+              setShowStorePicker(true);
+            }
             return null;
           }
           return res.json();
@@ -60,11 +82,17 @@ export default function TokoPage() {
           if (cancelled || !data) return;
           if (!data.ok || !data.session) {
             clearDeviceCacheByPrefix("tempad:me");
-            window.location.replace("/");
+            setPayload(null);
+            setShowStorePicker(true);
             return;
           }
           if (data.session.role !== "TOKO") {
-            window.location.replace("/ac-am/");
+            setPayload(null);
+            setSupBanner({
+              role: data.session.role,
+              name: data.session.supervisor_name || "",
+            });
+            setShowStorePicker(true);
             return;
           }
           const tokoSession = data.session as TokoSession;
@@ -74,6 +102,7 @@ export default function TokoPage() {
             todayWib: data.todayWib || getWibTodayDate(),
           };
           setPayload(nextPayload);
+          setShowStorePicker(false);
           writeDeviceCache<CachedTokoMe>(ME_CACHE_KEY, nextPayload);
 
           // Catat otomatis ke Riwayat Terakhir Dibuka (termasuk saat masuk lewat link WA)
@@ -89,7 +118,9 @@ export default function TokoPage() {
           }
         })
         .catch(() => {
-          // Gunakan cache jika sedang offline sebentar
+          if (!cancelled) {
+            setShowStorePicker((cur) => cur);
+          }
         });
     });
 
@@ -97,6 +128,25 @@ export default function TokoPage() {
       cancelled = true;
     };
   }, []);
+
+  if (showStorePicker && !payload) {
+    return (
+      <TokoEntryPortal
+        existingSupBanner={supBanner}
+        onEntered={(tokoSession, branchInfo, todayWib) => {
+          const nextPayload: CachedTokoMe = {
+            session: tokoSession,
+            branchInfo,
+            todayWib: todayWib || getWibTodayDate(),
+          };
+          writeDeviceCache<CachedTokoMe>(ME_CACHE_KEY, nextPayload);
+          setPayload(nextPayload);
+          setShowStorePicker(false);
+          setSupBanner(null);
+        }}
+      />
+    );
+  }
 
   if (!payload) {
     return (

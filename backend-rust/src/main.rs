@@ -30,7 +30,7 @@ use crate::{
     config::{AppConfig, AppMode},
     db::DbPool,
     gdrive::ProofCache,
-    models::{today_date_wib, wib_now},
+    models::{shift_date, today_date_wib, wib_now},
     routes::{ho_router, ho_schedule::ScheduleCache, tempad_router, AppState},
     ticket_cache::TicketDayCache,
 };
@@ -332,6 +332,29 @@ async fn main() {
         let tickets_t = tickets.clone();
         tokio::spawn(async move {
             let today = today_date_wib();
+            // Normalisasi ringan bila ada pengajuan AC/AM hari ini/kemarin yang sebelumnya terlanjur berstatus "Selesai"
+            if let Ok(res) = sqlx::query(
+                r#"
+                UPDATE public.monitoring_tickets
+                SET status = 'Belum'
+                WHERE tanggal >= $1
+                  AND updated_by IS NOT NULL
+                  AND (UPPER(TRIM(updated_by)) LIKE 'AC:%' OR UPPER(TRIM(updated_by)) LIKE 'AM:%')
+                  AND LOWER(TRIM(COALESCE(status, ''))) = 'selesai'
+                "#,
+            )
+            .bind(shift_date(today, -2))
+            .execute(&pool_t)
+            .await
+            {
+                if res.rows_affected() > 0 {
+                    tracing::info!(
+                        rows = res.rows_affected(),
+                        "Normalisasi status Belum untuk pengajuan AC/AM yang belum diproses PIC"
+                    );
+                }
+            }
+
             match tokio::time::timeout(Duration::from_secs(25), tickets_t.get_day(&pool_t, today, true))
                 .await
             {

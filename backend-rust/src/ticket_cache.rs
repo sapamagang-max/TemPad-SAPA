@@ -606,16 +606,60 @@ fn matches_pic(t: &SnapshotTicketRow, pic_filter: Option<&str>) -> bool {
     })
 }
 
+fn has_ac_kendala_tag(kendala: Option<&str>) -> bool {
+    let u = kendala.map(|s| s.trim().to_uppercase()).unwrap_or_default();
+    u.starts_with("[REQ BATAL]")
+        || u.starts_with("[BARANG SUDAH DITERIMA TIDAK BISA POD]")
+        || u.starts_with("[AKAN DIKIRIM]")
+        || u.starts_with("[SELESAI KIRIM]")
+        || u.starts_with("[BARANG DARI DC BELUM DIKIRIM]")
+}
+
+pub fn infer_tempad_actor_kind(t: &SnapshotTicketRow) -> Option<&'static str> {
+    let src = ticket_update_source(t.updated_by.as_deref());
+    if src == "TOKO" {
+        return Some("TOKO");
+    }
+    if src == "AC" {
+        return Some("AC");
+    }
+    if src == "AM" {
+        return Some("AM");
+    }
+    let konf = t
+        .status_konfirmasi_toko
+        .as_deref()
+        .map(|s| s.trim().to_lowercase())
+        .unwrap_or_default();
+    if konf == "sudah follow up ac/am"
+        || konf == "sudah dikonfirmasi ac"
+        || has_ac_kendala_tag(t.kendala.as_deref())
+    {
+        return Some("AC");
+    }
+    if konf == "sudah dikonfirmasi am" {
+        return Some("AM");
+    }
+    if konf == "sudah chat / telepon toko"
+        && (t.nama_pejabat.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false)
+            || t.kondisi_motor.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false))
+    {
+        return Some("TOKO");
+    }
+    None
+}
+
 fn matches_source_single(t: &SnapshotTicketRow, single: &str) -> bool {
     let s = single.trim();
     if s.is_empty() || s == "ALL" {
         return true;
     }
     let src = ticket_update_source(t.updated_by.as_deref());
+    let tempad_kind = infer_tempad_actor_kind(t);
     match s {
-        "TOKO" => src == "TOKO",
-        "AC_AM" => src == "AC" || src == "AM",
-        "TEMPAD" => src == "TOKO" || src == "AC" || src == "AM",
+        "TOKO" => tempad_kind == Some("TOKO"),
+        "AC_AM" => matches!(tempad_kind, Some("AC") | Some("AM")),
+        "TEMPAD" => tempad_kind.is_some(),
         "HO" => src == "HO",
         "REQ_BATAL" => {
             ticket_is_req_batal(t.kendala.as_deref())
@@ -1415,6 +1459,140 @@ impl TicketDayCache {
         for tanggal in touched_dates {
             self.publish_event("ticket_updated", &tanggal.format("%Y-%m-%d").to_string());
         }
+    }
+
+    /// Perbarui no_ac / no_am di seluruh hari yang sudah hangat di RAM + disk cache tanpa full reload Supabase!
+    pub async fn update_contact_phone_in_ram(
+        &self,
+        scope: &str,
+        cabang: Option<&str>,
+        nama_ac: Option<&str>,
+        nama_am: Option<&str>,
+        kode_toko: Option<&str>,
+        phone: Option<&str>,
+    ) -> usize {
+        if scope != "ac" && scope != "am" {
+            return 0;
+        }
+        let cab_clean = cabang.map(str::trim).filter(|s| !s.is_empty() && *s != "-");
+        let ac_clean = nama_ac.map(str::trim).filter(|s| !s.is_empty());
+        let am_clean = nama_am.map(str::trim).filter(|s| !s.is_empty());
+        let kt_clean = kode_toko.map(str::trim).filter(|s| !s.is_empty());
+        let today = today_date_wib();
+        let phone_opt = phone.map(str::to_string);
+
+        let mut total_updated = 0usize;
+        let mut disk_writes: Vec<(NaiveDate, Vec<SnapshotTicketRow>)> = Vec::new();
+        let mut touched_dates: Vec<NaiveDate> = Vec::new();
+
+        {
+            let mut g = self.inner.write().await;
+            let keys: Vec<NaiveDate> = g.days.keys().copied().collect();
+            for tanggal in keys {
+                let Some(cur) = g.days.get(&tanggal).cloned() else {
+                    continue;
+                };
+                let mut rows = cur.tickets.clone();
+                let mut changed = false;
+                for t in &mut rows {
+                    let cab_ok = cab_clean
+                        .map(|c| {
+                            t.cabang
+                                .as_deref()
+                                .map(|tc| tc.trim().eq_ignore_ascii_case(c))
+                                .unwrap_or(false)
+                        })
+                        .unwrap_or(true);
+                    let matched = if scope == "ac" {
+                        if let Some(ac) = ac_clean {
+                            let ac_match = t
+                                .nama_ac
+                                .as_deref()
+                                .map(|ta| ta.trim().eq_ignore_ascii_case(ac))
+                                .unwrap_or(false);
+                            (ac_match && cab_ok)
+                                || (!ac_match
+                                    && kt_clean
+                                        .and_then(|k| {
+                                            t.kode_toko
+                                                .as_deref()
+                                                .map(|tk| tk.trim().eq_ignore_ascii_case(k))
+                                        })
+                                        .unwrap_or(false))
+                        } else {
+                            kt_clean
+                                .and_then(|k| {
+                                    t.kode_toko
+                                        .as_deref()
+                                        .map(|tk| tk.trim().eq_ignore_ascii_case(k))
+                                })
+                                .unwrap_or(false)
+                        }
+                    } else if let Some(am) = am_clean {
+                        let am_match = t
+                            .nama_am
+                            .as_deref()
+                            .map(|tm| tm.trim().eq_ignore_ascii_case(am))
+                            .unwrap_or(false);
+                        (am_match && cab_ok)
+                            || (!am_match
+                                && kt_clean
+                                    .and_then(|k| {
+                                        t.kode_toko
+                                            .as_deref()
+                                            .map(|tk| tk.trim().eq_ignore_ascii_case(k))
+                                    })
+                                    .unwrap_or(false))
+                    } else {
+                        kt_clean
+                            .and_then(|k| {
+                                t.kode_toko
+                                    .as_deref()
+                                    .map(|tk| tk.trim().eq_ignore_ascii_case(k))
+                            })
+                            .unwrap_or(false)
+                    };
+
+                    if matched {
+                        if scope == "ac" {
+                            t.no_ac = phone_opt.clone();
+                        } else {
+                            t.no_am = phone_opt.clone();
+                        }
+                        changed = true;
+                        total_updated += 1;
+                    }
+                }
+
+                if changed {
+                    if tanggal < today - chrono::Duration::days(1) {
+                        disk_writes.push((tanggal, rows.clone()));
+                    }
+                    g.days.insert(
+                        tanggal,
+                        Arc::new(CachedDay {
+                            tanggal,
+                            tickets: rows,
+                            latest_pull_jam: cur.latest_pull_jam.clone(),
+                            max_updated_at: cur.max_updated_at,
+                            max_id: cur.max_id,
+                            total_jam_hits: cur.total_jam_hits,
+                            loaded_at: Instant::now(),
+                            last_full_sync: cur.last_full_sync,
+                        }),
+                    );
+                    touched_dates.push(tanggal);
+                }
+            }
+        }
+
+        for (tanggal, rows) in disk_writes {
+            self.write_disk_snapshot_bg(tanggal, rows);
+        }
+        for tanggal in touched_dates {
+            self.publish_event("tickets_refreshed", &tanggal.format("%Y-%m-%d").to_string());
+        }
+        total_updated
     }
 
     pub async fn invalidate_date(&self, tanggal: NaiveDate) {
@@ -2784,17 +2962,15 @@ pub fn compute_group_detail(
             nama_ac: live
                 .and_then(|s| s.nama_ac.clone())
                 .or_else(|| t.nama_ac.clone()),
-            no_ac: t
-                .no_ac
-                .clone()
-                .or_else(|| live.and_then(|s| s.no_ac.clone())),
+            no_ac: live
+                .and_then(|s| s.no_ac.clone())
+                .or_else(|| t.no_ac.clone()),
             nama_am: live
                 .and_then(|s| s.nama_am.clone())
                 .or_else(|| t.nama_am.clone()),
-            no_am: t
-                .no_am
-                .clone()
-                .or_else(|| live.and_then(|s| s.no_am.clone())),
+            no_am: live
+                .and_then(|s| s.no_am.clone())
+                .or_else(|| t.no_am.clone()),
             total_shipment: 0,
             pending_shipment: 0,
             selesai_shipment: 0,

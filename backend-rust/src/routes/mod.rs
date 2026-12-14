@@ -207,6 +207,13 @@ pub fn ho_router(state: AppState) -> Router {
         )
         // Menu Khusus Fokus Toko / AC (dari Notifikasi Live)
         .route("/monitoring/focus", get(ho_monitoring::focus_detail))
+        // Cek Cepat Respon Anak Toko & AC/AM
+        .route(
+            "/monitoring/tempad-responses",
+            get(ho_monitoring::list_tempad_responses),
+        )
+        // Pembaruan Nomor Kontak (AC / AM / Toko) oleh semua PIC
+        .route("/contacts/update", post(ho_monitoring::update_contact_phone))
         // Proxy aman pratinjau foto bukti Google Drive
         .route("/proofs/image/{file_id}", get(ho_monitoring::get_proof_image))
         // Monitoring & Tickets (100% RAM Rust <1ms)
@@ -224,6 +231,10 @@ pub fn ho_router(state: AppState) -> Router {
         .route(
             "/wa/templates",
             get(ho_monitoring::list_wa_templates).post(ho_monitoring::create_wa_template),
+        )
+        .route(
+            "/wa/templates/last-used",
+            post(ho_monitoring::set_last_used_wa_template),
         )
         .route(
             "/wa/templates/{id}",
@@ -343,8 +354,9 @@ pub fn tempad_router(state: AppState) -> Router {
         )
         // Proxy aman pratinjau foto bukti Google Drive
         .route("/proofs/image/{file_id}", get(tempad::get_proof_image))
-        // AC / AM Summary
-        .route("/ac-am/summary", get(tempad::ac_am_summary));
+        // AC / AM Summary & Tambah Baris Manual
+        .route("/ac-am/summary", get(tempad::ac_am_summary))
+        .route("/ac-am/tickets", post(tempad::create_ac_am_ticket));
 
     let cors = CorsLayer::new()
         .allow_methods([

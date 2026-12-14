@@ -21,20 +21,66 @@ use uuid::Uuid;
 
 use crate::{
     auth::require_ho_session,
-    cache::default_workflow_nodes,
+    cache::{default_workflow_nodes, MasterCacheData},
     error::HoError,
     models::{
         clean_opt_str, is_ticket_done, normalize_phone,
-        parse_date_or_today, shift_date, today_string_wib, MonitoringTicketDto, SnapshotTicketRow,
-        SubmissionLogRow, WaTemplateRow,
+        parse_date_or_today, shift_date, today_date_wib, today_string_wib, MonitoringTicketDto,
+        SnapshotTicketRow, SubmissionLogRow, WaTemplateRow,
     },
     routes::{ho_auth::normalize_preferences_json, AppState},
     ticket_cache::{
         compute_group_detail, compute_monitoring_facets, compute_multi_day_ac_recap,
         compute_multi_day_pic_recap, compute_multi_day_store_recap, compute_multi_day_tickets_page,
-        compute_special_requests, ticket_update_source, SpecialRequestKind, TicketFilter,
+        compute_special_requests, infer_tempad_actor_kind, ticket_update_source,
+        SpecialRequestKind, TicketFilter,
     },
 };
+
+fn build_ac_phone_lookup(master: &MasterCacheData) -> HashMap<(String, String), String> {
+    let mut map = HashMap::new();
+    for st in &master.stores {
+        let Some(ref phone) = st.no_ac.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(ref ac) = st.nama_ac.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let cab = st
+            .cabang
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("-")
+            .to_uppercase();
+        map.entry((cab, ac.to_uppercase()))
+            .or_insert_with(|| (*phone).to_string());
+    }
+    map
+}
+
+fn enrich_ticket_dto_from_master(dto: &mut MonitoringTicketDto, master: &MasterCacheData) {
+    let Some(ref code) = dto.kode_toko else {
+        return;
+    };
+    if let Some(st) = master.get_store(code) {
+        if st.no_toko.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+            dto.no_toko = st.no_toko.clone();
+        }
+        if st.nama_ac.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+            dto.nama_ac = st.nama_ac.clone();
+        }
+        if st.no_ac.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+            dto.no_ac = st.no_ac.clone();
+        }
+        if st.nama_am.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+            dto.nama_am = st.nama_am.clone();
+        }
+        if st.no_am.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+            dto.no_am = st.no_am.clone();
+        }
+    }
+}
 
 /// GET /api/monitoring/init — dropdowns, activePics, dan profil PIC dari RAM cache (<0.2ms)
 pub async fn init_data(
@@ -241,10 +287,29 @@ pub async fn grouped(
     let available_dates = state.tickets.available_dates(&state.pool).await;
 
     let (rows_json, total_count): (Vec<Value>, i64) = if mode == "store" {
-        let (rows, total) = compute_multi_day_store_recap(&days, &filter, page, page_size);
+        let (mut rows, total) = compute_multi_day_store_recap(&days, &filter, page, page_size);
+        let cache = state.cache.read().await;
+        for row in &mut rows {
+            if let Some(st) = cache.get_store(&row.kode_toko) {
+                if st.no_ac.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+                    row.no_ac = st.no_ac.clone();
+                }
+                if st.no_am.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+                    row.no_am = st.no_am.clone();
+                }
+            }
+        }
         (rows.into_iter().map(|r| json!(r)).collect(), total)
     } else {
-        let (rows, total) = compute_multi_day_ac_recap(&days, &filter, page, page_size);
+        let (mut rows, total) = compute_multi_day_ac_recap(&days, &filter, page, page_size);
+        let cache = state.cache.read().await;
+        let ac_lookup = build_ac_phone_lookup(&cache);
+        for row in &mut rows {
+            let key = (row.cabang.trim().to_uppercase(), row.nama_ac.trim().to_uppercase());
+            if let Some(live_phone) = ac_lookup.get(&key) {
+                row.no_ac = Some(live_phone.clone());
+            }
+        }
         (rows.into_iter().map(|r| json!(r)).collect(), total)
     };
 
@@ -385,7 +450,13 @@ pub async fn list_tickets(
     );
     let facets = compute_monitoring_facets(&days, &filter);
     let available_dates = state.tickets.available_dates(&state.pool).await;
-    let (tickets, total_count) = compute_multi_day_tickets_page(&days, &filter, page, page_size);
+    let (mut tickets, total_count) = compute_multi_day_tickets_page(&days, &filter, page, page_size);
+    {
+        let cache = state.cache.read().await;
+        for t in &mut tickets {
+            enrich_ticket_dto_from_master(t, &cache);
+        }
+    }
     let total_pages = ((total_count + page_size - 1) / page_size).max(1);
     let all_empty = days.iter().all(|d| d.tickets.is_empty());
     let latest_available_date = if all_empty {
@@ -555,24 +626,10 @@ pub async fn get_ticket_detail(
 
     let mut dto = MonitoringTicketDto::from_snapshot(snap, latest_pull_jam.as_deref());
 
-    // Lengkapi kontak live dari RAM cache
-    if let Some(ref code) = dto.kode_toko {
+    // Lengkapi kontak live dari RAM cache (master_toko lebih prioritas daripada snapshot CSV lama)
+    {
         let cache = state.cache.read().await;
-        if let Some(store) = cache.get_store(code) {
-            dto.no_toko = store.no_toko.clone();
-            if store.nama_ac.is_some() {
-                dto.nama_ac = store.nama_ac.clone();
-            }
-            if dto.no_ac.is_none() {
-                dto.no_ac = store.no_ac.clone();
-            }
-            if store.nama_am.is_some() {
-                dto.nama_am = store.nama_am.clone();
-            }
-            if dto.no_am.is_none() {
-                dto.no_am = store.no_am.clone();
-            }
-        }
+        enrich_ticket_dto_from_master(&mut dto, &cache);
     }
 
     let submission_logs: Vec<Value> = logs_res
@@ -756,20 +813,59 @@ pub async fn patch_ticket(
 }
 
 // ============================================================================
-// WA Templates (RAM-cached + invalidated on write)
+// WA Templates (Pribadi PIC + Bagikan ke PIC Lain + Terakhir Dipakai)
 // ============================================================================
+
+fn is_template_owner(
+    tpl: &WaTemplateRow,
+    user_id: &str,
+    user_nama: &str,
+) -> bool {
+    if let Some(owner) = tpl.owner_user_id.as_deref() {
+        return owner.eq_ignore_ascii_case(user_id);
+    }
+    if let Some(creator) = tpl.created_by.as_deref() {
+        return !creator.eq_ignore_ascii_case("SYSTEM")
+            && creator.trim().eq_ignore_ascii_case(user_nama.trim());
+    }
+    false
+}
 
 /// GET /api/wa/templates
 pub async fn list_wa_templates(
     State(state): State<AppState>,
     jar: CookieJar,
 ) -> Result<Json<Value>, HoError> {
-    let _session = require_ho_session(&jar, &state.config.ho_auth_secret)?;
+    let session = require_ho_session(&jar, &state.config.ho_auth_secret)?;
     let cache = state.cache.read().await;
+
+    let visible_templates: Vec<WaTemplateRow> = cache
+        .wa_templates
+        .iter()
+        .filter(|tpl| {
+            tpl.is_shared
+                || tpl.owner_user_id.is_none()
+                || is_template_owner(tpl, &session.user_id, &session.nama)
+        })
+        .cloned()
+        .collect();
+
+    let last_used_template_id = Uuid::parse_str(&session.user_id)
+        .ok()
+        .and_then(|uid| cache.users_by_id.get(&uid).copied())
+        .and_then(|idx| cache.users.get(idx))
+        .and_then(|u| u.preferensi.get("lastWaTemplateId"))
+        .and_then(|v| v.as_i64())
+        .map(|n| n as i32);
+
     Ok(Json(json!({
         "ok": true,
-        "templates": cache.wa_templates,
+        "templates": visible_templates,
         "tableMissing": cache.wa_table_missing,
+        "currentUserId": session.user_id,
+        "currentUserName": session.nama,
+        "currentUserRole": session.role,
+        "lastUsedTemplateId": last_used_template_id,
     })))
 }
 
@@ -779,6 +875,7 @@ pub struct CreateWaTemplateBody {
     pub kategori: Option<String>,
     pub isi_template: String,
     pub auto_rule: Option<String>,
+    pub is_shared: Option<bool>,
 }
 
 /// POST /api/wa/templates
@@ -800,21 +897,13 @@ pub async fn create_wa_template(
 
     let kategori = body.kategori.as_deref().unwrap_or("ac_followup");
     let auto_rule = body.auto_rule.as_deref().unwrap_or("manual");
-
-    if auto_rule != "manual" {
-        let _ = sqlx::query(
-            "UPDATE public.wa_templates SET auto_rule = 'manual' WHERE auto_rule = $1",
-        )
-        .bind(auto_rule)
-        .execute(&state.pool)
-        .await;
-    }
+    let is_shared = body.is_shared.unwrap_or(false);
 
     let created = sqlx::query_as::<_, WaTemplateRow>(
         r#"
-        INSERT INTO public.wa_templates (nama, kategori, isi_template, auto_rule, is_active, created_by)
-        VALUES ($1, $2, $3, $4, true, $5)
-        RETURNING id, nama, kategori, isi_template, auto_rule, is_active, created_by, updated_at
+        INSERT INTO public.wa_templates (nama, kategori, isi_template, auto_rule, is_active, created_by, owner_user_id, is_shared)
+        VALUES ($1, $2, $3, $4, true, $5, $6, $7)
+        RETURNING id, nama, kategori, isi_template, auto_rule, is_active, created_by, owner_user_id, is_shared, updated_at
         "#,
     )
     .bind(nama)
@@ -822,6 +911,8 @@ pub async fn create_wa_template(
     .bind(isi)
     .bind(auto_rule)
     .bind(&session.nama)
+    .bind(&session.user_id)
+    .bind(is_shared)
     .fetch_one(&state.pool)
     .await
     .map_err(|e| HoError::internal("menyimpan template WA baru", e))?;
@@ -841,6 +932,7 @@ pub struct UpdateWaTemplateBody {
     pub isi_template: Option<String>,
     pub auto_rule: Option<String>,
     pub is_active: Option<bool>,
+    pub is_shared: Option<bool>,
 }
 
 /// PATCH /api/wa/templates/{id}
@@ -850,7 +942,7 @@ pub async fn update_wa_template(
     Path(id): Path<i32>,
     Json(body): Json<UpdateWaTemplateBody>,
 ) -> Result<Json<Value>, HoError> {
-    let _session = require_ho_session(&jar, &state.config.ho_auth_secret)?;
+    let session = require_ho_session(&jar, &state.config.ho_auth_secret)?;
     if id <= 0 {
         return Err(HoError::bad_request(
             "Template Bawaan Lokal",
@@ -859,15 +951,16 @@ pub async fn update_wa_template(
         ));
     }
 
-    if let Some(ref rule) = body.auto_rule {
-        if rule != "manual" {
-            let _ = sqlx::query(
-                "UPDATE public.wa_templates SET auto_rule = 'manual' WHERE auto_rule = $1 AND id <> $2",
-            )
-            .bind(rule)
-            .bind(id)
-            .execute(&state.pool)
-            .await;
+    // Validasi kepemilikan: hanya pemilik template atau super_admin yang boleh mengubah
+    {
+        let cache = state.cache.read().await;
+        if let Some(existing) = cache.wa_templates.iter().find(|t| t.id == id) {
+            let is_owner = is_template_owner(existing, &session.user_id, &session.nama);
+            if !is_owner && session.role != "super_admin" {
+                return Err(HoError::forbidden(
+                    "Template ini milik PIC lain atau bawaan sistem. Gunakan tombol 'Salin ke Template Saya' agar bisa mengubah salinan pribadi Anda.",
+                ));
+            }
         }
     }
 
@@ -880,9 +973,10 @@ pub async fn update_wa_template(
           isi_template = COALESCE($3, isi_template),
           auto_rule = COALESCE($4, auto_rule),
           is_active = COALESCE($5, is_active),
+          is_shared = COALESCE($6, is_shared),
           updated_at = now()
-        WHERE id = $6
-        RETURNING id, nama, kategori, isi_template, auto_rule, is_active, created_by, updated_at
+        WHERE id = $7
+        RETURNING id, nama, kategori, isi_template, auto_rule, is_active, created_by, owner_user_id, is_shared, updated_at
         "#,
     )
     .bind(clean_opt_str(body.nama))
@@ -890,6 +984,7 @@ pub async fn update_wa_template(
     .bind(clean_opt_str(body.isi_template))
     .bind(clean_opt_str(body.auto_rule))
     .bind(body.is_active)
+    .bind(body.is_shared)
     .bind(id)
     .fetch_one(&state.pool)
     .await
@@ -909,13 +1004,25 @@ pub async fn delete_wa_template(
     jar: CookieJar,
     Path(id): Path<i32>,
 ) -> Result<Json<Value>, HoError> {
-    let _session = require_ho_session(&jar, &state.config.ho_auth_secret)?;
+    let session = require_ho_session(&jar, &state.config.ho_auth_secret)?;
     if id <= 0 {
         return Err(HoError::bad_request(
             "ID Template Tidak Valid",
             "Template bawaan lokal tidak dapat dihapus.",
             "Pilih template yang tersimpan di database.",
         ));
+    }
+
+    {
+        let cache = state.cache.read().await;
+        if let Some(existing) = cache.wa_templates.iter().find(|t| t.id == id) {
+            let is_owner = is_template_owner(existing, &session.user_id, &session.nama);
+            if !is_owner && session.role != "super_admin" {
+                return Err(HoError::forbidden(
+                    "Anda hanya dapat menghapus template pribadi milik Anda sendiri.",
+                ));
+            }
+        }
     }
 
     sqlx::query("DELETE FROM public.wa_templates WHERE id = $1")
@@ -926,6 +1033,47 @@ pub async fn delete_wa_template(
 
     let _ = state.cache.refresh_wa_templates(&state.pool).await;
     Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetLastUsedWaTemplateBody {
+    pub template_id: i32,
+}
+
+/// POST /api/wa/templates/last-used
+/// Simpan ID template WA terakhir yang dipakai oleh PIC ke profil preferensi (tanpa rekomendasi otomatis).
+pub async fn set_last_used_wa_template(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Json(body): Json<SetLastUsedWaTemplateBody>,
+) -> Result<Json<Value>, HoError> {
+    let session = require_ho_session(&jar, &state.config.ho_auth_secret)?;
+    if let Ok(uid) = Uuid::parse_str(&session.user_id) {
+        let _ = sqlx::query(
+            r#"
+            UPDATE public.users
+            SET preferensi = jsonb_set(
+                COALESCE(preferensi, '{}'::jsonb),
+                '{lastWaTemplateId}',
+                to_jsonb($1::int),
+                true
+            )
+            WHERE id = $2
+            "#,
+        )
+        .bind(body.template_id)
+        .bind(uid)
+        .execute(&state.pool)
+        .await;
+
+        state.cache.set_user_last_wa_template(uid, body.template_id).await;
+    }
+
+    Ok(Json(json!({
+        "ok": true,
+        "lastUsedTemplateId": body.template_id,
+    })))
 }
 
 // ============================================================================
@@ -1840,5 +1988,594 @@ pub async fn process_special_request(
         "shipment": shipment,
         "updatedBy": session.nama,
         "updatedAt": now.to_rfc3339(),
+    })))
+}
+
+// ============================================================================
+// Pembaruan Nomor WhatsApp AC / AM / Toko Bersama untuk Semua PIC
+// ============================================================================
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateContactPhoneBody {
+    pub scope: Option<String>, // "ac" | "am" | "toko"
+    pub cabang: Option<String>,
+    pub nama_ac: Option<String>,
+    pub nama_am: Option<String>,
+    pub kode_toko: Option<String>,
+    pub phone: String,
+}
+
+/// POST /api/contacts/update — semua PIC dapat memperbarui nomor WA AC/AM/Toko untuk dipakai bersama
+pub async fn update_contact_phone(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Json(body): Json<UpdateContactPhoneBody>,
+) -> Result<Json<Value>, HoError> {
+    let session = require_ho_session(&jar, &state.config.ho_auth_secret)?;
+    let scope = body
+        .scope
+        .as_deref()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| s == "ac" || s == "am" || s == "toko")
+        .unwrap_or_else(|| "ac".to_string());
+
+    let Some(normalized) = normalize_phone(Some(&body.phone)) else {
+        return Err(HoError::bad_request(
+            "Nomor WhatsApp Tidak Valid",
+            "Masukkan nomor WhatsApp aktif minimal 8 digit angka (contoh: 081234567890).",
+            "Periksa kembali digit nomor telepon lalu simpan.",
+        ));
+    };
+    let digits_len = normalized.chars().filter(|c| c.is_ascii_digit()).count();
+    if digits_len < 8 || digits_len > 16 {
+        return Err(HoError::bad_request(
+            "Nomor WhatsApp Tidak Valid",
+            "Panjang nomor WhatsApp harus antara 8 sampai 16 digit angka.",
+            "Periksa kembali nomor telepon yang dimasukkan.",
+        ));
+    }
+
+    let cab_clean = body
+        .cabang
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "-")
+        .map(|s| s.to_uppercase());
+    let ac_clean = body
+        .nama_ac
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "-" && !s.eq_ignore_ascii_case("tanpa nama ac"))
+        .map(str::to_string);
+    let am_clean = body
+        .nama_am
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "-")
+        .map(str::to_string);
+    let kt_clean = body
+        .kode_toko
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "-")
+        .map(|s| s.to_uppercase());
+
+    if scope == "ac" && ac_clean.is_none() && kt_clean.is_none() {
+        return Err(HoError::bad_request(
+            "Nama AC Belum Ditentukan",
+            "Nama AC atau kode toko diperlukan untuk menyimpan nomor WhatsApp AC.",
+            "Pilih baris AC atau isi kode toko terlebih dahulu.",
+        ));
+    }
+    if scope == "am" && am_clean.is_none() && kt_clean.is_none() {
+        return Err(HoError::bad_request(
+            "Nama AM Belum Ditentukan",
+            "Nama AM atau kode toko diperlukan untuk menyimpan nomor WhatsApp AM.",
+            "Pilih baris atau isi kode toko terlebih dahulu.",
+        ));
+    }
+    if scope == "toko" && kt_clean.is_none() {
+        return Err(HoError::bad_request(
+            "Kode Toko Belum Ditentukan",
+            "Kode toko wajib diisi untuk memperbarui nomor WhatsApp toko.",
+            "Pilih toko terlebih dahulu.",
+        ));
+    }
+
+    let recent_cutoff = shift_date(today_date_wib(), -2);
+    let mut updated_stores_count: u64 = 0;
+    let mut updated_tickets_count: u64 = 0;
+
+    match scope.as_str() {
+        "ac" => {
+            if let Some(ref ac) = ac_clean {
+                let res = sqlx::query(
+                    r#"
+                    UPDATE public.master_toko
+                    SET no_ac = $1, updated_at = now()
+                    WHERE UPPER(TRIM(COALESCE(nama_ac, ''))) = UPPER(TRIM($2))
+                      AND ($3::TEXT IS NULL OR UPPER(TRIM(COALESCE(cabang, ''))) = UPPER(TRIM($3)))
+                    "#,
+                )
+                .bind(&normalized)
+                .bind(ac)
+                .bind(&cab_clean)
+                .execute(&state.pool)
+                .await
+                .map_err(|e| HoError::internal("memperbarui nomor AC di master_toko", e))?;
+                updated_stores_count += res.rows_affected();
+
+                let tres = sqlx::query(
+                    r#"
+                    UPDATE public.monitoring_tickets
+                    SET no_ac = $1
+                    WHERE tanggal >= $2
+                      AND UPPER(TRIM(COALESCE(nama_ac, ''))) = UPPER(TRIM($3))
+                      AND ($4::TEXT IS NULL OR UPPER(TRIM(COALESCE(cabang, ''))) = UPPER(TRIM($4)))
+                    "#,
+                )
+                .bind(&normalized)
+                .bind(recent_cutoff)
+                .bind(ac)
+                .bind(&cab_clean)
+                .execute(&state.pool)
+                .await
+                .map_err(|e| HoError::internal("memperbarui nomor AC di tiket terbaru", e))?;
+                updated_tickets_count += tres.rows_affected();
+            }
+
+            if let Some(ref kt) = kt_clean {
+                if updated_stores_count == 0 {
+                    let res = sqlx::query(
+                        r#"
+                        UPDATE public.master_toko
+                        SET no_ac = $1, updated_at = now()
+                        WHERE UPPER(TRIM(kode_toko)) = UPPER(TRIM($2))
+                        "#,
+                    )
+                    .bind(&normalized)
+                    .bind(kt)
+                    .execute(&state.pool)
+                    .await
+                    .map_err(|e| HoError::internal("memperbarui nomor AC toko di master_toko", e))?;
+                    updated_stores_count += res.rows_affected();
+                }
+                if updated_tickets_count == 0 {
+                    let tres = sqlx::query(
+                        r#"
+                        UPDATE public.monitoring_tickets
+                        SET no_ac = $1
+                        WHERE tanggal >= $2
+                          AND UPPER(TRIM(COALESCE(kode_toko, ''))) = UPPER(TRIM($3))
+                        "#,
+                    )
+                    .bind(&normalized)
+                    .bind(recent_cutoff)
+                    .bind(kt)
+                    .execute(&state.pool)
+                    .await
+                    .map_err(|e| HoError::internal("memperbarui nomor AC toko di tiket", e))?;
+                    updated_tickets_count += tres.rows_affected();
+                }
+            }
+        }
+        "am" => {
+            if let Some(ref am) = am_clean {
+                let res = sqlx::query(
+                    r#"
+                    UPDATE public.master_toko
+                    SET no_am = $1, updated_at = now()
+                    WHERE UPPER(TRIM(COALESCE(nama_am, ''))) = UPPER(TRIM($2))
+                      AND ($3::TEXT IS NULL OR UPPER(TRIM(COALESCE(cabang, ''))) = UPPER(TRIM($3)))
+                    "#,
+                )
+                .bind(&normalized)
+                .bind(am)
+                .bind(&cab_clean)
+                .execute(&state.pool)
+                .await
+                .map_err(|e| HoError::internal("memperbarui nomor AM di master_toko", e))?;
+                updated_stores_count += res.rows_affected();
+
+                let tres = sqlx::query(
+                    r#"
+                    UPDATE public.monitoring_tickets
+                    SET no_am = $1
+                    WHERE tanggal >= $2
+                      AND UPPER(TRIM(COALESCE(nama_am, ''))) = UPPER(TRIM($3))
+                      AND ($4::TEXT IS NULL OR UPPER(TRIM(COALESCE(cabang, ''))) = UPPER(TRIM($4)))
+                    "#,
+                )
+                .bind(&normalized)
+                .bind(recent_cutoff)
+                .bind(am)
+                .bind(&cab_clean)
+                .execute(&state.pool)
+                .await
+                .map_err(|e| HoError::internal("memperbarui nomor AM di tiket", e))?;
+                updated_tickets_count += tres.rows_affected();
+            }
+        }
+        "toko" => {
+            if let Some(ref kt) = kt_clean {
+                let res = sqlx::query(
+                    r#"
+                    UPDATE public.master_toko
+                    SET no_toko = $1, updated_at = now()
+                    WHERE UPPER(TRIM(kode_toko)) = UPPER(TRIM($2))
+                    "#,
+                )
+                .bind(&normalized)
+                .bind(kt)
+                .execute(&state.pool)
+                .await
+                .map_err(|e| HoError::internal("memperbarui nomor WA toko di master_toko", e))?;
+                updated_stores_count += res.rows_affected();
+            }
+        }
+        _ => {}
+    }
+
+    let ram_master_hits = state
+        .cache
+        .update_contact_phone_in_ram(
+            &scope,
+            cab_clean.as_deref(),
+            ac_clean.as_deref(),
+            am_clean.as_deref(),
+            kt_clean.as_deref(),
+            Some(&normalized),
+        )
+        .await;
+    let ram_ticket_hits = state
+        .tickets
+        .update_contact_phone_in_ram(
+            &scope,
+            cab_clean.as_deref(),
+            ac_clean.as_deref(),
+            am_clean.as_deref(),
+            kt_clean.as_deref(),
+            Some(&normalized),
+        )
+        .await;
+
+    tracing::info!(
+        pic = %session.nama,
+        scope = %scope,
+        ac = ?ac_clean,
+        cabang = ?cab_clean,
+        phone = %normalized,
+        updated_stores_count,
+        updated_tickets_count,
+        ram_master_hits,
+        ram_ticket_hits,
+        "Kontak WA diperbarui oleh PIC untuk dipakai bersama"
+    );
+
+    Ok(Json(json!({
+        "ok": true,
+        "scope": scope,
+        "phone": normalized,
+        "updatedStoresCount": updated_stores_count,
+        "updatedTicketsCount": updated_tickets_count,
+        "updatedBy": session.nama,
+    })))
+}
+
+// ============================================================================
+// Daftar Pesanan yang Sudah Diproses Anak Toko / AC / AM (Cek Cepat Atasan)
+// ============================================================================
+
+#[derive(Deserialize)]
+pub struct TempadResponsesQuery {
+    pub tanggal: Option<String>,
+    #[serde(rename = "includeYesterday")]
+    pub include_yesterday: Option<String>,
+    #[serde(rename = "dateFrom")]
+    pub date_from: Option<String>,
+    #[serde(rename = "dateTo")]
+    pub date_to: Option<String>,
+    pub pic: Option<String>,
+    pub role: Option<String>, // ALL | TOKO | AC_AM
+    pub status: Option<String>,
+    pub q: Option<String>,
+    pub fresh: Option<String>,
+}
+
+fn derive_tempad_choice(
+    actor_role: &str,
+    kendala: Option<&str>,
+    submitted_status: Option<&str>,
+    current_status: &str,
+) -> &'static str {
+    let u = kendala.map(|s| s.trim().to_uppercase()).unwrap_or_default();
+    if u.starts_with("[REQ BATAL]") {
+        return "REQ BATAL";
+    }
+    if u.starts_with("[BARANG SUDAH DITERIMA TIDAK BISA POD]") {
+        return "TIDAK BISA POD";
+    }
+    if u.starts_with("[AKAN DIKIRIM]") {
+        return "AKAN DIKIRIM";
+    }
+    if u.starts_with("[SELESAI KIRIM]") {
+        return "SELESAI KIRIM";
+    }
+    if u.starts_with("[BARANG DARI DC BELUM DIKIRIM]") {
+        return "DC BELUM KIRIM";
+    }
+    let st_lower = current_status.trim().to_lowercase();
+    if matches!(
+        st_lower.as_str(),
+        "sudah batal" | "pembatalan selesai" | "pembatalan ditolak"
+    ) {
+        return "REQ BATAL";
+    }
+    if matches!(
+        st_lower.as_str(),
+        "sudah dikirim" | "titik sudah disesuaikan" | "pod ditolak" | "status pesanan sudah selesai"
+    ) {
+        return "TIDAK BISA POD";
+    }
+    if actor_role == "TOKO" {
+        return "LAPORAN TOKO";
+    }
+    if let Some(sub_st) = submitted_status.map(|s| s.trim().to_lowercase()) {
+        if sub_st == "proses" {
+            return "AKAN DIKIRIM";
+        }
+    }
+    "KONFIRMASI AC/AM"
+}
+
+fn clean_kendala_for_display(raw: Option<&str>) -> String {
+    let t = raw.map(str::trim).unwrap_or("");
+    if t.is_empty() {
+        return String::new();
+    }
+    let mut rest = t;
+    for prefix in [
+        "[REQ BATAL]",
+        "[BARANG SUDAH DITERIMA TIDAK BISA POD]",
+        "[AKAN DIKIRIM]",
+        "[SELESAI KIRIM]",
+        "[BARANG DARI DC BELUM DIKIRIM]",
+    ] {
+        if rest.to_uppercase().starts_with(prefix) {
+            rest = rest[prefix.len()..].trim();
+            break;
+        }
+    }
+    if let Some(after_open) = rest.strip_prefix('(') {
+        if let Some(close_idx) = after_open.find(')') {
+            let after_paren = after_open[close_idx + 1..].trim();
+            if !after_paren.is_empty() {
+                return after_paren.to_string();
+            }
+            return after_open[..close_idx].trim().to_string();
+        }
+    }
+    rest.to_string()
+}
+
+/// GET /api/monitoring/tempad-responses — daftar cepat semua pesanan yang sudah diisi Anak Toko / AC / AM
+pub async fn list_tempad_responses(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Query(q): Query<TempadResponsesQuery>,
+) -> Result<Json<Value>, HoError> {
+    let _session = require_ho_session(&jar, &state.config.ho_auth_secret)?;
+    let mq = MonitoringQuery {
+        mode: None,
+        tanggal: q.tanggal.clone(),
+        include_yesterday: q.include_yesterday.clone(),
+        date_from: q.date_from.clone(),
+        date_to: q.date_to.clone(),
+        tipe: None,
+        jam: None,
+        sla: None,
+        status: None,
+        pic: None,
+        region: None,
+        cabang: None,
+        nama_am: None,
+        nama_ac: None,
+        ship_date: None,
+        order_type: None,
+        status_pusat: None,
+        source: None,
+        q: None,
+        sort_by: None,
+        sort_dir: None,
+        page: None,
+        page_size: None,
+        hide_sampai_tujuan: None,
+        fresh: q.fresh.clone(),
+    };
+    let (_primary, dates) = resolve_query_dates(&mq);
+    let fresh = q.fresh.as_deref() == Some("1");
+
+    let days = state
+        .tickets
+        .get_days(&state.pool, &dates, fresh)
+        .await
+        .map_err(|e| HoError::internal("memuat data respon TemPad", e))?;
+
+    // Ambil log terbaru tempad_submission_logs agar tetap mendeteksi pesanan yang sempat di-update lagi oleh PIC HO
+    let min_date = *dates.iter().min().unwrap_or(&today_date_wib());
+    let max_date = *dates.iter().max().unwrap_or(&today_date_wib());
+    let logs = sqlx::query_as::<_, SubmissionLogRow>(
+        r#"
+        SELECT DISTINCT ON (tanggal, shipment)
+          id, tanggal, shipment, kode_toko, actor_role, actor_name, actor_position,
+          submitted_status, submitted_kondisi_motor, submitted_jumlah_personil,
+          submitted_grouping, submitted_kendala, created_at
+        FROM public.tempad_submission_logs
+        WHERE tanggal BETWEEN $1 AND $2
+        ORDER BY tanggal DESC, shipment ASC, created_at DESC
+        "#,
+    )
+    .bind(min_date)
+    .bind(max_date)
+    .fetch_all(&state.pool)
+    .await
+    .unwrap_or_default();
+
+    let log_map: HashMap<(NaiveDate, String), SubmissionLogRow> = logs
+        .into_iter()
+        .map(|l| ((l.tanggal, l.shipment.trim().to_uppercase()), l))
+        .collect();
+
+    let pic_filter = opt_filter(q.pic.as_deref());
+    let role_filter = q
+        .role
+        .as_deref()
+        .map(|s| s.trim().to_uppercase())
+        .unwrap_or_else(|| "ALL".to_string());
+    let status_filter = opt_filter(q.status.as_deref());
+    let needle = q
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_lowercase());
+
+    let mut toko_count = 0i64;
+    let mut ac_am_count = 0i64;
+    let mut status_set: BTreeSet<String> = BTreeSet::new();
+
+    let master = state.cache.read().await;
+    let mut entries: Vec<(chrono::DateTime<chrono::Utc>, Value)> = Vec::new();
+
+    for day in &days {
+        let lp = day.latest_pull_jam.as_deref();
+        for t in &day.tickets {
+            if let Some(ref pf) = pic_filter {
+                let tp = t.pic.as_deref().map(str::trim).unwrap_or("");
+                if pf.eq_ignore_ascii_case("Belum Dipetakan") {
+                    if !tp.is_empty() {
+                        continue;
+                    }
+                } else if !tp.eq_ignore_ascii_case(pf) {
+                    continue;
+                }
+            }
+
+            let log_opt = log_map.get(&(t.tanggal, t.shipment.trim().to_uppercase()));
+            let actor_role_opt: Option<String> = if let Some(l) = log_opt {
+                Some(l.actor_role.trim().to_uppercase())
+            } else {
+                infer_tempad_actor_kind(t).map(|k| k.to_string())
+            };
+
+            let Some(actor_role) = actor_role_opt else {
+                continue;
+            };
+
+            if actor_role == "TOKO" {
+                toko_count += 1;
+            } else {
+                ac_am_count += 1;
+            }
+            status_set.insert(t.status.trim().to_string());
+
+            match role_filter.as_str() {
+                "TOKO" if actor_role != "TOKO" => continue,
+                "AC_AM" if actor_role == "TOKO" => continue,
+                _ => {}
+            }
+
+            if let Some(ref sf) = status_filter {
+                if !t.status.trim().eq_ignore_ascii_case(sf) {
+                    continue;
+                }
+            }
+
+            let actor_name = log_opt
+                .map(|l| l.actor_name.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    let raw_by = t.updated_by.as_deref().unwrap_or("").trim();
+                    raw_by
+                        .split_once(':')
+                        .map(|(_, right)| right.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| t.nama_pejabat.clone())
+                        .or_else(|| {
+                            if actor_role == "AC" {
+                                t.nama_ac.clone()
+                            } else if actor_role == "AM" {
+                                t.nama_am.clone()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or_else(|| "-".to_string())
+                });
+
+            let actor_position = log_opt.and_then(|l| l.actor_position.clone());
+            let tempad_submitted_at = log_opt
+                .map(|l| l.created_at)
+                .unwrap_or(t.updated_at);
+            let tempad_choice = derive_tempad_choice(
+                &actor_role,
+                t.kendala
+                    .as_deref()
+                    .or_else(|| log_opt.and_then(|l| l.submitted_kendala.as_deref())),
+                log_opt.map(|l| l.submitted_status.as_str()),
+                &t.status,
+            );
+            let clean_kendala = clean_kendala_for_display(t.kendala.as_deref());
+
+            let mut dto = MonitoringTicketDto::from_snapshot(t.clone(), lp);
+            enrich_ticket_dto_from_master(&mut dto, &master);
+
+            if let Some(ref q_needle) = needle {
+                let hit = dto.shipment.to_lowercase().contains(q_needle)
+                    || dto.kode_toko.as_deref().unwrap_or("").to_lowercase().contains(q_needle)
+                    || dto.nama_toko.as_deref().unwrap_or("").to_lowercase().contains(q_needle)
+                    || dto.nama_konsumen.as_deref().unwrap_or("").to_lowercase().contains(q_needle)
+                    || dto.nama_ac.as_deref().unwrap_or("").to_lowercase().contains(q_needle)
+                    || dto.cabang.as_deref().unwrap_or("").to_lowercase().contains(q_needle)
+                    || dto.grouping.as_deref().unwrap_or("").to_lowercase().contains(q_needle)
+                    || dto.kendala.as_deref().unwrap_or("").to_lowercase().contains(q_needle)
+                    || dto.status.to_lowercase().contains(q_needle)
+                    || actor_name.to_lowercase().contains(q_needle);
+                if !hit {
+                    continue;
+                }
+            }
+
+            entries.push((
+                tempad_submitted_at,
+                json!({
+                    "actorRole": actor_role,
+                    "actorName": actor_name,
+                    "actorPosition": actor_position,
+                    "tempadChoice": tempad_choice,
+                    "tempadSubmittedAt": tempad_submitted_at.to_rfc3339(),
+                    "submittedGrouping": log_opt.and_then(|l| l.submitted_grouping.clone()),
+                    "submittedKendala": log_opt.and_then(|l| l.submitted_kendala.clone()),
+                    "cleanKendala": clean_kendala,
+                    "ticket": dto,
+                }),
+            ));
+        }
+    }
+
+    entries.sort_by(|a, b| b.0.cmp(&a.0));
+    let total_matched = entries.len();
+    let rows: Vec<Value> = entries.into_iter().take(400).map(|(_, v)| v).collect();
+
+    Ok(Json(json!({
+        "ok": true,
+        "totalAll": toko_count + ac_am_count,
+        "tokoCount": toko_count,
+        "acAmCount": ac_am_count,
+        "matchedCount": total_matched,
+        "truncated": total_matched > rows.len(),
+        "availableStatuses": status_set.into_iter().collect::<Vec<_>>(),
+        "items": rows,
     })))
 }
