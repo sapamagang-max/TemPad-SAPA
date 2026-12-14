@@ -1,4 +1,32 @@
-import type { MonitoringTicket } from "@/types/database";
+import type { DropdownOptionItem, MonitoringTicket } from "@/types/database";
+
+export const REQ_BATAL_INFO_TEXT =
+  "Pilih Status Pesanan [REQ BATAL] agar bisa langsung diproses tim HO Digital Store";
+
+const EXCLUDED_AC_DELIVERY_GROUPING_KEYWORDS = [
+  "pembatalan",
+  "req batal",
+  "request batal",
+  "batal",
+  "cancel",
+];
+
+/**
+ * Menyaring opsi Grouping Kendala untuk status pengiriman AC/AM (AKAN DIKIRIM / SELESAI KIRIM)
+ * agar pilihan pembatalan (seperti "Pembatalan Order") tidak muncul ganda, karena AC/AM
+ * sudah memiliki status khusus [REQ BATAL] dengan daftar alasan tersendiri.
+ */
+export function filterAcDeliveryGroupingOptions(
+  options: DropdownOptionItem[]
+): DropdownOptionItem[] {
+  return options.filter((opt) => {
+    const lower = opt.label.trim().toLowerCase();
+    if (!lower) return false;
+    return !EXCLUDED_AC_DELIVERY_GROUPING_KEYWORDS.some((kw) =>
+      lower.includes(kw)
+    );
+  });
+}
 
 export type AcOrderStatus =
   | ""

@@ -11,6 +11,7 @@ import {
   Copy,
   GripVertical,
   Image as ImageIcon,
+  Info,
   Loader2,
   Plus,
   Save,
@@ -21,10 +22,13 @@ import {
 import {
   AC_ORDER_STATUS_OPTIONS,
   buildSistemSapaPayloadFromAcSheet,
+  filterAcDeliveryGroupingOptions,
   getAcStatusMeta,
   parseTicketToAcSpreadsheet,
+  REQ_BATAL_INFO_TEXT,
   type AcOrderStatus,
 } from "@/lib/ac-am-status";
+import type { ManualTicketDraftForProof } from "@/components/AddAcTicketModal";
 import {
   columnIndexToLetter,
   getColumnWidth,
@@ -93,6 +97,8 @@ interface AcAmSpreadsheetProps {
   showFormulaBar?: boolean;
   referenceDate?: string;
   supervisorName?: string;
+  pendingAutoProofDraft?: ManualTicketDraftForProof | null;
+  onConsumedAutoProofDraft?: () => void;
 }
 
 function getTicketProofKey(ticket: MonitoringTicket): string {
@@ -134,6 +140,8 @@ export function AcAmSpreadsheet({
   showFormulaBar = true,
   referenceDate,
   supervisorName,
+  pendingAutoProofDraft = null,
+  onConsumedAutoProofDraft,
 }: AcAmSpreadsheetProps) {
   const [drafts, setDrafts] = useState<Record<number, SheetRowDraft>>({});
   const [drawerTicketId, setDrawerTicketId] = useState<number | null>(null);
@@ -164,6 +172,32 @@ export function AcAmSpreadsheet({
   const [addError, setAddError] = useState<string | null>(null);
 
   const popoverRef = useRef<HTMLDivElement | null>(null);
+
+  // Filter Grouping Kendala agar opsi Pembatalan tidak tampil ganda saat pilih AKAN DIKIRIM / SELESAI KIRIM
+  const deliveryGroupingOptions = useMemo(
+    () => filterAcDeliveryGroupingOptions(groupingOptions),
+    [groupingOptions]
+  );
+
+  // Auto-buka drawer bukti jika AC/AM baru menambah baris manual berstatus REQ BATAL
+  useEffect(() => {
+    if (!pendingAutoProofDraft) return;
+    const found = tickets.some((t) => t.id === pendingAutoProofDraft.ticketId);
+    if (!found) return;
+    const id = window.setTimeout(() => {
+      setDrafts((prev) => ({
+        ...prev,
+        [pendingAutoProofDraft.ticketId]: {
+          statusPesanan: pendingAutoProofDraft.statusPesanan,
+          kategoriAlasan: pendingAutoProofDraft.kategoriAlasan,
+          deskripsi: pendingAutoProofDraft.deskripsi,
+        },
+      }));
+      setDrawerTicketId(pendingAutoProofDraft.ticketId);
+      onConsumedAutoProofDraft?.();
+    }, 0);
+    return () => window.clearTimeout(id);
+  }, [pendingAutoProofDraft, tickets, onConsumedAutoProofDraft]);
 
   useEffect(() => {
     if (!popover) return;
@@ -851,7 +885,9 @@ export function AcAmSpreadsheet({
                     ? "border-blue-300 bg-blue-50 text-[#00529B] hover:bg-blue-100"
                     : hasApproval
                       ? "border-emerald-300 bg-emerald-50 text-[#107C41] hover:bg-emerald-100"
-                      : "border-slate-200 bg-slate-50/80 text-slate-600 hover:border-slate-300 hover:bg-slate-100"
+                      : isDirty
+                        ? "border-blue-300 bg-blue-50/45 text-slate-700 hover:bg-blue-50"
+                        : "border-slate-200 bg-slate-50/80 text-slate-600 hover:border-slate-300 hover:bg-slate-100"
               }`}
             >
               <span className="inline-flex min-w-0 items-center gap-1.5 truncate">
@@ -925,9 +961,15 @@ export function AcAmSpreadsheet({
                   }
                 }
               }}
-              placeholder="Ketik kendala..."
+              placeholder={
+                isDirty ? "Isi kendala (disarankan)..." : "Ketik kendala..."
+              }
               aria-label={`Deskripsi ${ticket.shipment}`}
-              className={`w-full bg-transparent px-2 text-slate-900 placeholder:text-slate-400 focus:outline-none ${
+              className={`w-full rounded px-2 text-slate-900 placeholder:text-slate-400 focus:outline-none ${
+                isDirty && !row.deskripsi.trim()
+                  ? "bg-blue-50/40 ring-1 ring-inset ring-blue-200"
+                  : "bg-transparent"
+              } ${
                 layoutPrefs.density === "compact"
                   ? "py-1 text-[12px]"
                   : "py-1.5 text-[13px]"
@@ -1097,6 +1139,7 @@ export function AcAmSpreadsheet({
               {visibleColumns.map((colId, idx) => {
                 const letter = columnIndexToLetter(idx);
                 const stickyLeft = stickyOffsets[colId];
+                const isStickyRight = colId === "aksi" && stickyLeft === undefined;
                 const isFrozenEdge = colId === lastFrozenColId;
                 const isDragTarget =
                   dragOverCol === colId && draggingCol !== colId;
@@ -1129,16 +1172,22 @@ export function AcAmSpreadsheet({
                     style={
                       stickyLeft !== undefined
                         ? { position: "sticky", left: stickyLeft, zIndex: 25 }
-                        : undefined
+                        : isStickyRight
+                          ? { position: "sticky", right: 0, zIndex: 25 }
+                          : undefined
                     }
                     title={`Seret kolom ${letter} (${SHEET_COLUMN_MAP[colId].label}) untuk ubah urutan • Tarik tepi kanan untuk ubah lebar`}
                     className={`relative cursor-grab border-b border-r border-slate-300 py-1 active:cursor-grabbing ${
                       isDragTarget
                         ? "bg-blue-200 text-[#00529B]"
-                        : stickyLeft !== undefined
+                        : stickyLeft !== undefined || isStickyRight
                           ? "bg-[#E2E8F0] text-slate-700"
                           : "bg-[#F1F5F9]"
-                    } ${isFrozenEdge ? "border-r-2 border-r-slate-400" : ""}`}
+                    } ${isFrozenEdge ? "border-r-2 border-r-slate-400" : ""} ${
+                      isStickyRight
+                        ? "border-l border-l-slate-300 shadow-[-4px_0_8px_-4px_rgba(15,23,42,0.14)]"
+                        : ""
+                    }`}
                   >
                     <span className="inline-flex items-center gap-0.5">
                       <GripVertical
@@ -1173,6 +1222,7 @@ export function AcAmSpreadsheet({
               {visibleColumns.map((colId) => {
                 const colDef = SHEET_COLUMN_MAP[colId];
                 const stickyLeft = stickyOffsets[colId];
+                const isStickyRight = colId === "aksi" && stickyLeft === undefined;
                 const isFrozenEdge = colId === lastFrozenColId;
                 const isSorted = sortState?.colId === colId;
 
@@ -1190,10 +1240,16 @@ export function AcAmSpreadsheet({
                     style={
                       stickyLeft !== undefined
                         ? { position: "sticky", left: stickyLeft, zIndex: 25 }
-                        : undefined
+                        : isStickyRight
+                          ? { position: "sticky", right: 0, zIndex: 25 }
+                          : undefined
                     }
                     className={`relative border-b border-b-slate-400 border-r ${headerBgClass} ${
                       isFrozenEdge ? "border-r-2 border-r-emerald-500" : ""
+                    } ${
+                      isStickyRight
+                        ? "border-l border-l-slate-600 shadow-[-4px_0_8px_-4px_rgba(15,23,42,0.22)]"
+                        : ""
                     }`}
                   >
                     {colDef.sortable ? (
@@ -1290,6 +1346,7 @@ export function AcAmSpreadsheet({
                   {visibleColumns.map((colId, colIdx) => {
                     const colLetter = columnIndexToLetter(colIdx);
                     const stickyLeft = stickyOffsets[colId];
+                    const isStickyRight = colId === "aksi" && stickyLeft === undefined;
                     const isFrozenEdge = colId === lastFrozenColId;
                     const isActive =
                       activeCell?.ticketId === ticket.id &&
@@ -1310,11 +1367,17 @@ export function AcAmSpreadsheet({
                         style={
                           stickyLeft !== undefined
                             ? { position: "sticky", left: stickyLeft, zIndex: 5 }
-                            : undefined
+                            : isStickyRight
+                              ? { position: "sticky", right: 0, zIndex: 8 }
+                              : undefined
                         }
                         className={`border-b border-r border-slate-200 align-middle ${
-                          stickyLeft !== undefined ? stickyBg : ""
+                          stickyLeft !== undefined || isStickyRight ? stickyBg : ""
                         } ${isFrozenEdge ? "border-r-2 border-r-slate-300" : ""} ${
+                          isStickyRight
+                            ? "border-l border-l-slate-300 shadow-[-4px_0_8px_-4px_rgba(15,23,42,0.12)]"
+                            : ""
+                        } ${
                           isActive
                             ? "sheet-cell-active"
                             : colDef.editable
@@ -1362,8 +1425,14 @@ export function AcAmSpreadsheet({
                 ? "Status Pesanan"
                 : activeStatusMeta?.needsCategory === "REQ_BATAL"
                   ? "Kategori Alasan Req Batal"
-                  : "Grouping Kendala (SistemSAPA)"}
+                  : "Kategori / Grouping Pengiriman"}
             </p>
+            {popover.column === "STATUS" && (
+              <p className="mb-1.5 flex items-start gap-1 rounded-lg border border-blue-200 bg-blue-50/80 px-2 py-1 text-[10.5px] font-semibold leading-snug text-[#00529B]">
+                <Info className="mt-0.5 h-3 w-3 shrink-0" aria-hidden="true" />
+                <span>{REQ_BATAL_INFO_TEXT}</span>
+              </p>
+            )}
             <div className="relative">
               <Search
                 className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400"
@@ -1425,7 +1494,7 @@ export function AcAmSpreadsheet({
                 })
               : (activeStatusMeta?.needsCategory === "REQ_BATAL"
                   ? reqBatalOptions
-                  : groupingOptions
+                  : deliveryGroupingOptions
                 )
                   .filter((opt) =>
                     opt.label

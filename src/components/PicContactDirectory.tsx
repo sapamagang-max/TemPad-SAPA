@@ -1081,9 +1081,9 @@ export function PicContactDirectory({
         </div>
       )}
 
-      {/* Floating Smart Recommendation Mini-Bubble beside/above FAB */}
+      {/* Floating Smart Recommendation Mini-Bubble beside/above FAB (hanya di layar >= sm agar tidak menutupi form HP) */}
       {showFloatingRecBubble && primaryRecommendation && (
-        <div className="pic-rec-pop pic-rec-card flex max-w-[270px] items-center gap-2 rounded-2xl border border-emerald-300 bg-white px-3 py-2 text-left shadow-xl">
+        <div className="pic-rec-pop pic-rec-card hidden max-w-[270px] items-center gap-2 rounded-2xl border border-emerald-300 bg-white px-3 py-2 text-left shadow-xl sm:flex">
           <button
             type="button"
             onClick={() => setIsOpen(true)}
