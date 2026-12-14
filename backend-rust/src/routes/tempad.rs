@@ -1104,6 +1104,27 @@ pub async fn get_options(State(state): State<AppState>) -> Json<Value> {
         }
     }
 
+    let workflow_nodes_src = if cache.workflow_nodes.is_empty() {
+        crate::cache::default_workflow_nodes()
+    } else {
+        cache.workflow_nodes.clone()
+    };
+    let workflow_nodes: Vec<Value> = workflow_nodes_src
+        .into_iter()
+        .filter(|n| n.is_active)
+        .map(|n| {
+            json!({
+                "id": n.id,
+                "triggerKey": n.trigger_key,
+                "actionLabel": n.action_label,
+                "nextStatus": n.next_status,
+                "badgeTone": n.badge_tone,
+                "marksProcessed": n.marks_processed,
+                "urutan": n.urutan,
+            })
+        })
+        .collect();
+
     Json(json!({
         "ok": true,
         "options": {
@@ -1113,7 +1134,8 @@ pub async fn get_options(State(state): State<AppState>) -> Json<Value> {
             "status_konfirmasi": status_konfirmasi,
             "alasan_req_batal": alasan_req_batal,
             "alasan_pembatalan": alasan_pembatalan,
-        }
+        },
+        "workflowNodes": workflow_nodes,
     }))
 }
 

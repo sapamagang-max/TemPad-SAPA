@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use crate::{
     auth::require_ho_session,
+    cache::default_workflow_nodes,
     error::HoError,
     models::{shift_date, today_date_wib},
     routes::{ho_auth::normalize_preferences_json, AppState},
@@ -111,10 +112,19 @@ pub async fn bento(
         .await
         .ok();
 
+    let workflow_nodes = {
+        let cache = state.cache.read().await;
+        if cache.workflow_nodes.is_empty() {
+            default_workflow_nodes()
+        } else {
+            cache.workflow_nodes.clone()
+        }
+    };
+
     let computed = compute_bento(&day, &normalized_pic);
     let (special_requests_summary, _) = match yesterday_day.as_deref() {
-        Some(yday) => compute_special_requests(&[(&day, false), (yday, true)]),
-        None => compute_special_requests(&[(&day, false)]),
+        Some(yday) => compute_special_requests(&[(&day, false), (yday, true)], &workflow_nodes),
+        None => compute_special_requests(&[(&day, false)], &workflow_nodes),
     };
 
     let my_sla_breakdown: Vec<Value> = computed

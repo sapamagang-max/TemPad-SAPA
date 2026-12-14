@@ -5,6 +5,7 @@ export type SheetColumnId =
   | "nama_konsumen"
   | "sla"
   | "status_pesanan"
+  | "proses_pic"
   | "kategori_alasan"
   | "bukti_otorisasi"
   | "deskripsi"
@@ -96,6 +97,17 @@ export const SHEET_COLUMNS: SheetColumnDef[] = [
     defaultVisible: true,
     sortable: true,
     editable: true,
+  },
+  {
+    id: "proses_pic",
+    label: "Proses PIC HO",
+    shortLabel: "Proses PIC",
+    defaultWidth: 170,
+    minWidth: 132,
+    maxWidth: 300,
+    defaultVisible: true,
+    sortable: true,
+    editable: false,
   },
   {
     id: "kategori_alasan",
@@ -245,6 +257,13 @@ export function readSheetLayoutPrefs(): SheetLayoutPrefs {
     }
     for (const c of SHEET_COLUMNS) {
       if (!order.includes(c.id)) {
+        if (c.id === "proses_pic") {
+          const stIdx = order.indexOf("status_pesanan");
+          if (stIdx >= 0) {
+            order.splice(stIdx + 1, 0, c.id);
+            continue;
+          }
+        }
         if (c.id === "bukti_otorisasi") {
           const descIdx = order.indexOf("deskripsi");
           if (descIdx >= 0) {

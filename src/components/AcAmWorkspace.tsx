@@ -41,8 +41,10 @@ import {
 import { AcStoreSummaryList } from "@/components/AcStoreSummaryList";
 import { PicContactDirectory } from "@/components/PicContactDirectory";
 import {
+  isTrackableAcPengajuan,
   parseTicketToAcSpreadsheet,
   REQ_BATAL_INFO_TEXT,
+  resolvePicProgressForAc,
 } from "@/lib/ac-am-status";
 import { getWibTimeTag } from "@/lib/date";
 import { readDeviceCache, writeDeviceCache } from "@/lib/device-cache";
@@ -60,10 +62,11 @@ import type {
   AcStoreSummaryItem,
   DropdownOptionItem,
   MonitoringTicket,
+  PublicWorkflowNode,
   SupervisorSession,
 } from "@/types/database";
 
-const AC_OPTIONS_CACHE_KEY = "tempad_sapa_ac_options_v1";
+const AC_OPTIONS_CACHE_KEY = "tempad_sapa_ac_options_v2";
 const AC_VIEW_LAYOUT_STORAGE_KEY = "tempad_sapa_ac_view_layout_v1";
 const AC_OPTIONS_TTL_MS = 30 * 60 * 1000;
 const AC_SUMMARY_TTL_MS = 5 * 60 * 1000;
@@ -92,14 +95,22 @@ function getAcSummaryCacheKey(
 interface AcOptionsState {
   grouping: DropdownOptionItem[];
   alasan_req_batal: DropdownOptionItem[];
+  workflowNodes: PublicWorkflowNode[];
 }
 
 const EMPTY_AC_OPTIONS: AcOptionsState = {
   grouping: [],
   alasan_req_batal: [],
+  workflowNodes: [],
 };
 
-type QuickStatusFilter = "ALL" | "BELUM" | "REQ_BATAL" | "KIRIM" | "KEMARIN";
+type QuickStatusFilter =
+  | "ALL"
+  | "BELUM"
+  | "PENGAJUAN"
+  | "REQ_BATAL"
+  | "KIRIM"
+  | "KEMARIN";
 
 interface AcAmWorkspaceProps {
   session: SupervisorSession;
@@ -230,9 +241,12 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
       .then((res) => res.json())
       .then((data) => {
         if (active && data.ok && data.options) {
-          const nextOpts = {
+          const nextOpts: AcOptionsState = {
             grouping: data.options.grouping ?? [],
             alasan_req_batal: data.options.alasan_req_batal ?? [],
+            workflowNodes: Array.isArray(data.workflowNodes)
+              ? data.workflowNodes
+              : [],
           };
           setOptions(nextOpts);
           writeDeviceCache(AC_OPTIONS_CACHE_KEY, nextOpts);
@@ -579,11 +593,13 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
 
   const counts = useMemo(() => {
     let belum = 0;
+    let pengajuan = 0;
     let reqBatal = 0;
     let kirim = 0;
     let kemarin = 0;
     for (const t of tickets) {
       if (t.tanggal && t.tanggal < tanggal) kemarin += 1;
+      if (isTrackableAcPengajuan(t)) pengajuan += 1;
       const parsed = parseTicketToAcSpreadsheet(t);
       if (!parsed.statusPesanan) belum += 1;
       else if (parsed.statusPesanan === "REQ BATAL") reqBatal += 1;
@@ -595,7 +611,7 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
         kirim += 1;
       }
     }
-    return { total: tickets.length, belum, reqBatal, kirim, kemarin };
+    return { total: tickets.length, belum, pengajuan, reqBatal, kirim, kemarin };
   }, [tickets, tanggal]);
 
   const pendingStoreCount = useMemo(
@@ -614,6 +630,9 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
       }
 
       if (quickFilter === "KEMARIN" && !(t.tanggal && t.tanggal < tanggal)) {
+        return false;
+      }
+      if (quickFilter === "PENGAJUAN" && !isTrackableAcPengajuan(t)) {
         return false;
       }
       const parsed = parseTicketToAcSpreadsheet(t);
@@ -651,19 +670,38 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
     });
   }, [stores, searchQuery]);
 
+  const isTicketCompletedForAc = useCallback(
+    (t: MonitoringTicket) => {
+      if (isTicketDone(t.status)) return true;
+      const picProgress = resolvePicProgressForAc(t, options.workflowNodes);
+      return picProgress?.state === "DONE";
+    },
+    [options.workflowNodes]
+  );
+
   const activeFilteredTickets = useMemo(() => {
-    // Jika AC mengklik tab filter spesifik (Batal / Kirim), tampilkan langsung
-    // meskipun status Monitoring otomatis disetel menjadi "Selesai".
-    if (quickFilter === "REQ_BATAL" || quickFilter === "KIRIM") {
+    // Jika AC mengklik tab filter spesifik (Pengajuan / Batal / Kirim), tampilkan langsung
+    // agar AC dapat memantau progres & hasil proses PIC HO tanpa harus membuka lipatan selesai.
+    if (
+      quickFilter === "PENGAJUAN" ||
+      quickFilter === "REQ_BATAL" ||
+      quickFilter === "KIRIM"
+    ) {
       return filteredTickets;
     }
-    return filteredTickets.filter((t) => !isTicketDone(t.status));
-  }, [filteredTickets, quickFilter]);
+    return filteredTickets.filter((t) => !isTicketCompletedForAc(t));
+  }, [filteredTickets, quickFilter, isTicketCompletedForAc]);
 
-  const completedFilteredTickets = useMemo(
-    () => filteredTickets.filter((t) => isTicketDone(t.status)),
-    [filteredTickets]
-  );
+  const completedFilteredTickets = useMemo(() => {
+    if (
+      quickFilter === "PENGAJUAN" ||
+      quickFilter === "REQ_BATAL" ||
+      quickFilter === "KIRIM"
+    ) {
+      return [];
+    }
+    return filteredTickets.filter((t) => isTicketCompletedForAc(t));
+  }, [filteredTickets, quickFilter, isTicketCompletedForAc]);
 
   const activePendingStores = useMemo(
     () =>
@@ -734,6 +772,10 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
             return t.sla ?? "";
           case "status_pesanan":
             return parsed.statusPesanan;
+          case "proses_pic":
+            return (
+              resolvePicProgressForAc(t, options.workflowNodes)?.label ?? ""
+            );
           case "kategori_alasan":
             return parsed.kategoriAlasan;
           case "bukti_otorisasi":
@@ -896,6 +938,7 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
                     [
                       { id: "ALL", label: `Semua ${counts.total}` },
                       { id: "BELUM", label: `Belum ${counts.belum}` },
+                      { id: "PENGAJUAN", label: `Pengajuan ${counts.pengajuan}` },
                       { id: "REQ_BATAL", label: `Batal ${counts.reqBatal}` },
                       { id: "KIRIM", label: `Kirim ${counts.kirim}` },
                       ...(counts.kemarin > 0
@@ -1137,6 +1180,7 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
                     tickets={activeFilteredTickets}
                     groupingOptions={options.grouping}
                     reqBatalOptions={options.alasan_req_batal}
+                    workflowNodes={options.workflowNodes}
                     onAddReqBatalOption={handleAddReqBatalOption}
                     onSaveRow={handleSaveRow}
                     proofsByKey={proofsByKey}
@@ -1152,6 +1196,7 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
                     tickets={activeFilteredTickets}
                     groupingOptions={options.grouping}
                     reqBatalOptions={options.alasan_req_batal}
+                    workflowNodes={options.workflowNodes}
                     layoutPrefs={layoutPrefs}
                     onChangeLayoutPrefs={updateLayoutPrefs}
                     onAddReqBatalOption={handleAddReqBatalOption}
@@ -1197,6 +1242,7 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
                         tickets={completedFilteredTickets}
                         groupingOptions={options.grouping}
                         reqBatalOptions={options.alasan_req_batal}
+                        workflowNodes={options.workflowNodes}
                         onAddReqBatalOption={handleAddReqBatalOption}
                         onSaveRow={handleSaveRow}
                         proofsByKey={proofsByKey}
@@ -1211,6 +1257,7 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
                         tickets={completedFilteredTickets}
                         groupingOptions={options.grouping}
                         reqBatalOptions={options.alasan_req_batal}
+                        workflowNodes={options.workflowNodes}
                         layoutPrefs={layoutPrefs}
                         onChangeLayoutPrefs={updateLayoutPrefs}
                         onAddReqBatalOption={handleAddReqBatalOption}

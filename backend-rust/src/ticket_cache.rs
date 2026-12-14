@@ -18,7 +18,7 @@ use crate::{
     models::{
         get_sla_priority_score, is_sampai_tujuan, is_ticket_done, normalize_jam_sort_key,
         shift_date, today_date_wib, MonitoringTicketDto, PicRecapItem, SnapshotTicketRow,
-        SLA_OPTIONS,
+        WorkflowNodeRow, SLA_OPTIONS,
     },
 };
 
@@ -253,6 +253,19 @@ pub enum SpecialRequestKind {
     Lainnya,
 }
 
+impl SpecialRequestKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SpecialRequestKind::ReqBatal => "REQ_BATAL",
+            SpecialRequestKind::TidakBisaPod => "TIDAK_BISA_POD",
+            SpecialRequestKind::AkanDikirim => "AKAN_DIKIRIM",
+            SpecialRequestKind::SelesaiKirim => "SELESAI_KIRIM",
+            SpecialRequestKind::DcBelum => "DC_BELUM",
+            SpecialRequestKind::Lainnya => "LAINNYA",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SpecialRequestSummary {
@@ -315,16 +328,43 @@ fn split_sub_category_and_desc(rest: &str) -> (Option<String>, String) {
     (None, trimmed.to_string())
 }
 
-fn is_outcome_processed_for_ho(source: &str, status_lower: &str, kind: SpecialRequestKind) -> bool {
-    let is_reopened_or_waiting = matches!(
-        status_lower,
-        "eskalasi pusat bantuan" | "belum" | "menunggu proses" | "diajukan"
-    );
+fn is_outcome_processed_for_ho(
+    source: &str,
+    status_lower: &str,
+    kind: SpecialRequestKind,
+    workflow_nodes: &[WorkflowNodeRow],
+) -> bool {
+    let is_reopened_or_waiting = status_lower.is_empty()
+        || matches!(
+            status_lower,
+            "eskalasi pusat bantuan" | "belum" | "menunggu proses" | "diajukan"
+        );
+    if is_reopened_or_waiting {
+        return false;
+    }
     if source == "AC" || source == "AM" {
         return false;
     }
+
+    let trigger_key = kind.as_str();
+    if let Some(matched) = workflow_nodes.iter().find(|n| {
+        n.is_active
+            && n.trigger_key.eq_ignore_ascii_case(trigger_key)
+            && (n.next_status.trim().eq_ignore_ascii_case(status_lower)
+                || n.action_label.trim().eq_ignore_ascii_case(status_lower))
+    }) {
+        return matched.marks_processed;
+    }
+    if let Some(matched_any) = workflow_nodes.iter().find(|n| {
+        n.is_active
+            && (n.next_status.trim().eq_ignore_ascii_case(status_lower)
+                || n.action_label.trim().eq_ignore_ascii_case(status_lower))
+    }) {
+        return matched_any.marks_processed;
+    }
+
     if source == "HO" {
-        return !is_reopened_or_waiting;
+        return true;
     }
     match kind {
         SpecialRequestKind::ReqBatal => matches!(
@@ -335,12 +375,13 @@ fn is_outcome_processed_for_ho(source: &str, status_lower: &str, kind: SpecialRe
             status_lower,
             "sudah dikirim" | "titik sudah disesuaikan" | "pod ditolak" | "status pesanan sudah selesai"
         ),
-        _ => is_ticket_done(status_lower) && !is_reopened_or_waiting,
+        _ => is_ticket_done(status_lower),
     }
 }
 
 pub fn classify_special_request(
     t: &SnapshotTicketRow,
+    workflow_nodes: &[WorkflowNodeRow],
 ) -> Option<(SpecialRequestKind, bool, Option<String>, String)> {
     let raw_kendala = t.kendala.as_deref().map(str::trim).unwrap_or("");
     let upper_kendala = raw_kendala.to_uppercase();
@@ -351,7 +392,17 @@ pub fn classify_special_request(
     const PREFIX_POD: &str = "[BARANG SUDAH DITERIMA TIDAK BISA POD]";
     const PREFIX_AKAN_KIRIM: &str = "[AKAN DIKIRIM]";
     const PREFIX_SELESAI_KIRIM: &str = "[SELESAI KIRIM]";
+    const PREFIX_SELESAI_DIKIRIM: &str = "[SELESAI DIKIRIM]";
     const PREFIX_DC_BELUM: &str = "[BARANG DARI DC BELUM DIKIRIM]";
+
+    // Pesanan AKAN DIKIRIM / SELESAI KIRIM / SELESAI DIKIRIM tidak perlu follow-up PIC
+    // sehingga tidak masuk ke pantauan Pengajuan & Validasi AC/AM maupun counter Home #06.
+    if upper_kendala.starts_with(PREFIX_AKAN_KIRIM)
+        || upper_kendala.starts_with(PREFIX_SELESAI_KIRIM)
+        || upper_kendala.starts_with(PREFIX_SELESAI_DIKIRIM)
+    {
+        return None;
+    }
 
     if upper_kendala.starts_with(PREFIX_REQ_BATAL)
         || status_lower == "req batal"
@@ -366,7 +417,7 @@ pub fn classify_special_request(
         };
         let (sub_cat, clean) = split_sub_category_and_desc(rest);
         let kind = SpecialRequestKind::ReqBatal;
-        let is_processed = is_outcome_processed_for_ho(src, &status_lower, kind);
+        let is_processed = is_outcome_processed_for_ho(src, &status_lower, kind, workflow_nodes);
         return Some((kind, is_processed, sub_cat, clean));
     }
 
@@ -383,35 +434,29 @@ pub fn classify_special_request(
         };
         let (sub_cat, clean) = split_sub_category_and_desc(rest);
         let kind = SpecialRequestKind::TidakBisaPod;
-        let is_processed = is_outcome_processed_for_ho(src, &status_lower, kind);
-        return Some((kind, is_processed, sub_cat, clean));
-    }
-
-    if upper_kendala.starts_with(PREFIX_AKAN_KIRIM) {
-        let (sub_cat, clean) = split_sub_category_and_desc(&raw_kendala[PREFIX_AKAN_KIRIM.len()..]);
-        let kind = SpecialRequestKind::AkanDikirim;
-        let is_processed = is_outcome_processed_for_ho(src, &status_lower, kind);
-        return Some((kind, is_processed, sub_cat, clean));
-    }
-
-    if upper_kendala.starts_with(PREFIX_SELESAI_KIRIM) {
-        let (sub_cat, clean) =
-            split_sub_category_and_desc(&raw_kendala[PREFIX_SELESAI_KIRIM.len()..]);
-        let kind = SpecialRequestKind::SelesaiKirim;
-        let is_processed = is_outcome_processed_for_ho(src, &status_lower, kind);
+        let is_processed = is_outcome_processed_for_ho(src, &status_lower, kind, workflow_nodes);
         return Some((kind, is_processed, sub_cat, clean));
     }
 
     if upper_kendala.starts_with(PREFIX_DC_BELUM) {
         let (sub_cat, clean) = split_sub_category_and_desc(&raw_kendala[PREFIX_DC_BELUM.len()..]);
         let kind = SpecialRequestKind::DcBelum;
-        let is_processed = is_outcome_processed_for_ho(src, &status_lower, kind);
+        let is_processed = is_outcome_processed_for_ho(src, &status_lower, kind, workflow_nodes);
         return Some((kind, is_processed, sub_cat, clean));
+    }
+
+    if matches!(
+        status_lower.as_str(),
+        "akan dikirim" | "selesai kirim" | "selesai dikirim"
+    ) {
+        return None;
     }
 
     if src == "AC" || src == "AM" {
         let (sub_cat, clean) = split_sub_category_and_desc(raw_kendala);
-        return Some((SpecialRequestKind::Lainnya, false, sub_cat, clean));
+        let is_processed =
+            is_outcome_processed_for_ho(src, &status_lower, SpecialRequestKind::Lainnya, workflow_nodes);
+        return Some((SpecialRequestKind::Lainnya, is_processed, sub_cat, clean));
     }
 
     None
@@ -419,6 +464,7 @@ pub fn classify_special_request(
 
 pub fn compute_special_requests(
     days: &[(&CachedDay, bool)],
+    workflow_nodes: &[WorkflowNodeRow],
 ) -> (SpecialRequestSummary, Vec<SpecialRequestItemDto>) {
     let mut summary = SpecialRequestSummary::default();
     let mut items: Vec<(DateTime<Utc>, SpecialRequestItemDto)> = Vec::new();
@@ -426,7 +472,7 @@ pub fn compute_special_requests(
     for &(day, is_yesterday) in days {
         for t in &day.tickets {
             let Some((kind, is_processed, ac_sub_category, clean_kendala)) =
-                classify_special_request(t)
+                classify_special_request(t, workflow_nodes)
             else {
                 continue;
             };
@@ -3177,5 +3223,72 @@ mod tests {
         assert_eq!(row.status, "Selesai");
         assert_eq!(row.updated_by.as_deref(), Some("TOKO: 1001 - BUDI"));
         assert_eq!(lp.as_deref(), Some("10:00"));
+    }
+
+    #[test]
+    fn special_requests_exclude_akan_dikirim_and_selesai_kirim_and_respect_workflow_nodes() {
+        let nodes = vec![
+            WorkflowNodeRow {
+                id: "rb_pending".to_string(),
+                trigger_key: "REQ_BATAL".to_string(),
+                action_label: "Cek Bukti Dulu".to_string(),
+                next_status: "Cek Bukti Dulu".to_string(),
+                next_grouping: None,
+                badge_tone: "amber".to_string(),
+                marks_processed: false,
+                urutan: 10,
+                pos_x: 0,
+                pos_y: 0,
+                is_active: true,
+            },
+            WorkflowNodeRow {
+                id: "rb_done".to_string(),
+                trigger_key: "REQ_BATAL".to_string(),
+                action_label: "Batal Disetujui".to_string(),
+                next_status: "Batal Disetujui".to_string(),
+                next_grouping: None,
+                badge_tone: "purple".to_string(),
+                marks_processed: true,
+                urutan: 20,
+                pos_x: 0,
+                pos_y: 0,
+                is_active: true,
+            },
+        ];
+
+        let mut t_akan = make_ticket(1, Some("ANA"), Some("AC1"), Some("K001"), "S1", "Reg 1", "DC LOMBOK");
+        t_akan.kendala = Some("[AKAN DIKIRIM] (Kendala Delivery) Segera kirim".to_string());
+        t_akan.updated_by = Some("AC: ABDUL".to_string());
+        assert!(classify_special_request(&t_akan, &nodes).is_none());
+
+        let mut t_selesai = make_ticket(2, Some("ANA"), Some("AC1"), Some("K001"), "S2", "Reg 1", "DC LOMBOK");
+        t_selesai.kendala = Some("[SELESAI KIRIM] Sudah sampai".to_string());
+        t_selesai.updated_by = Some("AC: ABDUL".to_string());
+        assert!(classify_special_request(&t_selesai, &nodes).is_none());
+
+        let mut t_selesai2 = make_ticket(3, Some("ANA"), Some("AC1"), Some("K001"), "S3", "Reg 1", "DC LOMBOK");
+        t_selesai2.kendala = Some("[SELESAI DIKIRIM] Selesai".to_string());
+        t_selesai2.updated_by = Some("AC: ABDUL".to_string());
+        assert!(classify_special_request(&t_selesai2, &nodes).is_none());
+
+        // REQ BATAL baru dari AC -> status Belum -> belum diproses
+        let mut t_req = make_ticket(4, Some("ANA"), Some("AC1"), Some("K001"), "S4", "Reg 1", "DC LOMBOK");
+        t_req.kendala = Some("[REQ BATAL] (Item Kosong) Stok habis".to_string());
+        t_req.status = "Belum".to_string();
+        t_req.updated_by = Some("AC: ABDUL".to_string());
+        let (kind, done, _, _) = classify_special_request(&t_req, &nodes).unwrap();
+        assert_eq!(kind, SpecialRequestKind::ReqBatal);
+        assert!(!done);
+
+        // PIC pilih custom status dengan marks_processed = false -> tetap belum selesai
+        t_req.status = "Cek Bukti Dulu".to_string();
+        t_req.updated_by = Some("ANA".to_string());
+        let (_, done2, _, _) = classify_special_request(&t_req, &nodes).unwrap();
+        assert!(!done2);
+
+        // PIC pilih custom status dengan marks_processed = true -> selesai diproses
+        t_req.status = "Batal Disetujui".to_string();
+        let (_, done3, _, _) = classify_special_request(&t_req, &nodes).unwrap();
+        assert!(done3);
     }
 }

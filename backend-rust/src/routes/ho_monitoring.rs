@@ -1304,9 +1304,20 @@ pub async fn list_special_requests(
         None
     };
 
+    let workflow_nodes_snapshot = {
+        let cache = state.cache.read().await;
+        if cache.workflow_nodes.is_empty() {
+            default_workflow_nodes()
+        } else {
+            cache.workflow_nodes.clone()
+        }
+    };
+
     let (summary, all_items) = match yesterday_day.as_deref() {
-        Some(yday) => compute_special_requests(&[(&today_day, false), (yday, true)]),
-        None => compute_special_requests(&[(&today_day, false)]),
+        Some(yday) => {
+            compute_special_requests(&[(&today_day, false), (yday, true)], &workflow_nodes_snapshot)
+        }
+        None => compute_special_requests(&[(&today_day, false)], &workflow_nodes_snapshot),
     };
 
     let kind_filter = q
@@ -1875,7 +1886,7 @@ pub async fn process_special_request(
         match action_upper.as_str() {
             "MARK_SUDAH_BATAL" => "Sudah Batal".to_string(),
             "MARK_SUDAH_DIKIRIM" => "Sudah Dikirim".to_string(),
-            "REOPEN" => "Eskalasi Pusat Bantuan".to_string(),
+            "REOPEN" => "Belum".to_string(),
             "INLINE_EDIT" => existing_status.clone(),
             _ => {
                 return Err(HoError::bad_request(

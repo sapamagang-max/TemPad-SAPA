@@ -1,4 +1,8 @@
-import type { DropdownOptionItem, MonitoringTicket } from "@/types/database";
+import type {
+  DropdownOptionItem,
+  MonitoringTicket,
+  PublicWorkflowNode,
+} from "@/types/database";
 
 export const REQ_BATAL_INFO_TEXT =
   "Pilih Status Pesanan [REQ BATAL] agar bisa langsung diproses tim HO Digital Store";
@@ -166,41 +170,8 @@ export function parseTicketToAcSpreadsheet(ticket: MonitoringTicket): {
   const rawStatus = ticket.status.trim().toLowerCase();
   const rawGrouping = ticket.grouping?.trim() ?? "";
 
-  if (
-    rawStatus === "sudah batal" ||
-    rawStatus === "pembatalan selesai" ||
-    rawStatus === "pembatalan ditolak"
-  ) {
-    const extracted = extractTagCategoryAndDesc(
-      rawKendala,
-      TAG_REQ_BATAL,
-      rawGrouping
-    );
-    return {
-      statusPesanan: "SUDAH BATAL",
-      kategoriAlasan: extracted.kategoriAlasan,
-      deskripsi: extracted.deskripsi,
-    };
-  }
-
-  if (
-    rawStatus === "sudah dikirim" ||
-    rawStatus === "titik sudah disesuaikan" ||
-    rawStatus === "pod ditolak" ||
-    rawStatus === "status pesanan sudah selesai"
-  ) {
-    const extracted = extractTagCategoryAndDesc(
-      rawKendala,
-      TAG_TIDAK_POD,
-      rawGrouping
-    );
-    return {
-      statusPesanan: "SUDAH DIKIRIM",
-      kategoriAlasan: extracted.kategoriAlasan,
-      deskripsi: extracted.deskripsi,
-    };
-  }
-
+  // Prioritaskan tag eksplisit yang dipilih AC/AM agar pengajuan (REQ BATAL / TIDAK BISA POD / dll.)
+  // tetap terbaca jelas jenis pengajuannya, sementara progres PIC tampil terpisah di kolom/badge "Proses PIC HO".
   if (rawKendala.startsWith(TAG_REQ_BATAL)) {
     const extracted = extractTagCategoryAndDesc(
       rawKendala,
@@ -259,6 +230,31 @@ export function parseTicketToAcSpreadsheet(ticket: MonitoringTicket): {
   }
 
   if (
+    rawStatus === "sudah batal" ||
+    rawStatus === "pembatalan selesai" ||
+    rawStatus === "pembatalan ditolak"
+  ) {
+    return {
+      statusPesanan: "REQ BATAL",
+      kategoriAlasan: rawGrouping,
+      deskripsi: rawKendala,
+    };
+  }
+
+  if (
+    rawStatus === "sudah dikirim" ||
+    rawStatus === "titik sudah disesuaikan" ||
+    rawStatus === "pod ditolak" ||
+    rawStatus === "status pesanan sudah selesai"
+  ) {
+    return {
+      statusPesanan: "BARANG SUDAH DITERIMA TIDAK BISA POD",
+      kategoriAlasan: rawGrouping,
+      deskripsi: rawKendala,
+    };
+  }
+
+  if (
     rawStatus === "selesai" ||
     rawStatus === "done" ||
     rawStatus === "closed"
@@ -290,6 +286,161 @@ export function parseTicketToAcSpreadsheet(ticket: MonitoringTicket): {
     statusPesanan: "",
     kategoriAlasan: rawGrouping,
     deskripsi: rawKendala,
+  };
+}
+
+export interface PicProgressBadgeInfo {
+  state: "WAITING" | "IN_PROGRESS" | "DONE";
+  label: string;
+  pillClass: string;
+  picName: string | null;
+  triggerKey: "REQ_BATAL" | "TIDAK_BISA_POD" | "DC_BELUM" | "LAINNYA";
+}
+
+function getTonePillClass(tone?: string | null): string {
+  switch ((tone ?? "").trim().toLowerCase()) {
+    case "purple":
+      return "border-purple-900 bg-purple-700 text-white";
+    case "emerald":
+    case "green":
+      return "border-emerald-900 bg-emerald-700 text-white";
+    case "red":
+    case "danger":
+      return "border-red-900 bg-[#E31E24] text-white";
+    case "blue":
+      return "border-blue-900 bg-[#00529B] text-white";
+    case "amber":
+    case "yellow":
+      return "border-amber-700 bg-amber-300 text-zinc-950";
+    case "orange":
+      return "border-orange-900 bg-orange-600 text-white";
+    case "teal":
+      return "border-teal-900 bg-teal-600 text-white";
+    case "pink":
+      return "border-pink-900 bg-pink-600 text-white";
+    case "indigo":
+      return "border-indigo-900 bg-indigo-700 text-white";
+    case "zinc":
+      return "border-zinc-900 bg-zinc-700 text-white";
+    default:
+      return "border-emerald-900 bg-emerald-700 text-white";
+  }
+}
+
+export function isTrackableAcPengajuan(ticket: MonitoringTicket): boolean {
+  const parsed = parseTicketToAcSpreadsheet(ticket);
+  return (
+    parsed.statusPesanan === "REQ BATAL" ||
+    parsed.statusPesanan === "BARANG SUDAH DITERIMA TIDAK BISA POD" ||
+    parsed.statusPesanan === "BARANG DARI DC BELUM DIKIRIM"
+  );
+}
+
+/**
+ * Mengurai status proses dari PIC HO untuk ditampilkan kepada AC/AM di TemPad-SAPA
+ * lengkap dengan warna yang diatur Admin pada Flow Node STATUS MONITORING.
+ */
+export function resolvePicProgressForAc(
+  ticket: MonitoringTicket,
+  workflowNodes: PublicWorkflowNode[] = []
+): PicProgressBadgeInfo | null {
+  const parsed = parseTicketToAcSpreadsheet(ticket);
+  const triggerKey: PicProgressBadgeInfo["triggerKey"] | null =
+    parsed.statusPesanan === "REQ BATAL"
+      ? "REQ_BATAL"
+      : parsed.statusPesanan === "BARANG SUDAH DITERIMA TIDAK BISA POD"
+        ? "TIDAK_BISA_POD"
+        : parsed.statusPesanan === "BARANG DARI DC BELUM DIKIRIM"
+          ? "DC_BELUM"
+          : null;
+
+  const rawStatus = (ticket.status ?? "").trim();
+  const statusLower = rawStatus.toLowerCase();
+  const updRaw = (ticket.updated_by ?? "").trim();
+  const updUpper = updRaw.toUpperCase();
+  const isFromField =
+    updUpper.startsWith("AC:") ||
+    updUpper.startsWith("AM:") ||
+    updUpper.startsWith("TOKO:");
+  const picName = updRaw && !isFromField ? updRaw : null;
+
+  const isWaitingStatus =
+    !statusLower ||
+    statusLower === "belum" ||
+    statusLower === "menunggu proses" ||
+    statusLower === "diajukan" ||
+    statusLower === "eskalasi pusat bantuan";
+
+  if (!triggerKey) {
+    // Bukan kategori pengajuan (misal AKAN DIKIRIM / SELESAI KIRIM / kosong)
+    // Tampilkan hanya jika PIC HO sudah menuliskan status khusus non-Belum
+    if (!picName || isWaitingStatus) return null;
+  }
+
+  const effectiveTrigger = triggerKey ?? "LAINNYA";
+
+  if (isWaitingStatus || (isFromField && statusLower === "belum")) {
+    return {
+      state: "WAITING",
+      label: "Belum Diproses PIC",
+      pillClass: "border-amber-400 bg-amber-100 text-amber-950",
+      picName: null,
+      triggerKey: effectiveTrigger,
+    };
+  }
+
+  const matchedNode =
+    workflowNodes.find(
+      (n) =>
+        n.triggerKey.toUpperCase() === effectiveTrigger &&
+        (n.nextStatus.trim().toLowerCase() === statusLower ||
+          n.actionLabel.trim().toLowerCase() === statusLower)
+    ) ??
+    workflowNodes.find(
+      (n) =>
+        n.nextStatus.trim().toLowerCase() === statusLower ||
+        n.actionLabel.trim().toLowerCase() === statusLower
+    ) ??
+    null;
+
+  if (matchedNode) {
+    return {
+      state: matchedNode.marksProcessed ? "DONE" : "IN_PROGRESS",
+      label: rawStatus,
+      pillClass: getTonePillClass(matchedNode.badgeTone),
+      picName,
+      triggerKey: effectiveTrigger,
+    };
+  }
+
+  // Fallback warna bawaan jika node belum dimuat/diubah
+  let fallbackPill = "border-blue-800 bg-[#00529B] text-white";
+  let fallbackDone = true;
+  if (statusLower === "sudah batal" || statusLower === "pembatalan selesai") {
+    fallbackPill = "border-purple-900 bg-purple-700 text-white";
+  } else if (
+    statusLower === "pembatalan ditolak" ||
+    statusLower === "pod ditolak"
+  ) {
+    fallbackPill = "border-red-900 bg-[#E31E24] text-white";
+  } else if (
+    statusLower === "sudah dikirim" ||
+    statusLower === "titik sudah disesuaikan" ||
+    statusLower === "status pesanan sudah selesai" ||
+    statusLower === "selesai"
+  ) {
+    fallbackPill = "border-emerald-900 bg-emerald-700 text-white";
+  } else if (statusLower === "proses") {
+    fallbackPill = "border-blue-800 bg-[#00529B] text-white";
+    fallbackDone = false;
+  }
+
+  return {
+    state: fallbackDone ? "DONE" : "IN_PROGRESS",
+    label: rawStatus,
+    pillClass: fallbackPill,
+    picName,
+    triggerKey: effectiveTrigger,
   };
 }
 

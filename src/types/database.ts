@@ -153,6 +153,16 @@ export interface DropdownOptionItem {
   urutan: number;
 }
 
+export interface PublicWorkflowNode {
+  id: string;
+  triggerKey: string;
+  actionLabel: string;
+  nextStatus: string;
+  badgeTone: string;
+  marksProcessed: boolean;
+  urutan: number;
+}
+
 export interface DropdownOptionsMap {
   status: DropdownOptionItem[];
   kondisi_motor: DropdownOptionItem[];

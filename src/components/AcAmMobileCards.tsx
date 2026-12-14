@@ -24,6 +24,7 @@ import {
   getAcStatusMeta,
   parseTicketToAcSpreadsheet,
   REQ_BATAL_INFO_TEXT,
+  resolvePicProgressForAc,
   type AcOrderStatus,
 } from "@/lib/ac-am-status";
 import {
@@ -37,7 +38,11 @@ import type { AcSpreadsheetSavePayload } from "@/components/AcAmSpreadsheet";
 import type { ManualTicketDraftForProof } from "@/components/AddAcTicketModal";
 import { SlaBadge } from "@/components/SlaBadge";
 import { SyncSourceBadge } from "@/components/SyncSourceBadge";
-import type { DropdownOptionItem, MonitoringTicket } from "@/types/database";
+import type {
+  DropdownOptionItem,
+  MonitoringTicket,
+  PublicWorkflowNode,
+} from "@/types/database";
 
 interface MobileCardDraft {
   statusPesanan: AcOrderStatus;
@@ -49,6 +54,7 @@ interface AcAmMobileCardsProps {
   tickets: MonitoringTicket[];
   groupingOptions: DropdownOptionItem[];
   reqBatalOptions: DropdownOptionItem[];
+  workflowNodes?: PublicWorkflowNode[];
   onAddReqBatalOption: (label: string) => Promise<DropdownOptionItem>;
   onSaveRow: (
     ticket: MonitoringTicket,
@@ -96,6 +102,7 @@ export function AcAmMobileCards({
   tickets,
   groupingOptions,
   reqBatalOptions,
+  workflowNodes = [],
   onAddReqBatalOption,
   onSaveRow,
   proofsByKey,
@@ -358,6 +365,7 @@ export function AcAmMobileCards({
           const isProcessedByHo =
             row.statusPesanan === "SUDAH BATAL" ||
             row.statusPesanan === "SUDAH DIKIRIM";
+          const picProgress = resolvePicProgressForAc(ticket, workflowNodes);
 
           const categoryChoices =
             statusMeta?.needsCategory === "REQ_BATAL"
@@ -465,8 +473,32 @@ export function AcAmMobileCards({
 
               {/* Body Form Ringkas (Dropdown-First — Tidak Panjang ke Bawah!) */}
               <div className="space-y-2.5 p-3">
-                {/* Badge jika sudah diproses HO */}
-                {isProcessedByHo && (
+                {/* Status Proses PIC HO (untuk pengajuan REQ BATAL / Tidak Bisa POD / DC Belum) */}
+                {picProgress ? (
+                  <div
+                    className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-[11px] ${
+                      picProgress.state === "WAITING"
+                        ? "border-amber-200 bg-amber-50/80"
+                        : "border-slate-200 bg-slate-50/90"
+                    }`}
+                  >
+                    <div className="flex flex-col">
+                      <span className="font-bold text-slate-700">
+                        Proses PIC HO
+                      </span>
+                      {picProgress.picName && (
+                        <span className="text-[10px] font-medium text-slate-500">
+                          oleh {picProgress.picName}
+                        </span>
+                      )}
+                    </div>
+                    <span
+                      className={`rounded-full border px-2.5 py-0.5 text-[10.5px] font-extrabold ${picProgress.pillClass}`}
+                    >
+                      {picProgress.label}
+                    </span>
+                  </div>
+                ) : isProcessedByHo ? (
                   <div className="flex items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-[11px]">
                     <span className="font-bold text-emerald-900">
                       Diproses PIC HO:
@@ -479,7 +511,7 @@ export function AcAmMobileCards({
                       {row.statusPesanan}
                     </span>
                   </div>
-                )}
+                ) : null}
 
                 {/* 1. Dropdown Status Pesanan */}
                 <div>

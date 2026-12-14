@@ -26,6 +26,7 @@ import {
   getAcStatusMeta,
   parseTicketToAcSpreadsheet,
   REQ_BATAL_INFO_TEXT,
+  resolvePicProgressForAc,
   type AcOrderStatus,
 } from "@/lib/ac-am-status";
 import type { ManualTicketDraftForProof } from "@/components/AddAcTicketModal";
@@ -45,7 +46,11 @@ import {
 } from "@/components/ProofAuthorizationDrawer";
 import { SlaBadge } from "@/components/SlaBadge";
 import { SyncSourceBadge } from "@/components/SyncSourceBadge";
-import type { DropdownOptionItem, MonitoringTicket } from "@/types/database";
+import type {
+  DropdownOptionItem,
+  MonitoringTicket,
+  PublicWorkflowNode,
+} from "@/types/database";
 
 interface SheetRowDraft {
   statusPesanan: AcOrderStatus;
@@ -78,6 +83,7 @@ interface AcAmSpreadsheetProps {
   tickets: MonitoringTicket[];
   groupingOptions: DropdownOptionItem[];
   reqBatalOptions: DropdownOptionItem[];
+  workflowNodes?: PublicWorkflowNode[];
   layoutPrefs: SheetLayoutPrefs;
   onChangeLayoutPrefs: (
     updater: (prev: SheetLayoutPrefs) => SheetLayoutPrefs
@@ -129,6 +135,7 @@ export function AcAmSpreadsheet({
   tickets,
   groupingOptions,
   reqBatalOptions,
+  workflowNodes = [],
   layoutPrefs,
   onChangeLayoutPrefs,
   onAddReqBatalOption,
@@ -300,6 +307,11 @@ export function AcAmSpreadsheet({
           const bv = (drafts[b.id] ?? parseTicketToAcSpreadsheet(b)).statusPesanan;
           return factor * collator.compare(av, bv);
         }
+        case "proses_pic": {
+          const av = resolvePicProgressForAc(a, workflowNodes)?.label ?? "";
+          const bv = resolvePicProgressForAc(b, workflowNodes)?.label ?? "";
+          return factor * collator.compare(av, bv);
+        }
         case "kategori_alasan": {
           const av = (drafts[a.id] ?? parseTicketToAcSpreadsheet(a)).kategoriAlasan;
           const bv = (drafts[b.id] ?? parseTicketToAcSpreadsheet(b)).kategoriAlasan;
@@ -310,7 +322,7 @@ export function AcAmSpreadsheet({
       }
     });
     return copy;
-  }, [tickets, sortState, drafts]);
+  }, [tickets, sortState, drafts, workflowNodes]);
 
   function handleSort(colId: SheetColumnId) {
     const colDef = SHEET_COLUMN_MAP[colId];
@@ -577,6 +589,14 @@ export function AcAmSpreadsheet({
         return activeTicketForFormula.sla ?? "";
       case "status_pesanan":
         return row.statusPesanan || "(Belum dipilih)";
+      case "proses_pic": {
+        const badge = resolvePicProgressForAc(
+          activeTicketForFormula,
+          workflowNodes
+        );
+        if (!badge) return "—";
+        return badge.picName ? `${badge.label} (PIC: ${badge.picName})` : badge.label;
+      }
       case "kategori_alasan":
         return row.kategoriAlasan || "";
       case "bukti_otorisasi": {
@@ -613,7 +633,7 @@ export function AcAmSpreadsheet({
       default:
         return "";
     }
-  }, [activeCell, activeTicketForFormula, drafts, proofsByKey]);
+  }, [activeCell, activeTicketForFormula, drafts, proofsByKey, workflowNodes]);
 
   const cellPaddingClass =
     layoutPrefs.density === "compact"
@@ -815,6 +835,38 @@ export function AcAmSpreadsheet({
             </button>
           </div>
         );
+
+      case "proses_pic": {
+        const picProgress = resolvePicProgressForAc(ticket, workflowNodes);
+        if (!picProgress) {
+          return (
+            <div className={`${cellPaddingClass} text-xs text-slate-400`}>
+              —
+            </div>
+          );
+        }
+        return (
+          <div className={cellPaddingClass}>
+            <div className="flex flex-col items-start gap-0.5">
+              <span
+                className={`inline-flex max-w-full items-center truncate rounded-full border px-2 py-0.5 text-[11px] font-bold leading-tight ${picProgress.pillClass}`}
+                title={
+                  picProgress.picName
+                    ? `${picProgress.label} • diproses oleh ${picProgress.picName}`
+                    : picProgress.label
+                }
+              >
+                <span className="truncate">{picProgress.label}</span>
+              </span>
+              {picProgress.picName && (
+                <span className="max-w-full truncate text-[10px] font-medium text-slate-500">
+                  oleh {picProgress.picName}
+                </span>
+              )}
+            </div>
+          </div>
+        );
+      }
 
       case "kategori_alasan":
         return (
