@@ -1,4 +1,5 @@
 pub mod ho_admin;
+pub mod ho_analytics;
 pub mod ho_auth;
 pub mod ho_home;
 pub mod ho_monitoring;
@@ -261,6 +262,16 @@ pub fn ho_router(state: AppState) -> Router {
         .route(
             "/upload/schedule/generate",
             post(ho_schedule::generate_fair_schedule),
+        )
+        // Executive BI — Analytics & Laporan (Akses Semua PIC)
+        .route("/analytics/overview", get(ho_analytics::get_analytics_overview))
+        .route(
+            "/analytics/pic-uploads",
+            get(ho_analytics::get_pic_upload_analytics),
+        )
+        .route(
+            "/analytics/drilldown",
+            post(ho_analytics::post_analytics_drilldown),
         )
         // Admin
         .route("/admin/init", get(ho_admin::admin_init))
