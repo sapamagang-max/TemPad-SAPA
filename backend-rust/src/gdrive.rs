@@ -157,6 +157,22 @@ pub struct DriveUploadResult {
     pub shortcut_paths: Vec<String>,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct DriveArchiveFileReceipt {
+    pub file_id: String,
+    pub file_name: String,
+    pub web_view_link: String,
+    pub size_bytes: i64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DriveFileVerifyInfo {
+    pub exists: bool,
+    pub trashed: bool,
+    pub size_bytes: i64,
+    pub web_view_link: Option<String>,
+}
+
 impl GoogleDriveClient {
     pub fn from_config(config: &AppConfig) -> Option<Self> {
         let root_folder_id = config.google_drive_folder_id.clone()?;
@@ -774,6 +790,328 @@ impl GoogleDriveClient {
         }
 
         Ok((bytes, content_type))
+    }
+
+    // ========================================================================
+    // Pusat Data Monitoring — Operasi Arsip (Ensure Path, Upsert In-Place, Verify, Download)
+    // ========================================================================
+
+    pub async fn ensure_archive_path(
+        &self,
+        segments: &[String],
+    ) -> Result<(String, String), String> {
+        let token = self.get_access_token().await?;
+        self.ensure_path(&token, segments).await
+    }
+
+    async fn find_file_in_folder(
+        &self,
+        token: &str,
+        parent_folder_id: &str,
+        file_name: &str,
+    ) -> Result<Option<String>, String> {
+        let escaped = file_name.replace('\\', "\\\\").replace('\'', "\\'");
+        let query = format!(
+            "name = '{escaped}' and mimeType != '{FOLDER_MIME}' and '{parent_folder_id}' in parents and trashed = false"
+        );
+
+        let res = self
+            .http
+            .get("https://www.googleapis.com/drive/v3/files")
+            .bearer_auth(token)
+            .query(&[
+                ("q", query.as_str()),
+                ("fields", "files(id)"),
+                ("pageSize", "1"),
+                ("supportsAllDrives", "true"),
+                ("includeItemsFromAllDrives", "true"),
+            ])
+            .send()
+            .await
+            .map_err(|e| format!("Gagal mencari file '{file_name}' di Drive: {e}"))?;
+
+        if !res.status().is_success() {
+            return Ok(None);
+        }
+
+        #[derive(Deserialize)]
+        struct IdOnly {
+            id: String,
+        }
+        #[derive(Deserialize)]
+        struct ListOnly {
+            #[serde(default)]
+            files: Vec<IdOnly>,
+        }
+        let parsed: ListOnly = res
+            .json()
+            .await
+            .map_err(|e| format!("Gagal parse pencarian file Drive: {e}"))?;
+        Ok(parsed.files.into_iter().next().map(|f| f.id))
+    }
+
+    /// Unggah atau perbarui file arsip secara *in-place* (mempertahankan `file_id` & link yang sama)
+    /// dengan retry backoff ringan terhadap rate-limit Google Drive (429 / 5xx).
+    pub async fn upsert_archive_file(
+        &self,
+        parent_folder_id: &str,
+        raw_file_name: &str,
+        mime_type: &str,
+        bytes: Vec<u8>,
+        existing_file_id: Option<&str>,
+    ) -> Result<DriveArchiveFileReceipt, String> {
+        let file_name = sanitize_drive_name(raw_file_name, "arsip.bin");
+        let size_bytes = bytes.len() as i64;
+        let token = self.get_access_token().await?;
+
+        let mut target_id = existing_file_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        if target_id.is_none() {
+            target_id = self
+                .find_file_in_folder(&token, parent_folder_id, &file_name)
+                .await?;
+        }
+
+        let mut last_err = String::new();
+        for attempt in 1..=3u32 {
+            // 1. Jika sudah ada file_id -> PATCH in-place agar link Drive tetap sama & tanpa duplikat
+            if let Some(ref fid) = target_id {
+                let res = self
+                    .http
+                    .patch(format!(
+                        "https://www.googleapis.com/upload/drive/v3/files/{fid}"
+                    ))
+                    .timeout(Duration::from_secs(120))
+                    .bearer_auth(&token)
+                    .query(&[
+                        ("uploadType", "media"),
+                        ("supportsAllDrives", "true"),
+                        ("fields", "id,webViewLink,size"),
+                    ])
+                    .header(reqwest::header::CONTENT_TYPE, mime_type)
+                    .body(bytes.clone())
+                    .send()
+                    .await;
+
+                match res {
+                    Ok(resp) if resp.status().is_success() => {
+                        let parsed = resp
+                            .json::<UploadedFileInternal>()
+                            .await
+                            .map_err(|e| format!("Parse PATCH Drive '{file_name}': {e}"))?;
+                        let web_link = parsed.web_view_link.unwrap_or_else(|| {
+                            format!("https://drive.google.com/file/d/{}/view", parsed.id)
+                        });
+                        return Ok(DriveArchiveFileReceipt {
+                            file_id: parsed.id,
+                            file_name,
+                            web_view_link: web_link,
+                            size_bytes,
+                        });
+                    }
+                    Ok(resp) if resp.status().as_u16() == 404 => {
+                        // File lama dihapus manual di Drive -> fallback buat file baru
+                        target_id = None;
+                    }
+                    Ok(resp)
+                        if resp.status().as_u16() == 429 || resp.status().is_server_error() =>
+                    {
+                        let st = resp.status();
+                        let txt = resp.text().await.unwrap_or_default();
+                        last_err = format!("PATCH Drive '{file_name}' ({st}): {txt}");
+                        tokio::time::sleep(Duration::from_millis(400 * u64::from(attempt))).await;
+                        continue;
+                    }
+                    Ok(resp) => {
+                        let st = resp.status();
+                        let txt = resp.text().await.unwrap_or_default();
+                        return Err(format!("PATCH Drive '{file_name}' ditolak ({st}): {txt}"));
+                    }
+                    Err(e) => {
+                        last_err = format!("PATCH Drive '{file_name}' network error: {e}");
+                        tokio::time::sleep(Duration::from_millis(400 * u64::from(attempt))).await;
+                        continue;
+                    }
+                }
+            }
+
+            // 2. Buat file baru via multipart upload
+            let meta_json = json!({
+                "name": file_name,
+                "parents": [parent_folder_id],
+            })
+            .to_string();
+
+            let meta_part = multipart::Part::text(meta_json)
+                .mime_str("application/json; charset=UTF-8")
+                .map_err(|e| format!("Multipart metadata arsip error: {e}"))?;
+            let media_part = multipart::Part::bytes(bytes.clone())
+                .file_name(file_name.clone())
+                .mime_str(mime_type)
+                .map_err(|e| format!("Multipart media arsip error: {e}"))?;
+            let form = multipart::Form::new()
+                .part("metadata", meta_part)
+                .part("file", media_part);
+
+            let res = self
+                .http
+                .post("https://www.googleapis.com/upload/drive/v3/files")
+                .timeout(Duration::from_secs(120))
+                .bearer_auth(&token)
+                .query(&[
+                    ("uploadType", "multipart"),
+                    ("supportsAllDrives", "true"),
+                    ("fields", "id,webViewLink,size"),
+                ])
+                .multipart(form)
+                .send()
+                .await;
+
+            match res {
+                Ok(resp) if resp.status().is_success() => {
+                    let parsed = resp
+                        .json::<UploadedFileInternal>()
+                        .await
+                        .map_err(|e| format!("Parse POST Drive '{file_name}': {e}"))?;
+                    let web_link = parsed.web_view_link.unwrap_or_else(|| {
+                        format!("https://drive.google.com/file/d/{}/view", parsed.id)
+                    });
+                    return Ok(DriveArchiveFileReceipt {
+                        file_id: parsed.id,
+                        file_name,
+                        web_view_link: web_link,
+                        size_bytes,
+                    });
+                }
+                Ok(resp)
+                    if resp.status().as_u16() == 429 || resp.status().is_server_error() =>
+                {
+                    let st = resp.status();
+                    let txt = resp.text().await.unwrap_or_default();
+                    last_err = format!("POST Drive '{file_name}' ({st}): {txt}");
+                    tokio::time::sleep(Duration::from_millis(400 * u64::from(attempt))).await;
+                }
+                Ok(resp) => {
+                    let st = resp.status();
+                    let txt = resp.text().await.unwrap_or_default();
+                    return Err(format!("Upload arsip Drive '{file_name}' ditolak ({st}): {txt}"));
+                }
+                Err(e) => {
+                    last_err = format!("Upload arsip Drive '{file_name}' network error: {e}");
+                    tokio::time::sleep(Duration::from_millis(400 * u64::from(attempt))).await;
+                }
+            }
+        }
+
+        Err(if last_err.is_empty() {
+            format!("Gagal mengunggah '{file_name}' ke Google Drive setelah 3 percobaan.")
+        } else {
+            last_err
+        })
+    }
+
+    /// Safety Gate: Memverifikasi langsung ke Google Drive API bahwa file arsip ada,
+    /// tidak berada di Trash, dan berukuran > 0 byte.
+    pub async fn verify_file_alive(&self, file_id: &str) -> Result<DriveFileVerifyInfo, String> {
+        let clean_id = file_id.trim();
+        if clean_id.is_empty() {
+            return Ok(DriveFileVerifyInfo {
+                exists: false,
+                trashed: false,
+                size_bytes: 0,
+                web_view_link: None,
+            });
+        }
+        let token = self.get_access_token().await?;
+        let res = self
+            .http
+            .get(format!(
+                "https://www.googleapis.com/drive/v3/files/{clean_id}"
+            ))
+            .bearer_auth(&token)
+            .query(&[
+                ("supportsAllDrives", "true"),
+                ("fields", "id,size,trashed,webViewLink"),
+            ])
+            .send()
+            .await
+            .map_err(|e| format!("Gagal memverifikasi file Drive '{clean_id}': {e}"))?;
+
+        if res.status().as_u16() == 404 {
+            return Ok(DriveFileVerifyInfo {
+                exists: false,
+                trashed: false,
+                size_bytes: 0,
+                web_view_link: None,
+            });
+        }
+
+        if !res.status().is_success() {
+            let st = res.status();
+            let txt = res.text().await.unwrap_or_default();
+            return Err(format!("Drive verify '{clean_id}' gagal ({st}): {txt}"));
+        }
+
+        #[derive(Deserialize)]
+        struct VerifyResp {
+            #[serde(default)]
+            trashed: bool,
+            size: Option<String>,
+            #[serde(rename = "webViewLink")]
+            web_view_link: Option<String>,
+        }
+
+        let parsed: VerifyResp = res
+            .json()
+            .await
+            .map_err(|e| format!("Parse verify Drive '{clean_id}': {e}"))?;
+        let size_bytes = parsed
+            .size
+            .as_deref()
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+
+        Ok(DriveFileVerifyInfo {
+            exists: true,
+            trashed: parsed.trashed,
+            size_bytes,
+            web_view_link: parsed.web_view_link,
+        })
+    }
+
+    /// Mengunduh file mesin arsip (`.jsonl.gz` / `.json.gz`) langsung dari Google Drive
+    /// tanpa membebani cache RAM gambar.
+    pub async fn download_archive_bytes(&self, file_id: &str) -> Result<Vec<u8>, String> {
+        let clean_id = file_id.trim();
+        if clean_id.is_empty() {
+            return Err("File ID arsip Google Drive kosong.".to_string());
+        }
+        let token = self.get_access_token().await?;
+        let res = self
+            .http
+            .get(format!(
+                "https://www.googleapis.com/drive/v3/files/{clean_id}"
+            ))
+            .timeout(Duration::from_secs(120))
+            .bearer_auth(&token)
+            .query(&[("alt", "media"), ("supportsAllDrives", "true")])
+            .send()
+            .await
+            .map_err(|e| format!("Gagal mengunduh arsip Drive '{clean_id}': {e}"))?;
+
+        if !res.status().is_success() {
+            let st = res.status();
+            let txt = res.text().await.unwrap_or_default();
+            return Err(format!("Unduh arsip Drive '{clean_id}' gagal ({st}): {txt}"));
+        }
+
+        res.bytes()
+            .await
+            .map(|b| b.to_vec())
+            .map_err(|e| format!("Gagal membaca bytes arsip Drive '{clean_id}': {e}"))
     }
 }
 

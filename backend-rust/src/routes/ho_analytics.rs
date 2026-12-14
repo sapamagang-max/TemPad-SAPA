@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -14,7 +14,18 @@ use sqlx::{FromRow, Row};
 use tokio::sync::RwLock;
 
 use crate::{
-    auth::require_ho_session,
+    archive_store::{
+        compute_purge_cutoff_date, ensure_drive_archive_tables,
+        find_oldest_verified_purge_candidates, list_archive_index, load_archive_settings,
+        record_archive_run_status, update_archive_settings, DriveArchiveIndexRow,
+        UpdateArchiveSettingsInput,
+    },
+    archive_worker::{
+        archive_process_lock, archive_single_day, diagnose_archive_error,
+        load_archived_day_tickets_from_drive, read_local_archive_cache,
+        rebuild_monthly_and_yearly_rollups, run_verified_oldest_day_purge, ArchivedTicketRecord,
+    },
+    auth::{require_ho_session, require_ho_super_admin},
     error::HoError,
     models::{
         get_sla_priority_score, is_sampai_tujuan, is_ticket_done, parse_jam_to_minutes, shift_date,
@@ -25,6 +36,12 @@ use crate::{
 
 const ANALYTICS_CACHE_TTL_SECS: u64 = 45;
 const MAX_ANALYTICS_CACHE_ENTRIES: usize = 64;
+/// Batas aman baris dalam RAM per 1 request web analytics agar container Railway tidak pernah OOM
+/// walau rentang "Semua Data" mencakup 3-5 tahun (jutaan baris).
+const MAX_ANALYTICS_IN_MEMORY_ROWS: usize = 650_000;
+/// Batas unduhan dingin (belum ada di disk cache lokal) dari Google Drive dalam 1 HTTP request
+/// agar request web tidak terkena gateway timeout 504.
+const MAX_COLD_DRIVE_DOWNLOADS_PER_REQ: usize = 45;
 
 static OVERVIEW_MEM_CACHE: OnceLock<RwLock<HashMap<String, (Instant, Value)>>> = OnceLock::new();
 
@@ -85,6 +102,36 @@ impl SlimAnalyticsTicketRow {
             first_jam: r.first_jam.clone(),
             last_jam: r.last_jam.clone(),
             jam_count: r.jam_count,
+        }
+    }
+
+    fn from_archived(r: &ArchivedTicketRecord, fallback_date: NaiveDate) -> Self {
+        let tanggal = NaiveDate::parse_from_str(r.tanggal.trim(), "%Y-%m-%d")
+            .unwrap_or(fallback_date);
+        Self {
+            id: r.id,
+            tanggal,
+            jam: r.jam.clone(),
+            tipe: r.tipe.clone(),
+            shipment: r.shipment.clone(),
+            kode_toko: r.kode_toko.clone(),
+            nama_toko: r.nama_toko.clone(),
+            cabang: r.cabang.clone(),
+            region: r.region.clone(),
+            nama_konsumen: r.nama_konsumen.clone(),
+            status_order_pusat: r.status_order_pusat.clone(),
+            order_type: r.order_type.clone(),
+            sla: r.sla.clone(),
+            nama_ac: r.nama_ac.clone(),
+            nama_am: r.nama_am.clone(),
+            pic: r.pic.clone(),
+            status: r.status.clone(),
+            kendala: r.kendala.clone(),
+            grouping: r.grouping.clone(),
+            updated_by: r.updated_by.clone(),
+            first_jam: Some(r.first_jam.clone()),
+            last_jam: Some(r.last_jam.clone()),
+            jam_count: Some(r.jam_count),
         }
     }
 }
@@ -310,14 +357,17 @@ fn row_matches_filter(row: &SlimAnalyticsTicketRow, f: &ActiveAnalyticsFilter) -
     true
 }
 
-/// Memuat data tiket pada rentang `[start..end]` dengan prioritas:
+/// Memuat data tiket pada rentang `[start..end]` dengan prioritas 3-lapis + pengaman RAM & timeout:
 /// 1. Hari dalam jendela 14 hari terakhir -> ambil langsung dari RAM `TicketDayCache` (0 byte Egress!).
-/// 2. Hari di luar jendela 14 hari -> query proyeksi kolom ringan dari `public.monitoring_shipment_latest`.
+/// 2. Hari lebih lama yang masih aktif di DB -> query proyeksi kolom ringan dari `public.monitoring_shipment_latest`.
+/// 3. Hari historis yang sudah dipindahkan (purged) ke Google Drive -> baca otomatis dari `_machine/tickets_*.jsonl.gz`
+///    (prioritas terbaru -> terlama, mendahulukan disk cache Railway Volume, dan membatasi RAM <= 650k baris agar anti-OOM).
 async fn load_analytics_rows(
     state: &AppState,
     start: NaiveDate,
     end: NaiveDate,
-) -> Result<(Vec<SlimAnalyticsTicketRow>, bool), String> {
+    pre_filter: Option<&ActiveAnalyticsFilter>,
+) -> Result<(Vec<SlimAnalyticsTicketRow>, bool, usize, Option<String>), String> {
     let today = today_date_wib();
     let ram_floor = shift_date(today, -13);
 
@@ -342,21 +392,31 @@ async fn load_analytics_rows(
         }
     }
 
-    let fully_from_ram = sql_ranges.is_empty();
+    let mut present_dates: HashSet<NaiveDate> = HashSet::new();
     let mut out: Vec<SlimAnalyticsTicketRow> = Vec::new();
 
     if !ram_dates.is_empty() {
         let cached_days = state.tickets.get_days(&state.pool, &ram_dates, false).await?;
         let total_cap: usize = cached_days.iter().map(|d| d.tickets.len()).sum();
-        out.reserve(total_cap);
+        out.reserve(total_cap.min(MAX_ANALYTICS_IN_MEMORY_ROWS));
         for d in &cached_days {
+            if !d.tickets.is_empty() {
+                present_dates.insert(d.tanggal);
+            }
             for r in &d.tickets {
-                out.push(SlimAnalyticsTicketRow::from_snapshot(r));
+                let slim = SlimAnalyticsTicketRow::from_snapshot(r);
+                if pre_filter.map_or(true, |f| row_matches_filter(&slim, f)) {
+                    out.push(slim);
+                }
             }
         }
     }
 
-    for (s_from, s_to) in sql_ranges {
+    for (s_from, s_to) in &sql_ranges {
+        if out.len() >= MAX_ANALYTICS_IN_MEMORY_ROWS {
+            break;
+        }
+        let remaining = (MAX_ANALYTICS_IN_MEMORY_ROWS - out.len()) as i64;
         let fetched = sqlx::query_as::<_, SlimAnalyticsTicketRow>(
             r#"
             SELECT
@@ -368,18 +428,113 @@ async fn load_analytics_rows(
               first_jam, last_jam, jam_count
             FROM public.monitoring_shipment_latest
             WHERE tanggal >= $1 AND tanggal <= $2
+            ORDER BY tanggal DESC
+            LIMIT $3
             "#,
         )
-        .bind(s_from)
-        .bind(s_to)
+        .bind(*s_from)
+        .bind(*s_to)
+        .bind(remaining)
         .fetch_all(&state.pool)
         .await
         .map_err(|e| format!("query historis analytics ({s_from}..{s_to}): {e}"))?;
 
-        out.extend(fetched);
+        for r in fetched {
+            present_dates.insert(r.tanggal);
+            if pre_filter.map_or(true, |f| row_matches_filter(&r, f)) {
+                out.push(r);
+            }
+        }
     }
 
-    Ok((out, fully_from_ram))
+    // Fallback otomatis ke Google Drive untuk tanggal lama yang sudah dihapus dari Supabase (purged)
+    let mut drive_days_used = 0usize;
+    let mut cold_downloads = 0usize;
+    let mut skipped_by_cap = 0usize;
+    let cache_dir = state.config.cache_dir.as_deref();
+
+    if state.gdrive.is_some() && start < ram_floor {
+        let archived_rows = sqlx::query_as::<_, DriveArchiveIndexRow>(
+            r#"
+            SELECT *
+            FROM public.drive_archive_index
+            WHERE archive_scope = 'DAILY'
+              AND region = 'ALL'
+              AND status IN ('UPLOADED', 'VERIFIED')
+              AND tanggal IS NOT NULL
+              AND tanggal >= $1
+              AND tanggal <= $2
+              AND machine_jsonl_file_id IS NOT NULL
+            ORDER BY tanggal DESC
+            "#,
+        )
+        .bind(start)
+        .bind(end)
+        .fetch_all(&state.pool)
+        .await
+        .unwrap_or_default();
+
+        for arch in archived_rows {
+            let Some(tgl) = arch.tanggal else {
+                continue;
+            };
+            if present_dates.contains(&tgl) {
+                continue;
+            }
+            if out.len() >= MAX_ANALYTICS_IN_MEMORY_ROWS {
+                skipped_by_cap += 1;
+                continue;
+            }
+            let Some(ref jsonl_id) = arch.machine_jsonl_file_id else {
+                continue;
+            };
+
+            let date_str = tgl.format("%Y-%m-%d").to_string();
+            let is_warm =
+                read_local_archive_cache(cache_dir, &format!("tickets_{date_str}.jsonl.gz"))
+                    .is_some();
+            if !is_warm && cold_downloads >= MAX_COLD_DRIVE_DOWNLOADS_PER_REQ {
+                skipped_by_cap += 1;
+                continue;
+            }
+            if !is_warm {
+                cold_downloads += 1;
+            }
+
+            match load_archived_day_tickets_from_drive(state, tgl, jsonl_id).await {
+                Ok(recs) if !recs.is_empty() => {
+                    drive_days_used += 1;
+                    present_dates.insert(tgl);
+                    for rec in &recs {
+                        if out.len() >= MAX_ANALYTICS_IN_MEMORY_ROWS {
+                            break;
+                        }
+                        let slim = SlimAnalyticsTicketRow::from_archived(rec, tgl);
+                        if pre_filter.map_or(true, |f| row_matches_filter(&slim, f)) {
+                            out.push(slim);
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(tanggal = %tgl, "Gagal memuat arsip historis Drive untuk analytics: {err}");
+                }
+            }
+        }
+    }
+
+    let archive_notice = if skipped_by_cap > 0 {
+        Some(format!(
+            "Rentang tanggal sangat panjang: menampilkan {} baris terbaru agar server tetap cepat & stabil ({} hari arsip lama dilewati; persempit rentang tanggal atau gunakan Filter Region/Cabang atau buka Tab 5 Arsip Google Drive untuk file Tahunan/Bulanan penuh).",
+            out.len(),
+            skipped_by_cap
+        ))
+    } else {
+        None
+    };
+
+    let fully_from_ram = sql_ranges.is_empty() && drive_days_used == 0;
+    Ok((out, fully_from_ram, drive_days_used, archive_notice))
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -548,9 +703,10 @@ pub async fn get_analytics_overview(
         }
     }
 
-    let (raw_rows, served_from_ram) = load_analytics_rows(&state, date_from, date_to)
-        .await
-        .map_err(|e| HoError::internal("memuat data analitik monitoring", e))?;
+    let (raw_rows, served_from_ram, drive_archived_days_used, archive_notice) =
+        load_analytics_rows(&state, date_from, date_to, None)
+            .await
+            .map_err(|e| HoError::internal("memuat data analitik monitoring", e))?;
 
     // Kumpulkan facet pilihan filter dari master cache + data aktual
     let (mut regions_set, mut branches_set, mut pics_set, mut groupings_set) = {
@@ -610,7 +766,9 @@ pub async fn get_analytics_overview(
     let prev_date_to = shift_date(date_from, -1);
     let prev_date_from = shift_date(prev_date_to, -(span_days - 1));
     let previous_kpis = if compare_enabled && span_days <= 93 {
-        if let Ok((prev_raw, _)) = load_analytics_rows(&state, prev_date_from, prev_date_to).await {
+        if let Ok((prev_raw, _, _, _)) =
+            load_analytics_rows(&state, prev_date_from, prev_date_to, Some(&filter)).await
+        {
             let prev_filtered: Vec<&SlimAnalyticsTicketRow> = prev_raw
                 .iter()
                 .filter(|r| row_matches_filter(r, &filter))
@@ -1219,7 +1377,21 @@ pub async fn get_analytics_overview(
 
     let available_dates = state.tickets.available_dates(&state.pool).await;
     let available_max_date = available_dates.first().cloned();
-    let available_min_date = available_dates.last().cloned();
+    let archive_min_date: Option<String> = sqlx::query_scalar::<_, Option<NaiveDate>>(
+        "SELECT MIN(tanggal) FROM public.drive_archive_index WHERE archive_scope = 'DAILY' AND status IN ('UPLOADED', 'VERIFIED')",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .ok()
+    .flatten()
+    .map(|d| d.format("%Y-%m-%d").to_string());
+
+    let available_min_date = match (available_dates.last().cloned(), archive_min_date) {
+        (Some(a), Some(b)) => Some(if a <= b { a } else { b }),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
 
     let payload = json!({
         "ok": true,
@@ -1231,6 +1403,8 @@ pub async fn get_analytics_overview(
             "prevDateFrom": prev_date_from.format("%Y-%m-%d").to_string(),
             "prevDateTo": prev_date_to.format("%Y-%m-%d").to_string(),
             "servedFromRam": served_from_ram,
+            "driveArchivedDaysUsed": drive_archived_days_used,
+            "archiveNotice": archive_notice,
             "availableMinDate": available_min_date,
             "availableMaxDate": available_max_date,
             "facets": {
@@ -1950,9 +2124,10 @@ pub async fn post_analytics_drilldown(
         .trim()
         .to_lowercase();
 
-    let (raw_rows, served_from_ram) = load_analytics_rows(&state, date_from, date_to)
-        .await
-        .map_err(|e| HoError::internal("menarik data rincian analytics", e))?;
+    let (raw_rows, served_from_ram, drive_archived_days_used, archive_notice) =
+        load_analytics_rows(&state, date_from, date_to, Some(&filter))
+            .await
+            .map_err(|e| HoError::internal("menarik data rincian analytics", e))?;
 
     let mut matched: Vec<&SlimAnalyticsTicketRow> = raw_rows
         .iter()
@@ -2099,7 +2274,285 @@ pub async fn post_analytics_drilldown(
         "pageSize": page_size,
         "truncated": truncated,
         "servedFromRam": served_from_ram,
+        "driveArchivedDaysUsed": drive_archived_days_used,
+        "archiveNotice": archive_notice,
         "rows": items,
+    })))
+}
+
+// ============================================================================
+// Google Drive Archive Browser & Admin Controls (`Pusat_Data_Monitoring`)
+// ============================================================================
+
+/// GET /api/analytics/archives
+/// Dapat diakses semua PIC untuk menelusuri & membuka file arsip Google Drive.
+/// Aman untuk penggunaan bertahun-tahun (10+ tahun): statistik dihitung via SQL agregat,
+/// dan setiap scope (Harian, Region, Bulanan, Tahunan) dipaginasi terpisah agar file Bulanan/Tahunan tidak pernah tergeser!
+pub async fn get_analytics_archives(
+    State(state): State<AppState>,
+    jar: CookieJar,
+) -> Result<Json<Value>, HoError> {
+    let _session = require_ho_session(&jar, &state.config.ho_auth_secret)?;
+    ensure_drive_archive_tables(&state.pool)
+        .await
+        .map_err(|e| HoError::internal("menyiapkan tabel arsip Google Drive", e))?;
+
+    let settings = load_archive_settings(&state.pool)
+        .await
+        .map_err(|e| HoError::internal("memuat pengaturan arsip Google Drive", e))?;
+
+    // 1. Hitung statistik total langsung lewat SQL (akurat untuk ribuan hari / bertahun-tahun!)
+    let agg_row = sqlx::query(
+        r#"
+        SELECT
+          COUNT(*) FILTER (WHERE archive_scope = 'DAILY')::BIGINT AS total_daily,
+          COUNT(*) FILTER (WHERE archive_scope = 'DAILY' AND status = 'VERIFIED')::BIGINT AS verified_daily,
+          COUNT(*) FILTER (WHERE archive_scope = 'DAILY' AND status = 'FAILED')::BIGINT AS failed_daily,
+          COUNT(*) FILTER (WHERE archive_scope = 'DAILY' AND purged_from_db_at IS NOT NULL)::BIGINT AS purged_daily,
+          COALESCE(SUM(row_count) FILTER (WHERE archive_scope = 'DAILY'), 0)::BIGINT AS total_archived_rows,
+          COALESCE(SUM(excel_size_bytes), 0)::BIGINT AS total_excel_bytes,
+          COALESCE(SUM(machine_size_bytes), 0)::BIGINT AS total_machine_bytes
+        FROM public.drive_archive_index
+        "#,
+    )
+    .fetch_one(&state.pool)
+    .await
+    .map_err(|e| HoError::internal("menghitung ringkasan arsip Google Drive", e))?;
+
+    let total_daily_archives: i64 = agg_row.get("total_daily");
+    let total_verified_days: i64 = agg_row.get("verified_daily");
+    let total_failed_days: i64 = agg_row.get("failed_daily");
+    let total_purged_days: i64 = agg_row.get("purged_daily");
+    let total_archived_rows: i64 = agg_row.get("total_archived_rows");
+    let total_excel_bytes: i64 = agg_row.get("total_excel_bytes");
+    let total_machine_bytes: i64 = agg_row.get("total_machine_bytes");
+
+    // 2. Ambil masing-masing scope secara terpisah agar Bulanan & Tahunan tidak pernah tenggelam oleh ribuan baris Harian
+    let (
+        daily_archives,
+        region_daily_archives,
+        region_monthly_archives,
+        region_yearly_archives,
+        national_monthly_archives,
+        national_yearly_archives,
+    ) = tokio::try_join!(
+        list_archive_index(&state.pool, Some("DAILY"), 366),
+        list_archive_index(&state.pool, Some("REGION_DAILY"), 366),
+        list_archive_index(&state.pool, Some("REGION_MONTHLY"), 240),
+        list_archive_index(&state.pool, Some("REGION_YEARLY"), 100),
+        list_archive_index(&state.pool, Some("NATIONAL_MONTHLY"), 120),
+        list_archive_index(&state.pool, Some("NATIONAL_YEARLY"), 50),
+    )
+    .map_err(|e| HoError::internal("memuat katalog arsip Google Drive", e))?;
+
+    let today = today_date_wib();
+    let cutoff = compute_purge_cutoff_date(today, settings.retention_days);
+    let ready_to_purge = find_oldest_verified_purge_candidates(
+        &state.pool,
+        today,
+        settings.retention_days,
+        60,
+    )
+    .await
+    .unwrap_or_default();
+
+    let oldest_ready_date = ready_to_purge
+        .first()
+        .and_then(|r| r.tanggal)
+        .map(|d| d.format("%Y-%m-%d").to_string());
+
+    let last_diagnostic = if settings.last_run_status.as_deref() == Some("ERROR") {
+        settings
+            .last_run_summary
+            .as_deref()
+            .map(diagnose_archive_error)
+    } else {
+        daily_archives
+            .iter()
+            .find(|d| d.status == "FAILED" && d.last_error.is_some())
+            .and_then(|d| d.last_error.as_deref())
+            .map(diagnose_archive_error)
+    };
+
+    Ok(Json(json!({
+        "ok": true,
+        "driveReady": state.gdrive.is_some(),
+        "settings": settings,
+        "lastDiagnostic": last_diagnostic,
+        "summary": {
+            "totalDailyArchives": total_daily_archives,
+            "totalVerifiedDays": total_verified_days,
+            "totalFailedDays": total_failed_days,
+            "totalPurgedDays": total_purged_days,
+            "totalArchivedRows": total_archived_rows,
+            "totalExcelBytes": total_excel_bytes,
+            "totalMachineBytes": total_machine_bytes,
+            "cutoffDate": cutoff.format("%Y-%m-%d").to_string(),
+            "readyToPurgeCount": ready_to_purge.len(),
+            "oldestReadyDate": oldest_ready_date,
+        },
+        "dailyArchives": daily_archives,
+        "regionDailyArchives": region_daily_archives,
+        "regionMonthlyArchives": region_monthly_archives,
+        "regionYearlyArchives": region_yearly_archives,
+        "nationalMonthlyArchives": national_monthly_archives,
+        "nationalYearlyArchives": national_yearly_archives,
+    })))
+}
+
+/// PUT /api/admin/archive/settings
+/// Mengatur saklar ON/OFF Auto-Backup, Auto-Hapus Hari Tertua (> 14 Hari), dan retensi (khusus Super Admin).
+pub async fn put_admin_archive_settings(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Json(body): Json<UpdateArchiveSettingsInput>,
+) -> Result<Json<Value>, HoError> {
+    let admin = require_ho_super_admin(&jar, &state.config.ho_auth_secret)?;
+    ensure_drive_archive_tables(&state.pool)
+        .await
+        .map_err(|e| HoError::internal("menyiapkan tabel pengaturan arsip", e))?;
+
+    let updated = update_archive_settings(&state.pool, body, &admin.nama)
+        .await
+        .map_err(|e| HoError::internal("menyimpan pengaturan arsip Drive", e))?;
+
+    Ok(Json(json!({
+        "ok": true,
+        "settings": updated,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunArchiveNowBody {
+    pub tanggal: Option<String>,
+    pub rebuild_rollup: Option<bool>,
+    pub include_yearly: Option<bool>,
+}
+
+/// POST /api/admin/archive/run-now
+/// Memicu arsip manual 1 tanggal ke Google Drive (`Pusat_Data_Monitoring`) + opsional rollup Bulanan/Tahunan.
+pub async fn post_admin_archive_run_now(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Json(body): Json<RunArchiveNowBody>,
+) -> Result<Json<Value>, HoError> {
+    let admin = require_ho_super_admin(&jar, &state.config.ho_auth_secret)?;
+    if state.gdrive.is_none() {
+        return Err(HoError::bad_request(
+            "Integrasi Google Drive Belum Aktif",
+            "Variabel GOOGLE_DRIVE_FOLDER_ID atau GOOGLE_SERVICE_ACCOUNT_JSON belum terisi di server.",
+            "Isi GOOGLE_DRIVE_FOLDER_ID dan GOOGLE_SERVICE_ACCOUNT_JSON di pengaturan Environment Variables Railway terlebih dahulu.",
+        ));
+    }
+
+    let _guard = tokio::time::timeout(Duration::from_secs(3), archive_process_lock().lock())
+        .await
+        .map_err(|_| {
+            HoError::bad_request(
+                "Proses Arsip Lain Sedang Berjalan",
+                "Saat ini sedang ada proses backup atau pembersihan arsip lain yang sedang berjalan di server.",
+                "Tunggu sekitar 30–60 detik hingga proses selesai, lalu klik Cek / Segarkan.",
+            )
+        })?;
+
+    let today = today_date_wib();
+    let target_date = match body.tanggal.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => NaiveDate::parse_from_str(raw, "%Y-%m-%d").map_err(|_| {
+            HoError::bad_request(
+                "Format Tanggal Tidak Valid",
+                "Tanggal harus berformat YYYY-MM-DD.",
+                "Pilih tanggal dari pemilih kalender lalu ulangi.",
+            )
+        })?,
+        None => shift_date(today, -1),
+    };
+
+    let daily_report = match archive_single_day(&state, target_date).await {
+        Ok(rep) => rep,
+        Err(err) => {
+            let diag = diagnose_archive_error(&err);
+            let _ = record_archive_run_status(&state.pool, false, "ERROR", &diag.summary_line())
+                .await;
+            return Err(HoError::bad_request(diag.title, diag.reason, diag.solution));
+        }
+    };
+
+    let rebuild_rollup = body.rebuild_rollup.unwrap_or(true);
+    let include_yearly = body.include_yearly.unwrap_or(false);
+    let rollup_report = if rebuild_rollup {
+        match rebuild_monthly_and_yearly_rollups(
+            &state,
+            target_date.year(),
+            target_date.month(),
+            include_yearly,
+        )
+        .await
+        {
+            Ok(rep) => Some(rep),
+            Err(err) => {
+                let diag = diagnose_archive_error(&err);
+                let _ =
+                    record_archive_run_status(&state.pool, false, "ERROR", &diag.summary_line())
+                        .await;
+                return Err(HoError::bad_request(diag.title, diag.reason, diag.solution));
+            }
+        }
+    } else {
+        None
+    };
+
+    let summary_msg = format!(
+        "Backup manual oleh {} untuk {} selesai ({} tiket, {} Region, verified={}).",
+        admin.nama,
+        daily_report.tanggal,
+        daily_report.total_tickets,
+        daily_report.regions_archived.len(),
+        daily_report.verified
+    );
+    let _ = record_archive_run_status(&state.pool, false, "OK", &summary_msg).await;
+    overview_cache().write().await.clear();
+
+    Ok(Json(json!({
+        "ok": true,
+        "daily": daily_report,
+        "rollup": rollup_report,
+        "message": summary_msg,
+    })))
+}
+
+/// POST /api/admin/archive/purge-now
+/// Menjalankan pembersihan aman pada 1..N hari tertua (> 14 hari) yang sudah lolos 3 Safety Gate di Google Drive.
+pub async fn post_admin_archive_purge_now(
+    State(state): State<AppState>,
+    jar: CookieJar,
+) -> Result<Json<Value>, HoError> {
+    let _admin = require_ho_super_admin(&jar, &state.config.ho_auth_secret)?;
+
+    let _guard = tokio::time::timeout(Duration::from_secs(3), archive_process_lock().lock())
+        .await
+        .map_err(|_| {
+            HoError::bad_request(
+                "Proses Arsip Lain Sedang Berjalan",
+                "Saat ini sedang ada proses backup Google Drive yang sedang berlangsung.",
+                "Tunggu proses backup selesai terlebih dahulu demi keamanan data.",
+            )
+        })?;
+
+    let report = match run_verified_oldest_day_purge(&state, true).await {
+        Ok(rep) => rep,
+        Err(err) => {
+            let diag = diagnose_archive_error(&err);
+            let _ = record_archive_run_status(&state.pool, true, "ERROR", &diag.summary_line())
+                .await;
+            return Err(HoError::bad_request(diag.title, diag.reason, diag.solution));
+        }
+    };
+    overview_cache().write().await.clear();
+
+    Ok(Json(json!({
+        "ok": true,
+        "report": report,
     })))
 }
 

@@ -1,3 +1,5 @@
+mod archive_store;
+mod archive_worker;
 mod auth;
 mod cache;
 mod config;
@@ -332,6 +334,10 @@ async fn main() {
         let tickets_t = tickets.clone();
         tokio::spawn(async move {
             let today = today_date_wib();
+            // Pastikan tabel katalog & pengaturan Arsip Google Drive tersedia
+            if let Err(err) = archive_store::ensure_drive_archive_tables(&pool_t).await {
+                tracing::warn!("Gagal menyiapkan tabel drive_archive_index/settings: {err}");
+            }
             // Normalisasi ringan bila ada pengajuan AC/AM hari ini/kemarin yang sebelumnya terlanjur berstatus "Selesai"
             if let Ok(res) = sqlx::query(
                 r#"
@@ -392,6 +398,11 @@ async fn main() {
         gdrive: gdrive_client,
         config: config.clone(),
     };
+
+    // Background task 3: Auto-Backup Google Drive (`Pusat_Data_Monitoring`) & Rolling 14-Day Verified Purge
+    if config.mode != AppMode::Tempad && state.gdrive.is_some() {
+        archive_worker::spawn_archive_scheduler(state.clone());
+    }
 
     match config.mode {
         AppMode::Dual => {

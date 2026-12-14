@@ -273,6 +273,23 @@ pub fn ho_router(state: AppState) -> Router {
             "/analytics/drilldown",
             post(ho_analytics::post_analytics_drilldown),
         )
+        .route(
+            "/analytics/archives",
+            get(ho_analytics::get_analytics_archives),
+        )
+        // Admin Archive Controls (Google Drive Pusat_Data_Monitoring + Auto-Purge)
+        .route(
+            "/admin/archive/settings",
+            axum::routing::put(ho_analytics::put_admin_archive_settings),
+        )
+        .route(
+            "/admin/archive/run-now",
+            post(ho_analytics::post_admin_archive_run_now),
+        )
+        .route(
+            "/admin/archive/purge-now",
+            post(ho_analytics::post_admin_archive_purge_now),
+        )
         // Admin
         .route("/admin/init", get(ho_admin::admin_init))
         .route(
