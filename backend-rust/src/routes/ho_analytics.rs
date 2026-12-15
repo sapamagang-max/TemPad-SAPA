@@ -28,8 +28,8 @@ use crate::{
     auth::{require_ho_session, require_ho_super_admin},
     error::HoError,
     models::{
-        get_sla_priority_score, is_sampai_tujuan, is_ticket_done, parse_jam_to_minutes, shift_date,
-        today_date_wib, wib_now, SnapshotTicketRow, SLA_OPTIONS,
+        classify_followup_source_fields, get_sla_priority_score, is_sampai_tujuan, is_ticket_done,
+        parse_jam_to_minutes, shift_date, today_date_wib, wib_now, SnapshotTicketRow, SLA_OPTIONS,
     },
     routes::AppState,
 };
@@ -224,36 +224,13 @@ fn parse_date_range_default(
     }
 }
 
-/// Klasifikasi sumber respon follow-up:
-/// - "TOKO": diupdate dari TemPad-SAPA oleh Anak Toko (`TOKO:...`)
-/// - "AC": diupdate dari TemPad-SAPA oleh AC/AM (`AC:...` / `AM:...`)
-/// - "PIC": diupdate oleh PIC HO di Sistem SAPA
-/// - "NONE": belum ada follow-up / masih mentah dari tarikan Excel
+/// Klasifikasi sumber respon follow-up (`TOKO` / `AC` / `PIC` / `NONE`).
 fn classify_followup_source(row: &SlimAnalyticsTicketRow) -> &'static str {
-    let raw = row.updated_by.as_deref().unwrap_or("").trim();
-    if !raw.is_empty() {
-        let upper = raw.to_uppercase();
-        if upper.starts_with("TOKO:") {
-            return "TOKO";
-        }
-        if upper.starts_with("AC:") || upper.starts_with("AM:") {
-            return "AC";
-        }
-        return "PIC";
-    }
-    // Fallback jika ada data historis lama yang sudah punya grouping/kendala tanpa updated_by
-    if !row.grouping.as_deref().unwrap_or("").trim().is_empty() {
-        let k = row.kendala.as_deref().unwrap_or("").trim().to_uppercase();
-        if k.starts_with("[REQ BATAL]")
-            || k.starts_with("[AKAN DIKIRIM]")
-            || k.starts_with("[SELESAI KIRIM]")
-            || k.starts_with("[BARANG ")
-        {
-            return "AC";
-        }
-        return "PIC";
-    }
-    "NONE"
+    classify_followup_source_fields(
+        row.updated_by.as_deref(),
+        row.grouping.as_deref(),
+        row.kendala.as_deref(),
+    )
 }
 
 fn is_over_one_hour(sla: Option<&str>) -> bool {

@@ -1998,63 +1998,6 @@ pub fn compute_branch_store_stats(day: &CachedDay) -> Vec<BranchStoreStat> {
         .collect()
 }
 
-pub fn compute_pic_recap(
-    day: &CachedDay,
-    tipe: Option<&str>,
-    jam: Option<&str>,
-    hide_sampai: bool,
-) -> Vec<PicRecapItem> {
-    let mut map: HashMap<String, (i64, i64, i64)> = HashMap::new();
-
-    for t in &day.tickets {
-        if hide_sampai && is_sampai_tujuan(t.status_order_pusat.as_deref()) {
-            continue;
-        }
-        if let Some(tp) = tipe {
-            if t.tipe != tp {
-                continue;
-            }
-        }
-        if !matches_jam(t, jam) {
-            continue;
-        }
-
-        let pic_key = t
-            .pic
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("Belum Dipetakan")
-            .to_string();
-
-        let entry = map.entry(pic_key).or_insert((0, 0, 0));
-        entry.0 += 1;
-        if is_ticket_done(&t.status) {
-            entry.2 += 1;
-        } else {
-            entry.1 += 1;
-        }
-    }
-
-    let mut items: Vec<PicRecapItem> = map
-        .into_iter()
-        .map(|(pic, (total, pending, selesai))| PicRecapItem {
-            pic,
-            total_tiket: total,
-            pending_tiket: pending,
-            selesai_tiket: selesai,
-        })
-        .collect();
-
-    items.sort_by(|a, b| {
-        b.pending_tiket
-            .cmp(&a.pending_tiket)
-            .then_with(|| b.total_tiket.cmp(&a.total_tiket))
-            .then_with(|| a.pic.cmp(&b.pic))
-    });
-    items
-}
-
 fn matches_multi_ci(val: Option<&str>, filter_raw: Option<&str>) -> bool {
     let Some(parts) = split_multi_values(filter_raw) else {
         return true;
@@ -2743,16 +2686,6 @@ pub fn compute_store_recap(
     let start = ((page - 1).max(0) * page_size) as usize;
     let paged = rows.into_iter().skip(start).take(page_size as usize).collect();
     (paged, total)
-}
-
-pub fn compute_tickets_page(
-    day: &CachedDay,
-    f: &TicketFilter,
-    page: i64,
-    page_size: i64,
-) -> (Vec<MonitoringTicketDto>, i64) {
-    let slice = [Arc::new(day.clone())];
-    compute_multi_day_tickets_page(&slice, f, page, page_size)
 }
 
 fn cmp_opt_str_ci(a: Option<&str>, b: Option<&str>) -> std::cmp::Ordering {

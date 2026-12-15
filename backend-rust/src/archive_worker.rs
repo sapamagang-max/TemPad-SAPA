@@ -22,8 +22,8 @@ use crate::{
     },
     gdrive::DriveFileVerifyInfo,
     models::{
-        get_sla_priority_score, is_ticket_done, shift_date, today_date_wib, wib_now,
-        SnapshotTicketRow, SLA_OPTIONS,
+        classify_followup_source_fields, get_sla_priority_score, is_ticket_done, shift_date,
+        today_date_wib, wib_now, SnapshotTicketRow, SLA_OPTIONS,
     },
     routes::AppState,
 };
@@ -613,21 +613,11 @@ fn sanitize_sheet_name(raw: &str, used: &mut BTreeSet<String>) -> String {
 }
 
 fn classify_source_str(r: &ArchivedTicketRecord) -> &'static str {
-    let raw = r.updated_by.as_deref().unwrap_or("").trim();
-    if !raw.is_empty() {
-        let up = raw.to_uppercase();
-        if up.starts_with("TOKO:") {
-            return "TOKO";
-        }
-        if up.starts_with("AC:") || up.starts_with("AM:") {
-            return "AC";
-        }
-        return "PIC";
-    }
-    if !r.grouping.as_deref().unwrap_or("").trim().is_empty() {
-        return "PIC";
-    }
-    "NONE"
+    classify_followup_source_fields(
+        r.updated_by.as_deref(),
+        r.grouping.as_deref(),
+        r.kendala.as_deref(),
+    )
 }
 
 pub fn compute_archive_analytics_summary(

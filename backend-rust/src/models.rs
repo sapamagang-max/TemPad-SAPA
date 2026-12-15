@@ -131,6 +131,37 @@ pub fn is_sampai_tujuan(status_pusat: Option<&str>) -> bool {
         .unwrap_or(false)
 }
 
+/// Mengklasifikasikan sumber respon follow-up pesanan menjadi `"TOKO"`, `"AC"`, `"PIC"`, atau `"NONE"`.
+pub fn classify_followup_source_fields(
+    updated_by: Option<&str>,
+    grouping: Option<&str>,
+    kendala: Option<&str>,
+) -> &'static str {
+    let raw = updated_by.unwrap_or("").trim();
+    if !raw.is_empty() {
+        let upper = raw.to_uppercase();
+        if upper.starts_with("TOKO:") {
+            return "TOKO";
+        }
+        if upper.starts_with("AC:") || upper.starts_with("AM:") {
+            return "AC";
+        }
+        return "PIC";
+    }
+    if !grouping.unwrap_or("").trim().is_empty() {
+        let k = kendala.unwrap_or("").trim().to_uppercase();
+        if k.starts_with("[REQ BATAL]")
+            || k.starts_with("[AKAN DIKIRIM]")
+            || k.starts_with("[SELESAI KIRIM]")
+            || k.starts_with("[BARANG ")
+        {
+            return "AC";
+        }
+        return "PIC";
+    }
+    "NONE"
+}
+
 pub fn normalize_phone(raw: Option<&str>) -> Option<String> {
     let s = raw?.trim();
     if s.is_empty() {
@@ -447,4 +478,38 @@ pub struct SubmissionLogRow {
     pub submitted_grouping: Option<String>,
     pub submitted_kendala: Option<String>,
     pub created_at: DateTime<Utc>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_followup_source_fields_detects_toko_ac_pic_and_none() {
+        assert_eq!(
+            classify_followup_source_fields(Some("TOKO: T001"), None, None),
+            "TOKO"
+        );
+        assert_eq!(
+            classify_followup_source_fields(Some("AC: ABDUL"), None, None),
+            "AC"
+        );
+        assert_eq!(
+            classify_followup_source_fields(Some("AM: RUDI"), None, None),
+            "AC"
+        );
+        assert_eq!(
+            classify_followup_source_fields(Some("SYAIFUL"), None, None),
+            "PIC"
+        );
+        assert_eq!(
+            classify_followup_source_fields(None, Some("Permintaan Konsumen"), Some("[REQ BATAL] Salah alamat")),
+            "AC"
+        );
+        assert_eq!(
+            classify_followup_source_fields(None, Some("Kendala Driver"), Some("Hujan")),
+            "PIC"
+        );
+        assert_eq!(classify_followup_source_fields(None, None, None), "NONE");
+    }
 }
