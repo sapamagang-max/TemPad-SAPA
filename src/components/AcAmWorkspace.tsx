@@ -107,9 +107,11 @@ const EMPTY_AC_OPTIONS: AcOptionsState = {
 type QuickStatusFilter =
   | "ALL"
   | "BELUM"
+  | "BUTUH_TINDAKAN"
   | "PENGAJUAN"
   | "REQ_BATAL"
   | "KIRIM"
+  | "SELESAI_PIC"
   | "KEMARIN";
 
 interface AcAmWorkspaceProps {
@@ -593,6 +595,8 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
 
   const counts = useMemo(() => {
     let belum = 0;
+    let butuhTindakan = 0;
+    let selesaiPic = 0;
     let pengajuan = 0;
     let reqBatal = 0;
     let kirim = 0;
@@ -600,6 +604,9 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
     for (const t of tickets) {
       if (t.tanggal && t.tanggal < tanggal) kemarin += 1;
       if (isTrackableAcPengajuan(t)) pengajuan += 1;
+      const picProgress = resolvePicProgressForAc(t, options.workflowNodes);
+      if (picProgress?.needsAcAction) butuhTindakan += 1;
+      else if (picProgress?.state === "DONE") selesaiPic += 1;
       const parsed = parseTicketToAcSpreadsheet(t);
       if (!parsed.statusPesanan) belum += 1;
       else if (parsed.statusPesanan === "REQ BATAL") reqBatal += 1;
@@ -611,8 +618,17 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
         kirim += 1;
       }
     }
-    return { total: tickets.length, belum, pengajuan, reqBatal, kirim, kemarin };
-  }, [tickets, tanggal]);
+    return {
+      total: tickets.length,
+      belum,
+      butuhTindakan,
+      selesaiPic,
+      pengajuan,
+      reqBatal,
+      kirim,
+      kemarin,
+    };
+  }, [tickets, tanggal, options.workflowNodes]);
 
   const pendingStoreCount = useMemo(
     () => stores.filter((s) => s.total_active > 0).length,
@@ -635,6 +651,14 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
       if (quickFilter === "PENGAJUAN" && !isTrackableAcPengajuan(t)) {
         return false;
       }
+      if (quickFilter === "BUTUH_TINDAKAN") {
+        const picProgress = resolvePicProgressForAc(t, options.workflowNodes);
+        if (!picProgress?.needsAcAction) return false;
+      }
+      if (quickFilter === "SELESAI_PIC") {
+        const picProgress = resolvePicProgressForAc(t, options.workflowNodes);
+        if (picProgress?.state !== "DONE") return false;
+      }
       const parsed = parseTicketToAcSpreadsheet(t);
       if (quickFilter === "BELUM" && parsed.statusPesanan !== "") return false;
       if (quickFilter === "REQ_BATAL" && parsed.statusPesanan !== "REQ BATAL") {
@@ -656,7 +680,7 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
       }
       return true;
     });
-  }, [tickets, selectedStoreCode, quickFilter, searchQuery, tanggal]);
+  }, [tickets, selectedStoreCode, quickFilter, searchQuery, tanggal, options.workflowNodes]);
 
   const filteredPendingStores = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -672,17 +696,22 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
 
   const isTicketCompletedForAc = useCallback(
     (t: MonitoringTicket) => {
-      if (isTicketDone(t.status)) return true;
       const picProgress = resolvePicProgressForAc(t, options.workflowNodes);
-      return picProgress?.state === "DONE";
+      // Pesanan yang masih butuh tindak lanjut AC/Toko (POD terkunci, ditolak, eskalasi)
+      // tidak boleh disembunyikan di lipatan selesai.
+      if (picProgress?.needsAcAction) return false;
+      if (picProgress?.state === "DONE") return true;
+      return isTicketDone(t.status);
     },
     [options.workflowNodes]
   );
 
   const activeFilteredTickets = useMemo(() => {
-    // Jika AC mengklik tab filter spesifik (Pengajuan / Batal / Kirim), tampilkan langsung
-    // agar AC dapat memantau progres & hasil proses PIC HO tanpa harus membuka lipatan selesai.
+    // Jika AC mengklik tab filter spesifik (Butuh Tindakan / Pengajuan / Batal / Kirim / Selesai PIC),
+    // tampilkan langsung tanpa melipat ke bagian selesai.
     if (
+      quickFilter === "BUTUH_TINDAKAN" ||
+      quickFilter === "SELESAI_PIC" ||
       quickFilter === "PENGAJUAN" ||
       quickFilter === "REQ_BATAL" ||
       quickFilter === "KIRIM"
@@ -694,6 +723,8 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
 
   const completedFilteredTickets = useMemo(() => {
     if (
+      quickFilter === "BUTUH_TINDAKAN" ||
+      quickFilter === "SELESAI_PIC" ||
       quickFilter === "PENGAJUAN" ||
       quickFilter === "REQ_BATAL" ||
       quickFilter === "KIRIM"
@@ -770,12 +801,15 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
             return t.nama_konsumen ?? "";
           case "sla":
             return t.sla ?? "";
-          case "status_pesanan":
+          case "status_pesanan": {
+            const pic = resolvePicProgressForAc(t, options.workflowNodes);
+            if (pic && pic.state !== "WAITING") {
+              return parsed.statusPesanan
+                ? `${pic.label} (AC: ${parsed.statusPesanan})`
+                : pic.label;
+            }
             return parsed.statusPesanan;
-          case "proses_pic":
-            return (
-              resolvePicProgressForAc(t, options.workflowNodes)?.label ?? ""
-            );
+          }
           case "kategori_alasan":
             return parsed.kategoriAlasan;
           case "bukti_otorisasi":
@@ -936,13 +970,28 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
                 <div className="flex min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto sm:flex-none sm:flex-wrap">
                   {(
                     [
-                      { id: "ALL", label: `Semua ${counts.total}` },
-                      { id: "BELUM", label: `Belum ${counts.belum}` },
-                      { id: "PENGAJUAN", label: `Pengajuan ${counts.pengajuan}` },
-                      { id: "REQ_BATAL", label: `Batal ${counts.reqBatal}` },
-                      { id: "KIRIM", label: `Kirim ${counts.kirim}` },
+                      { id: "ALL", label: `Semua ${counts.total}`, alert: false },
+                      { id: "BELUM", label: `Belum ${counts.belum}`, alert: false },
+                      ...(counts.butuhTindakan > 0
+                        ? [
+                            {
+                              id: "BUTUH_TINDAKAN" as const,
+                              label: `Butuh Tindakan ${counts.butuhTindakan}`,
+                              alert: true,
+                            },
+                          ]
+                        : []),
+                      { id: "PENGAJUAN", label: `Pengajuan ${counts.pengajuan}`, alert: false },
+                      { id: "REQ_BATAL", label: `Batal ${counts.reqBatal}`, alert: false },
+                      { id: "KIRIM", label: `Kirim ${counts.kirim}`, alert: false },
                       ...(counts.kemarin > 0
-                        ? [{ id: "KEMARIN" as const, label: `Kemarin ${counts.kemarin}` }]
+                        ? [
+                            {
+                              id: "KEMARIN" as const,
+                              label: `Kemarin ${counts.kemarin}`,
+                              alert: false,
+                            },
+                          ]
                         : []),
                     ] as const
                   ).map((chip) => (
@@ -952,8 +1001,12 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
                       onClick={() => setQuickFilter(chip.id)}
                       className={`h-7 shrink-0 rounded-lg border px-2 text-[11px] font-bold transition-colors sm:h-8 sm:px-2.5 sm:text-xs ${
                         quickFilter === chip.id
-                          ? "border-[#107C41] bg-[#107C41] text-white"
-                          : "border-slate-300 bg-white text-slate-700 hover:bg-slate-100"
+                          ? chip.alert
+                            ? "border-orange-600 bg-orange-600 text-white"
+                            : "border-[#107C41] bg-[#107C41] text-white"
+                          : chip.alert
+                            ? "border-orange-400 bg-orange-50 text-orange-800 hover:bg-orange-100"
+                            : "border-slate-300 bg-white text-slate-700 hover:bg-slate-100"
                       }`}
                     >
                       {chip.label}
@@ -1066,6 +1119,92 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
           <Info className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
           <p className="leading-snug">{REQ_BATAL_INFO_TEXT}</p>
         </div>
+
+        {/* Banner Feedback Live dari PIC HO (Butuh Tindakan AC/Toko & Selesai Diproses) */}
+        {activeTab === "SPREADSHEET" &&
+          !loading &&
+          (counts.butuhTindakan > 0 || counts.selesaiPic > 0) && (
+            <div
+              className={`flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2 text-xs ${
+                counts.butuhTindakan > 0
+                  ? "border-orange-200 bg-gradient-to-r from-orange-50 via-amber-50/80 to-emerald-50/40"
+                  : "border-emerald-200 bg-emerald-50/60"
+              }`}
+            >
+              <div className="flex min-w-0 items-start gap-2">
+                {counts.butuhTindakan > 0 ? (
+                  <AlertCircle
+                    className="mt-0.5 h-4 w-4 shrink-0 text-orange-600"
+                    aria-hidden="true"
+                  />
+                ) : (
+                  <CheckCircle2
+                    className="mt-0.5 h-4 w-4 shrink-0 text-[#107C41]"
+                    aria-hidden="true"
+                  />
+                )}
+                <div className="min-w-0">
+                  <p className="font-extrabold text-slate-900">
+                    {counts.butuhTindakan > 0
+                      ? `Feedback PIC HO: ${counts.butuhTindakan} pesanan perlu tindak lanjut AC / Toko`
+                      : `Feedback PIC HO: ${counts.selesaiPic} pengajuan sudah selesai diproses`}
+                  </p>
+                  <p className="text-[11px] font-medium text-slate-600">
+                    {counts.butuhTindakan > 0
+                      ? "Status terbaru dari PIC HO (misal POD Terkunci / Ditolak) langsung menimpa kolom Status Pesanan. Klik tombol di samping untuk memfilter cepat."
+                      : "Semua pengajuan yang diproses PIC HO dapat langsung dilihat pada kolom Status Pesanan."}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                {counts.butuhTindakan > 0 && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setQuickFilter((prev) =>
+                        prev === "BUTUH_TINDAKAN" ? "ALL" : "BUTUH_TINDAKAN"
+                      )
+                    }
+                    className={`inline-flex h-7 items-center gap-1 rounded-lg border px-2.5 text-[11px] font-extrabold transition ${
+                      quickFilter === "BUTUH_TINDAKAN"
+                        ? "border-orange-700 bg-orange-600 text-white"
+                        : "border-orange-400 bg-white text-orange-800 hover:bg-orange-100"
+                    }`}
+                  >
+                    <span>Butuh Tindakan ({counts.butuhTindakan})</span>
+                  </button>
+                )}
+                {counts.selesaiPic > 0 && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setQuickFilter((prev) =>
+                        prev === "SELESAI_PIC" ? "ALL" : "SELESAI_PIC"
+                      )
+                    }
+                    className={`inline-flex h-7 items-center gap-1 rounded-lg border px-2.5 text-[11px] font-extrabold transition ${
+                      quickFilter === "SELESAI_PIC"
+                        ? "border-[#107C41] bg-[#107C41] text-white"
+                        : "border-emerald-300 bg-white text-[#107C41] hover:bg-emerald-50"
+                    }`}
+                  >
+                    <span>Selesai PIC ({counts.selesaiPic})</span>
+                  </button>
+                )}
+                {(quickFilter === "BUTUH_TINDAKAN" ||
+                  quickFilter === "SELESAI_PIC") && (
+                  <button
+                    type="button"
+                    onClick={() => setQuickFilter("ALL")}
+                    className="inline-flex h-7 items-center rounded-lg border border-slate-300 bg-white px-2 text-[11px] font-bold text-slate-600 hover:bg-slate-100"
+                  >
+                    Reset
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
 
         {errorMsg && (
           <div

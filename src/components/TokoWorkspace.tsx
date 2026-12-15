@@ -20,15 +20,17 @@ import {
 import type {
   DropdownOptionsMap,
   MonitoringTicket,
+  PublicWorkflowNode,
   TokoSession,
 } from "@/types/database";
+import { resolvePicProgressForAc } from "@/lib/ac-am-status";
 import { formatWibLongDate, shiftWibDate } from "@/lib/date";
 import { readDeviceCache, writeDeviceCache } from "@/lib/device-cache";
 import { isTicketDone } from "@/lib/utils";
 
 const REPORTER_STORAGE_KEY = "tempad_sapa_reporter_name";
 const PERSONIL_STORAGE_KEY = "tempad_sapa_last_personil";
-const TOKO_OPTIONS_CACHE_KEY = "tempad_sapa_toko_options_v1";
+const TOKO_OPTIONS_CACHE_KEY = "tempad_sapa_toko_options_v2";
 const TOKO_OPTIONS_TTL_MS = 30 * 60 * 1000;
 const TOKO_TICKETS_TTL_MS = 5 * 60 * 1000;
 
@@ -142,6 +144,7 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
     null
   );
   const [options, setOptions] = useState<DropdownOptionsMap>(EMPTY_OPTIONS);
+  const [workflowNodes, setWorkflowNodes] = useState<PublicWorkflowNode[]>([]);
 
   // Mobile-first navigation: 1 day tab active at a time + active/done pill
   const [activeDay, setActiveDay] = useState<"TODAY" | "YESTERDAY">("TODAY");
@@ -234,18 +237,30 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
     let active = true;
     Promise.resolve().then(() => {
       if (!active) return;
-      const cached = readDeviceCache<DropdownOptionsMap>(
-        TOKO_OPTIONS_CACHE_KEY,
-        TOKO_OPTIONS_TTL_MS
-      );
-      if (cached) setOptions(cached);
+      const cached = readDeviceCache<{
+        options: DropdownOptionsMap;
+        workflowNodes?: PublicWorkflowNode[];
+      }>(TOKO_OPTIONS_CACHE_KEY, TOKO_OPTIONS_TTL_MS);
+      if (cached?.options) {
+        setOptions(cached.options);
+        if (Array.isArray(cached.workflowNodes)) {
+          setWorkflowNodes(cached.workflowNodes);
+        }
+      }
     });
     fetch("/api/options", { cache: "no-cache" })
       .then((res) => res.json())
       .then((data) => {
         if (active && data.ok && data.options) {
+          const nodes = Array.isArray(data.workflowNodes)
+            ? (data.workflowNodes as PublicWorkflowNode[])
+            : [];
           setOptions(data.options);
-          writeDeviceCache(TOKO_OPTIONS_CACHE_KEY, data.options);
+          setWorkflowNodes(nodes);
+          writeDeviceCache(TOKO_OPTIONS_CACHE_KEY, {
+            options: data.options,
+            workflowNodes: nodes,
+          });
         }
       })
       .catch(() => {});
@@ -689,8 +704,21 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
     activeDay === "TODAY" ? todayTickets : yesterdayTickets;
 
   const isCompletedForToko = useCallback(
-    (t: MonitoringTicket) => isTicketSent(t) || isTicketDone(t.status),
-    []
+    (t: MonitoringTicket) => {
+      const picProgress = resolvePicProgressForAc(t, workflowNodes);
+      // Jika PIC HO mengembalikan feedback (misal POD Terkunci / Ditolak), tetap tampilkan di tab Perlu Diisi
+      if (picProgress?.needsAcAction) return false;
+      return isTicketSent(t) || isTicketDone(t.status);
+    },
+    [workflowNodes]
+  );
+
+  const needsActionCount = useMemo(
+    () =>
+      activeDayTickets.filter(
+        (t) => resolvePicProgressForAc(t, workflowNodes)?.needsAcAction
+      ).length,
+    [activeDayTickets, workflowNodes]
   );
 
   const pendingList = useMemo(
@@ -1093,6 +1121,24 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
           </div>
         )}
 
+        {/* Banner Feedback PIC HO untuk Anak Toko jika ada POD Terkunci / Ditolak */}
+        {!loading && needsActionCount > 0 && (
+          <div className="flex items-start gap-2 rounded-2xl border border-orange-300 bg-orange-50 px-3.5 py-2.5 text-xs text-orange-950 shadow-2xs">
+            <AlertCircle
+              className="mt-0.5 h-4 w-4 shrink-0 text-orange-600"
+              aria-hidden="true"
+            />
+            <div className="min-w-0">
+              <p className="font-extrabold">
+                Ada {needsActionCount} pesanan dengan Feedback dari PIC HO
+              </p>
+              <p className="mt-0.5 text-[11px] font-medium text-orange-900/90">
+                Beberapa pengajuan belum bisa diproses HO (misal POD Terkunci / Ditolak). Mohon cek status pada kartu pesanan dan koordinasikan dengan AC Anda.
+              </p>
+            </div>
+          </div>
+        )}
+
         {/* Daftar Pesanan */}
         {loading ? (
           <div className="flex items-center justify-center gap-2 rounded-2xl border border-slate-200 bg-white py-12 text-xs font-semibold text-slate-500">
@@ -1152,6 +1198,11 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
               const localDraft = drafts[ticket.id];
               const sent = isTicketSent(ticket);
               const done = isTicketDone(ticket.status);
+              const picProgress = resolvePicProgressForAc(ticket, workflowNodes);
+              const hasOverlaidPic =
+                !localDraft?.category.trim() &&
+                Boolean(picProgress && picProgress.state !== "WAITING");
+              const needsPicFollowup = Boolean(picProgress?.needsAcAction);
               const hasLocalFill = Boolean(localDraft?.category.trim());
 
               const activeCategory =
@@ -1163,11 +1214,13 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
 
               const statusPill = hasLocalFill
                 ? { label: "Siap Kirim", cls: "bg-blue-100 text-[#00529B]" }
-                : done
-                  ? { label: "Selesai", cls: "bg-emerald-100 text-emerald-800" }
-                  : sent
-                    ? { label: "Terkirim", cls: "bg-emerald-50 text-emerald-700" }
-                    : { label: "Belum", cls: "bg-amber-100 text-amber-800" };
+                : hasOverlaidPic && picProgress
+                  ? { label: picProgress.label, cls: `border ${picProgress.pillClass}` }
+                  : done
+                    ? { label: "Selesai", cls: "bg-emerald-100 text-emerald-800" }
+                    : sent
+                      ? { label: "Terkirim", cls: "bg-emerald-50 text-emerald-700" }
+                      : { label: "Belum", cls: "bg-amber-100 text-amber-800" };
 
               const compactSla = formatCompactSla(ticket.sla);
               const displayJam = formatJamColon(ticket.last_jam ?? ticket.jam);
@@ -1190,9 +1243,11 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
                   className={`space-y-2.5 rounded-2xl border p-3.5 shadow-2xs transition-colors ${
                     hasLocalFill
                       ? "border-[#00529B] bg-blue-50/30"
-                      : sent || done
-                        ? "border-emerald-200 bg-white"
-                        : "border-slate-200 bg-white"
+                      : needsPicFollowup
+                        ? "border-orange-400 bg-orange-50/35 ring-1 ring-orange-200"
+                        : sent || done
+                          ? "border-emerald-200 bg-white"
+                          : "border-slate-200 bg-white"
                   }`}
                 >
                   {/* Row 1: Shipment + Copy | Jam + SLA */}
@@ -1234,7 +1289,7 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
                     </div>
                   </div>
 
-                  {/* Row 2: Nama Konsumen + Status Pill */}
+                  {/* Row 2: Nama Konsumen + Status Pill (Status Timpa dari PIC HO) */}
                   <div className="flex items-center justify-between gap-2">
                     <p className="min-w-0 truncate text-sm font-bold text-slate-800">
                       {ticket.nama_konsumen || "-"}
@@ -1245,6 +1300,19 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
                       {statusPill.label}
                     </span>
                   </div>
+
+                  {needsPicFollowup && picProgress && (
+                    <div className="flex items-start gap-1.5 rounded-xl border border-orange-300/90 bg-orange-50 px-2.5 py-2 text-[11px] font-bold text-orange-950">
+                      <AlertCircle
+                        className="mt-0.5 h-3.5 w-3.5 shrink-0 text-orange-600"
+                        aria-hidden="true"
+                      />
+                      <span className="leading-snug">
+                        Feedback PIC HO: {picProgress.label}
+                        {picProgress.picName ? ` (${picProgress.picName})` : ""} — mohon cek pesanan dan koordinasikan dengan AC.
+                      </span>
+                    </div>
+                  )}
 
                   {/* Row 3: Modern Inline Reason Dropdown (Tanpa Menutup Layar HP) */}
                   <div className="space-y-2">

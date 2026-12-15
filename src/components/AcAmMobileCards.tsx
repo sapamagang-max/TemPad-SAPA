@@ -24,6 +24,7 @@ import {
   getAcStatusMeta,
   parseTicketToAcSpreadsheet,
   REQ_BATAL_INFO_TEXT,
+  requiresCategoryForStatus,
   resolvePicProgressForAc,
   type AcOrderStatus,
 } from "@/lib/ac-am-status";
@@ -208,6 +209,20 @@ export function AcAmMobileCards({
     const row = getRowValues(ticket);
     if (!row.statusPesanan) return;
 
+    if (
+      requiresCategoryForStatus(row.statusPesanan) &&
+      !row.kategoriAlasan.trim()
+    ) {
+      setValidationBanner(
+        `Shipment ${ticket.shipment} (${row.statusPesanan}) wajib memilih ${
+          row.statusPesanan === "REQ BATAL"
+            ? "Alasan REQ BATAL"
+            : "Kategori / Grouping"
+        } terlebih dahulu sebelum disimpan.`
+      );
+      return;
+    }
+
     const currentProof = overrideProof ?? getTicketProof(ticket);
     if (
       row.statusPesanan === "REQ BATAL" &&
@@ -245,6 +260,26 @@ export function AcAmMobileCards({
 
   async function saveAllDirty() {
     if (dirtyTickets.length === 0) return;
+
+    const missingCategoryTicket = dirtyTickets.find((t) => {
+      const row = getRowValues(t);
+      return (
+        requiresCategoryForStatus(row.statusPesanan) &&
+        !row.kategoriAlasan.trim()
+      );
+    });
+
+    if (missingCategoryTicket) {
+      const missingRow = getRowValues(missingCategoryTicket);
+      setValidationBanner(
+        `Shipment ${missingCategoryTicket.shipment} (${missingRow.statusPesanan}) wajib memilih ${
+          missingRow.statusPesanan === "REQ BATAL"
+            ? "Alasan REQ BATAL"
+            : "Kategori / Grouping"
+        } sebelum disimpan.`
+      );
+      return;
+    }
 
     const missingProofTicket = dirtyTickets.find((t) => {
       const row = getRowValues(t);
@@ -377,6 +412,14 @@ export function AcAmMobileCards({
           const showCategoryPicker =
             statusMeta?.needsCategory === "REQ_BATAL" ||
             statusMeta?.needsCategory === "GROUPING";
+          const missingRequiredCategory =
+            requiresCategoryForStatus(row.statusPesanan) &&
+            !row.kategoriAlasan.trim();
+          const hasOverlaidPic =
+            !isDirty && Boolean(picProgress && picProgress.state !== "WAITING");
+          const isWaitingPic = !isDirty && picProgress?.state === "WAITING";
+          const needsAcAction =
+            hasOverlaidPic && Boolean(picProgress?.needsAcAction);
 
           return (
             <article
@@ -384,11 +427,13 @@ export function AcAmMobileCards({
               className={`overflow-hidden rounded-2xl border bg-white shadow-2xs transition-shadow ${
                 isDirty
                   ? "border-[#107C41] ring-2 ring-[#107C41]/20"
-                  : isYesterday
-                    ? "border-amber-300"
-                    : isCompletedSection
-                      ? "border-emerald-200"
-                      : "border-slate-200"
+                  : needsAcAction
+                    ? "border-orange-400 ring-1 ring-orange-300/60"
+                    : isYesterday
+                      ? "border-amber-300"
+                      : isCompletedSection
+                        ? "border-emerald-200"
+                        : "border-slate-200"
               }`}
             >
               {/* Header Kartu Ringkas (2 Baris Padat) */}
@@ -473,47 +518,7 @@ export function AcAmMobileCards({
 
               {/* Body Form Ringkas (Dropdown-First — Tidak Panjang ke Bawah!) */}
               <div className="space-y-2.5 p-3">
-                {/* Status Proses PIC HO (untuk pengajuan REQ BATAL / Tidak Bisa POD / DC Belum) */}
-                {picProgress ? (
-                  <div
-                    className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-[11px] ${
-                      picProgress.state === "WAITING"
-                        ? "border-amber-200 bg-amber-50/80"
-                        : "border-slate-200 bg-slate-50/90"
-                    }`}
-                  >
-                    <div className="flex flex-col">
-                      <span className="font-bold text-slate-700">
-                        Proses PIC HO
-                      </span>
-                      {picProgress.picName && (
-                        <span className="text-[10px] font-medium text-slate-500">
-                          oleh {picProgress.picName}
-                        </span>
-                      )}
-                    </div>
-                    <span
-                      className={`rounded-full border px-2.5 py-0.5 text-[10.5px] font-extrabold ${picProgress.pillClass}`}
-                    >
-                      {picProgress.label}
-                    </span>
-                  </div>
-                ) : isProcessedByHo ? (
-                  <div className="flex items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-[11px]">
-                    <span className="font-bold text-emerald-900">
-                      Diproses PIC HO:
-                    </span>
-                    <span
-                      className={`rounded-full border px-2 py-0.25 text-[10.5px] font-extrabold ${
-                        statusMeta?.pillClass ?? "bg-emerald-700 text-white"
-                      }`}
-                    >
-                      {row.statusPesanan}
-                    </span>
-                  </div>
-                ) : null}
-
-                {/* 1. Dropdown Status Pesanan */}
+                {/* 1. Status Pesanan (Mode Status Timpa dari PIC HO jika sudah diproses) */}
                 <div>
                   <div className="mb-1 flex items-center justify-between gap-2">
                     <label
@@ -522,17 +527,64 @@ export function AcAmMobileCards({
                     >
                       Status Pesanan
                     </label>
-                    {isDirty ? (
-                      <span className="rounded bg-amber-100 px-1.5 py-0.25 text-[10px] font-extrabold text-amber-900">
-                        Belum Disimpan
-                      </span>
-                    ) : isJustSaved ? (
-                      <span className="inline-flex items-center gap-0.5 rounded bg-emerald-100 px-1.5 py-0.25 text-[10px] font-extrabold text-emerald-800">
-                        <Check className="h-2.5 w-2.5" aria-hidden="true" />
-                        Tersimpan
-                      </span>
-                    ) : null}
+                    <div className="flex items-center gap-1.5">
+                      {isWaitingPic && (
+                        <span className="rounded bg-amber-100 px-1.5 py-0.25 text-[10px] font-extrabold text-amber-900">
+                          Menunggu PIC HO
+                        </span>
+                      )}
+                      {isDirty ? (
+                        <span className="rounded bg-amber-100 px-1.5 py-0.25 text-[10px] font-extrabold text-amber-900">
+                          Belum Disimpan
+                        </span>
+                      ) : isJustSaved ? (
+                        <span className="inline-flex items-center gap-0.5 rounded bg-emerald-100 px-1.5 py-0.25 text-[10px] font-extrabold text-emerald-800">
+                          <Check className="h-2.5 w-2.5" aria-hidden="true" />
+                          Tersimpan
+                        </span>
+                      ) : null}
+                    </div>
                   </div>
+
+                  {/* Status Timpa dari PIC HO */}
+                  {hasOverlaidPic && picProgress && (
+                    <div
+                      className={`mb-2 rounded-xl border px-2.5 py-2 text-[11px] ${
+                        needsAcAction
+                          ? "border-orange-300 bg-orange-50/90 text-orange-950"
+                          : "border-emerald-200 bg-emerald-50/75 text-emerald-950"
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-1.5">
+                        <span
+                          className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-extrabold ${picProgress.pillClass}`}
+                        >
+                          {needsAcAction && (
+                            <AlertCircle className="h-3 w-3 shrink-0" aria-hidden="true" />
+                          )}
+                          <span>{picProgress.label}</span>
+                        </span>
+                        {picProgress.picName && (
+                          <span className="text-[10px] font-bold text-slate-600">
+                            PIC {picProgress.picName}
+                          </span>
+                        )}
+                      </div>
+                      <p
+                        className={`mt-1 text-[10.5px] leading-snug ${
+                          needsAcAction
+                            ? "font-bold text-orange-900"
+                            : "font-medium text-slate-600"
+                        }`}
+                      >
+                        {needsAcAction
+                          ? "Perlu Tindak Lanjut AC / Toko — cek kendala atau pilih status di bawah jika ingin mengajukan ulang."
+                          : `Status terbaru dari PIC HO${
+                              statusMeta ? ` (pengajuan awal: ${statusMeta.label})` : ""
+                            }.`}
+                      </p>
+                    </div>
+                  )}
 
                   <select
                     id={`mobile-status-${ticket.id}`}
@@ -547,9 +599,11 @@ export function AcAmMobileCards({
                     )}`}
                   >
                     <option value="" className="bg-white font-semibold text-slate-500">
-                      {isProcessedByHo
-                        ? `${row.statusPesanan} (Ubah status...)`
-                        : "— Pilih Status Pesanan —"}
+                      {hasOverlaidPic && picProgress
+                        ? `${picProgress.label} (Ubah / Ajukan ulang...)`
+                        : isProcessedByHo
+                          ? `${row.statusPesanan} (Ubah status...)`
+                          : "— Pilih Status Pesanan —"}
                     </option>
                     {AC_ORDER_STATUS_OPTIONS.map((opt) => (
                       <option
@@ -570,17 +624,22 @@ export function AcAmMobileCards({
                   )}
                 </div>
 
-                {/* 2. Dropdown Kategori / Grouping (Tersaring bersih untuk Kirim vs REQ BATAL) */}
+                {/* 2. Dropdown Kategori / Grouping (Wajib diisi untuk REQ BATAL / AKAN DIKIRIM / SELESAI KIRIM) */}
                 {showCategoryPicker && (
                   <div>
                     <div className="mb-1 flex items-center justify-between gap-2">
                       <label
                         htmlFor={`mobile-cat-${ticket.id}`}
-                        className="text-[11px] font-extrabold uppercase tracking-wide text-slate-500"
+                        className="inline-flex items-center gap-1.5 text-[11px] font-extrabold uppercase tracking-wide text-slate-500"
                       >
-                        {statusMeta?.needsCategory === "REQ_BATAL"
-                          ? "Alasan REQ BATAL"
-                          : "Kategori / Grouping"}
+                        <span>
+                          {statusMeta?.needsCategory === "REQ_BATAL"
+                            ? "Alasan REQ BATAL"
+                            : "Kategori / Grouping"}
+                        </span>
+                        <span className="rounded bg-red-600 px-1 py-0.25 text-[9px] font-extrabold text-white">
+                          WAJIB
+                        </span>
                       </label>
                       {statusMeta?.needsCategory === "REQ_BATAL" &&
                         addingForTicketId !== ticket.id && (
@@ -605,7 +664,11 @@ export function AcAmMobileCards({
                       onChange={(e) =>
                         updateDraft(ticket, { kategoriAlasan: e.target.value })
                       }
-                      className="min-h-[42px] w-full rounded-xl border border-slate-300 bg-white px-3 text-[14px] font-semibold text-slate-900 focus:border-[#107C41] focus:outline-none focus:ring-2 focus:ring-[#107C41]/20"
+                      className={`min-h-[42px] w-full rounded-xl border px-3 text-[14px] font-semibold text-slate-900 focus:border-[#107C41] focus:outline-none focus:ring-2 focus:ring-[#107C41]/20 ${
+                        missingRequiredCategory
+                          ? "border-red-400 bg-red-50/70"
+                          : "border-slate-300 bg-white"
+                      }`}
                     >
                       <option value="">
                         — Pilih{" "}

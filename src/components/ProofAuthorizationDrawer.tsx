@@ -211,6 +211,8 @@ export function ProofAuthorizationDrawer({
         dimensions: `${compressed.width}×${compressed.height}px`,
       });
       setRemoveExistingImage(false);
+      // Otomatis centang Tanda Tangan / Persetujuan Otorisasi saat AC mengunggah gambar bukti
+      setApprovedWithoutImage(true);
     } catch (err) {
       setUploadError(
         err instanceof Error
@@ -600,8 +602,9 @@ export function ProofAuthorizationDrawer({
                     id={approvalHintId}
                     className="mt-1.5 text-xs leading-relaxed text-slate-600"
                   >
-                    Centang kotak ini sebagai bentuk persetujuan apabila tidak
-                    melampirkan bukti gambar untuk pengajuan REQ Batal.
+                    Otomatis tercentang saat Anda mengunggah gambar bukti, atau
+                    centang manual sebagai bentuk persetujuan otorisasi apabila
+                    tidak melampirkan bukti gambar.
                   </p>
 
                   {approvedWithoutImage && (

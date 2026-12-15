@@ -159,6 +159,15 @@ export function getAcStatusMeta(
 }
 
 /**
+ * Mengembalikan `true` jika Status Pesanan yang dipilih AC/AM mewajibkan pengisian
+ * kolom Kategori / Grouping (seperti REQ BATAL, AKAN DIKIRIM, dan SELESAI KIRIM).
+ */
+export function requiresCategoryForStatus(status: AcOrderStatus): boolean {
+  const meta = getAcStatusMeta(status);
+  return Boolean(meta && meta.needsCategory !== "NONE");
+}
+
+/**
  * Mengurai nilai kolom database SistemSAPA menjadi kolom Spreadsheet AC/AM (E, F, G).
  */
 export function parseTicketToAcSpreadsheet(ticket: MonitoringTicket): {
@@ -295,6 +304,43 @@ export interface PicProgressBadgeInfo {
   pillClass: string;
   picName: string | null;
   triggerKey: "REQ_BATAL" | "TIDAK_BISA_POD" | "DC_BELUM" | "LAINNYA";
+  /** True jika hasil proses PIC butuh tindakan / feedback ulang dari AC atau Anak Toko (mis. Ditolak / POD Terkunci / Eskalasi) */
+  needsAcAction: boolean;
+}
+
+const AC_ACTION_REQUIRED_KEYWORDS = [
+  "ditolak",
+  "terkunci",
+  "kunci",
+  "eskalasi",
+  "revisi",
+  "gagal",
+  "ulang",
+  "belum bisa",
+  "tidak bisa",
+  "butuh",
+  "konfirmasi",
+  "pending",
+  "proses",
+];
+
+/**
+ * Menentukan apakah status hasil proses PIC HO membutuhkan tindak lanjut lagi oleh AC/Toko
+ * (contoh: "Pesanan POD Masih Terkunci", "POD Ditolak", "Pembatalan Ditolak", "Eskalasi Pusat Bantuan").
+ */
+export function isPicStatusNeedsAcAction(
+  rawStatus: string,
+  marksProcessed?: boolean
+): boolean {
+  const lower = rawStatus.trim().toLowerCase();
+  if (!lower || lower === "belum") return false;
+  if (AC_ACTION_REQUIRED_KEYWORDS.some((kw) => lower.includes(kw))) {
+    return true;
+  }
+  if (marksProcessed === false) {
+    return true;
+  }
+  return false;
 }
 
 function getTonePillClass(tone?: string | null): string {
@@ -368,8 +414,7 @@ export function resolvePicProgressForAc(
     !statusLower ||
     statusLower === "belum" ||
     statusLower === "menunggu proses" ||
-    statusLower === "diajukan" ||
-    statusLower === "eskalasi pusat bantuan";
+    statusLower === "diajukan";
 
   if (!triggerKey) {
     // Bukan kategori pengajuan (misal AKAN DIKIRIM / SELESAI KIRIM / kosong)
@@ -382,10 +427,11 @@ export function resolvePicProgressForAc(
   if (isWaitingStatus || (isFromField && statusLower === "belum")) {
     return {
       state: "WAITING",
-      label: "Belum Diproses PIC",
+      label: "Menunggu PIC",
       pillClass: "border-amber-400 bg-amber-100 text-amber-950",
       picName: null,
       triggerKey: effectiveTrigger,
+      needsAcAction: false,
     };
   }
 
@@ -404,25 +450,35 @@ export function resolvePicProgressForAc(
     null;
 
   if (matchedNode) {
+    const needsAcAction = isPicStatusNeedsAcAction(
+      rawStatus,
+      matchedNode.marksProcessed
+    );
     return {
-      state: matchedNode.marksProcessed ? "DONE" : "IN_PROGRESS",
+      state: matchedNode.marksProcessed && !needsAcAction ? "DONE" : "IN_PROGRESS",
       label: rawStatus,
       pillClass: getTonePillClass(matchedNode.badgeTone),
       picName,
       triggerKey: effectiveTrigger,
+      needsAcAction,
     };
   }
 
   // Fallback warna bawaan jika node belum dimuat/diubah
   let fallbackPill = "border-blue-800 bg-[#00529B] text-white";
   let fallbackDone = true;
+  const needsAcAction = isPicStatusNeedsAcAction(rawStatus);
   if (statusLower === "sudah batal" || statusLower === "pembatalan selesai") {
     fallbackPill = "border-purple-900 bg-purple-700 text-white";
   } else if (
-    statusLower === "pembatalan ditolak" ||
-    statusLower === "pod ditolak"
+    statusLower.includes("ditolak") ||
+    statusLower.includes("terkunci")
   ) {
     fallbackPill = "border-red-900 bg-[#E31E24] text-white";
+    fallbackDone = false;
+  } else if (statusLower.includes("eskalasi")) {
+    fallbackPill = "border-amber-700 bg-amber-300 text-zinc-950";
+    fallbackDone = false;
   } else if (
     statusLower === "sudah dikirim" ||
     statusLower === "titik sudah disesuaikan" ||
@@ -430,17 +486,18 @@ export function resolvePicProgressForAc(
     statusLower === "selesai"
   ) {
     fallbackPill = "border-emerald-900 bg-emerald-700 text-white";
-  } else if (statusLower === "proses") {
-    fallbackPill = "border-blue-800 bg-[#00529B] text-white";
+  } else if (statusLower === "proses" || needsAcAction) {
+    fallbackPill = "border-orange-900 bg-orange-600 text-white";
     fallbackDone = false;
   }
 
   return {
-    state: fallbackDone ? "DONE" : "IN_PROGRESS",
+    state: fallbackDone && !needsAcAction ? "DONE" : "IN_PROGRESS",
     label: rawStatus,
     pillClass: fallbackPill,
     picName,
     triggerKey: effectiveTrigger,
+    needsAcAction,
   };
 }
 

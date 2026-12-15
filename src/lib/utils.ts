@@ -37,9 +37,7 @@ export function isTicketDone(status: string | null | undefined): boolean {
     s === "sudah batal" ||
     s === "sudah dikirim" ||
     s === "pembatalan selesai" ||
-    s === "pembatalan ditolak" ||
     s === "titik sudah disesuaikan" ||
-    s === "pod ditolak" ||
     s === "status pesanan sudah selesai"
   );
 }

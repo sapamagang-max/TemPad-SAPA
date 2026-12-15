@@ -15,6 +15,7 @@ import {
   filterAcDeliveryGroupingOptions,
   getAcStatusMeta,
   REQ_BATAL_INFO_TEXT,
+  requiresCategoryForStatus,
   type AcOrderStatus,
 } from "@/lib/ac-am-status";
 import type {
@@ -170,6 +171,16 @@ export function AddAcTicketModal({
     }
     if (cleanKonsumen.length < 2) {
       setErrorMsg("Nama Konsumen wajib diisi (minimal 2 karakter).");
+      return;
+    }
+    if (
+      statusPesanan &&
+      requiresCategoryForStatus(statusPesanan) &&
+      !kategoriAlasan.trim()
+    ) {
+      setErrorMsg(
+        `Status ${statusPesanan} wajib memilih Kategori / Alasan terlebih dahulu.`
+      );
       return;
     }
 

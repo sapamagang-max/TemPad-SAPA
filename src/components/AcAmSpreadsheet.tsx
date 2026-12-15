@@ -26,6 +26,7 @@ import {
   getAcStatusMeta,
   parseTicketToAcSpreadsheet,
   REQ_BATAL_INFO_TEXT,
+  requiresCategoryForStatus,
   resolvePicProgressForAc,
   type AcOrderStatus,
 } from "@/lib/ac-am-status";
@@ -303,13 +304,16 @@ export function AcAmSpreadsheet({
             collator.compare(a.updated_by ?? "", b.updated_by ?? "")
           );
         case "status_pesanan": {
-          const av = (drafts[a.id] ?? parseTicketToAcSpreadsheet(a)).statusPesanan;
-          const bv = (drafts[b.id] ?? parseTicketToAcSpreadsheet(b)).statusPesanan;
-          return factor * collator.compare(av, bv);
-        }
-        case "proses_pic": {
-          const av = resolvePicProgressForAc(a, workflowNodes)?.label ?? "";
-          const bv = resolvePicProgressForAc(b, workflowNodes)?.label ?? "";
+          const aPic = resolvePicProgressForAc(a, workflowNodes);
+          const bPic = resolvePicProgressForAc(b, workflowNodes);
+          const av =
+            (!drafts[a.id] && aPic && aPic.state !== "WAITING"
+              ? aPic.label
+              : (drafts[a.id] ?? parseTicketToAcSpreadsheet(a)).statusPesanan) || "";
+          const bv =
+            (!drafts[b.id] && bPic && bPic.state !== "WAITING"
+              ? bPic.label
+              : (drafts[b.id] ?? parseTicketToAcSpreadsheet(b)).statusPesanan) || "";
           return factor * collator.compare(av, bv);
         }
         case "kategori_alasan": {
@@ -462,6 +466,20 @@ export function AcAmSpreadsheet({
     const row = getRowValues(ticket);
     if (!row.statusPesanan) return;
 
+    if (
+      requiresCategoryForStatus(row.statusPesanan) &&
+      !row.kategoriAlasan.trim()
+    ) {
+      setValidationBanner(
+        `Shipment ${ticket.shipment} (${row.statusPesanan}) wajib memilih ${
+          row.statusPesanan === "REQ BATAL"
+            ? "Alasan REQ BATAL"
+            : "Kategori / Grouping"
+        } terlebih dahulu sebelum disimpan.`
+      );
+      return;
+    }
+
     const currentProof = overrideProof ?? getTicketProof(ticket);
     if (
       row.statusPesanan === "REQ BATAL" &&
@@ -497,6 +515,26 @@ export function AcAmSpreadsheet({
 
   async function saveAllDirtyRows() {
     if (dirtyTickets.length === 0) return;
+
+    const missingCategoryTicket = dirtyTickets.find((t) => {
+      const row = getRowValues(t);
+      return (
+        requiresCategoryForStatus(row.statusPesanan) &&
+        !row.kategoriAlasan.trim()
+      );
+    });
+
+    if (missingCategoryTicket) {
+      const missingRow = getRowValues(missingCategoryTicket);
+      setValidationBanner(
+        `Shipment ${missingCategoryTicket.shipment} (${missingRow.statusPesanan}) wajib memilih ${
+          missingRow.statusPesanan === "REQ BATAL"
+            ? "Alasan REQ BATAL"
+            : "Kategori / Grouping"
+        } sebelum disimpan.`
+      );
+      return;
+    }
 
     const missingProofTicket = dirtyTickets.find((t) => {
       const row = getRowValues(t);
@@ -587,15 +625,21 @@ export function AcAmSpreadsheet({
         return activeTicketForFormula.nama_konsumen ?? "";
       case "sla":
         return activeTicketForFormula.sla ?? "";
-      case "status_pesanan":
-        return row.statusPesanan || "(Belum dipilih)";
-      case "proses_pic": {
+      case "status_pesanan": {
         const badge = resolvePicProgressForAc(
           activeTicketForFormula,
           workflowNodes
         );
-        if (!badge) return "—";
-        return badge.picName ? `${badge.label} (PIC: ${badge.picName})` : badge.label;
+        if (!drafts[activeTicketForFormula.id] && badge && badge.state !== "WAITING") {
+          const acPart = row.statusPesanan ? `Pengajuan AC: ${row.statusPesanan}` : "";
+          const picPart = badge.picName ? `PIC: ${badge.picName}` : "";
+          const meta = [acPart, picPart].filter(Boolean).join(" • ");
+          return meta ? `${badge.label} (${meta})` : badge.label;
+        }
+        if (!drafts[activeTicketForFormula.id] && badge?.state === "WAITING") {
+          return `${row.statusPesanan || "(Belum dipilih)"} • Menunggu Proses PIC HO`;
+        }
+        return row.statusPesanan || "(Belum dipilih)";
       }
       case "kategori_alasan":
         return row.kategoriAlasan || "";
@@ -806,7 +850,13 @@ export function AcAmSpreadsheet({
           </div>
         );
 
-      case "status_pesanan":
+      case "status_pesanan": {
+        const picProgress = resolvePicProgressForAc(ticket, workflowNodes);
+        const hasOverlaidPic =
+          !isDirty && Boolean(picProgress && picProgress.state !== "WAITING");
+        const isWaitingPic = !isDirty && picProgress?.state === "WAITING";
+        const needsAction = hasOverlaidPic && Boolean(picProgress?.needsAcAction);
+
         return (
           <div className="p-0.5">
             <button
@@ -814,20 +864,60 @@ export function AcAmSpreadsheet({
               onClick={(e) =>
                 openCellPopover(e, ticket.id, "STATUS", rowNumber, colLetter)
               }
-              className="flex min-h-[30px] w-full items-center justify-between gap-1.5 rounded px-2 py-1 text-left hover:bg-slate-100/80 focus:outline-none"
+              className={`flex min-h-[32px] w-full items-center justify-between gap-1.5 rounded px-2 py-1 text-left transition focus:outline-none ${
+                needsAction
+                  ? "border border-orange-300/90 bg-orange-50/75 hover:bg-orange-100/75"
+                  : "hover:bg-slate-100/80"
+              }`}
             >
-              {statusMeta ? (
-                <span
-                  className={`inline-flex max-w-[calc(100%-20px)] items-center truncate rounded-full border px-2 py-0.5 text-[11px] font-bold leading-tight ${statusMeta.pillClass}`}
-                  title={statusMeta.label}
-                >
-                  <span className="truncate">{statusMeta.label}</span>
-                </span>
-              ) : (
-                <span className="truncate text-xs text-slate-400">
-                  Pilih status...
-                </span>
-              )}
+              <div className="flex min-w-0 flex-1 flex-col items-start gap-0.5">
+                {hasOverlaidPic && picProgress ? (
+                  <>
+                    <span
+                      className={`inline-flex max-w-full items-center gap-1 truncate rounded-full border px-2 py-0.5 text-[11px] font-bold leading-tight ${picProgress.pillClass}`}
+                      title={`${picProgress.label}${
+                        statusMeta ? ` (Pengajuan AC: ${statusMeta.label})` : ""
+                      }${picProgress.picName ? ` • PIC ${picProgress.picName}` : ""}`}
+                    >
+                      {needsAction && (
+                        <AlertCircle
+                          className="h-3 w-3 shrink-0"
+                          aria-hidden="true"
+                        />
+                      )}
+                      <span className="truncate">{picProgress.label}</span>
+                    </span>
+                    <span
+                      className={`max-w-full truncate text-[10px] leading-tight ${
+                        needsAction
+                          ? "font-bold text-orange-800"
+                          : "font-medium text-slate-500"
+                      }`}
+                    >
+                      {needsAction ? "Butuh Tindakan AC" : statusMeta?.label ?? "Diproses PIC"}
+                      {picProgress.picName ? ` • PIC ${picProgress.picName}` : ""}
+                    </span>
+                  </>
+                ) : statusMeta ? (
+                  <>
+                    <span
+                      className={`inline-flex max-w-full items-center truncate rounded-full border px-2 py-0.5 text-[11px] font-bold leading-tight ${statusMeta.pillClass}`}
+                      title={statusMeta.label}
+                    >
+                      <span className="truncate">{statusMeta.label}</span>
+                    </span>
+                    {isWaitingPic && (
+                      <span className="max-w-full truncate text-[10px] font-semibold leading-tight text-amber-700">
+                        Menunggu proses PIC
+                      </span>
+                    )}
+                  </>
+                ) : (
+                  <span className="truncate text-xs text-slate-400">
+                    Pilih status...
+                  </span>
+                )}
+              </div>
               <ChevronDown
                 className="h-3.5 w-3.5 shrink-0 text-slate-400"
                 aria-hidden="true"
@@ -835,40 +925,12 @@ export function AcAmSpreadsheet({
             </button>
           </div>
         );
-
-      case "proses_pic": {
-        const picProgress = resolvePicProgressForAc(ticket, workflowNodes);
-        if (!picProgress) {
-          return (
-            <div className={`${cellPaddingClass} text-xs text-slate-400`}>
-              —
-            </div>
-          );
-        }
-        return (
-          <div className={cellPaddingClass}>
-            <div className="flex flex-col items-start gap-0.5">
-              <span
-                className={`inline-flex max-w-full items-center truncate rounded-full border px-2 py-0.5 text-[11px] font-bold leading-tight ${picProgress.pillClass}`}
-                title={
-                  picProgress.picName
-                    ? `${picProgress.label} • diproses oleh ${picProgress.picName}`
-                    : picProgress.label
-                }
-              >
-                <span className="truncate">{picProgress.label}</span>
-              </span>
-              {picProgress.picName && (
-                <span className="max-w-full truncate text-[10px] font-medium text-slate-500">
-                  oleh {picProgress.picName}
-                </span>
-              )}
-            </div>
-          </div>
-        );
       }
 
-      case "kategori_alasan":
+      case "kategori_alasan": {
+        const missingRequiredCategory =
+          requiresCategoryForStatus(row.statusPesanan) &&
+          !row.kategoriAlasan.trim();
         return (
           <div className="p-0.5">
             {needsCategory === "NONE" ? (
@@ -881,7 +943,11 @@ export function AcAmSpreadsheet({
                 onClick={(e) =>
                   openCellPopover(e, ticket.id, "CATEGORY", rowNumber, colLetter)
                 }
-                className="flex min-h-[30px] w-full items-center justify-between gap-1.5 rounded px-2 py-1 text-left hover:bg-slate-100/80 focus:outline-none"
+                className={`flex min-h-[30px] w-full items-center justify-between gap-1.5 rounded px-2 py-1 text-left transition focus:outline-none ${
+                  missingRequiredCategory
+                    ? "border border-red-300 bg-red-50/75 hover:bg-red-100/70"
+                    : "hover:bg-slate-100/80"
+                }`}
               >
                 {row.kategoriAlasan ? (
                   <span
@@ -891,20 +957,28 @@ export function AcAmSpreadsheet({
                     <span className="truncate">{row.kategoriAlasan}</span>
                   </span>
                 ) : (
-                  <span className="truncate text-xs font-semibold text-[#1A73E8]">
-                    {needsCategory === "REQ_BATAL"
-                      ? "Pilih alasan batal..."
-                      : "Pilih grouping..."}
+                  <span className="inline-flex min-w-0 items-center gap-1 truncate text-xs font-bold text-red-700">
+                    <span className="truncate">
+                      {needsCategory === "REQ_BATAL"
+                        ? "Wajib pilih alasan batal..."
+                        : "Wajib pilih grouping..."}
+                    </span>
+                    <span className="shrink-0 rounded bg-red-600 px-1 py-0.25 text-[9px] font-extrabold text-white">
+                      WAJIB
+                    </span>
                   </span>
                 )}
                 <ChevronDown
-                  className="h-3.5 w-3.5 shrink-0 text-slate-400"
+                  className={`h-3.5 w-3.5 shrink-0 ${
+                    missingRequiredCategory ? "text-red-500" : "text-slate-400"
+                  }`}
                   aria-hidden="true"
                 />
               </button>
             )}
           </div>
         );
+      }
 
       case "bukti_otorisasi": {
         const proof = getTicketProof(ticket);

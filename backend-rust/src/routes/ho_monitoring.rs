@@ -1457,23 +1457,7 @@ pub async fn list_special_requests(
     };
     let proofs_map = state.proofs.get_proofs_map(&state.pool, &proof_dates).await;
 
-    let enriched_items: Vec<Value> = filtered
-        .into_iter()
-        .map(|item| {
-            let key = format!("{}|{}|{}", item.tanggal, item.tipe.trim(), item.shipment.trim());
-            let mut obj = serde_json::to_value(&item).unwrap_or_else(|_| json!({}));
-            if let Some(map) = obj.as_object_mut() {
-                let proof_val = proofs_map
-                    .get(&key)
-                    .map(|p| p.to_json())
-                    .unwrap_or(Value::Null);
-                map.insert("proof".to_string(), proof_val);
-            }
-            obj
-        })
-        .collect();
-
-    let (active_pics, workflow_nodes, dropdowns) = {
+    let (active_pics, workflow_nodes, dropdowns, ac_phone_map) = {
         let cache = state.cache.read().await;
         let pics: Vec<String> = cache
             .users
@@ -1487,8 +1471,40 @@ pub async fn list_special_requests(
             cache.workflow_nodes.clone()
         };
         let dd = cache.active_grouped_dropdowns();
-        (pics, nodes, dd)
+        let mut phones: HashMap<String, String> = HashMap::new();
+        for s in &cache.stores {
+            if let (Some(ac), Some(no)) = (
+                s.nama_ac.as_deref().map(str::trim).filter(|v| !v.is_empty()),
+                s.no_ac.as_deref().map(str::trim).filter(|v| !v.is_empty()),
+            ) {
+                phones.entry(ac.to_uppercase()).or_insert_with(|| no.to_string());
+            }
+        }
+        (pics, nodes, dd, phones)
     };
+
+    let enriched_items: Vec<Value> = filtered
+        .into_iter()
+        .map(|mut item| {
+            if item.no_ac.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                if let Some(ac_name) = item.nama_ac.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Some(found_phone) = ac_phone_map.get(&ac_name.to_uppercase()) {
+                        item.no_ac = Some(found_phone.clone());
+                    }
+                }
+            }
+            let key = format!("{}|{}|{}", item.tanggal, item.tipe.trim(), item.shipment.trim());
+            let mut obj = serde_json::to_value(&item).unwrap_or_else(|_| json!({}));
+            if let Some(map) = obj.as_object_mut() {
+                let proof_val = proofs_map
+                    .get(&key)
+                    .map(|p| p.to_json())
+                    .unwrap_or(Value::Null);
+                map.insert("proof".to_string(), proof_val);
+            }
+            obj
+        })
+        .collect();
 
     Ok(Json(json!({
         "ok": true,
