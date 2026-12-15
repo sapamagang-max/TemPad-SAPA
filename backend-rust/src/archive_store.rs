@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
@@ -8,6 +10,8 @@ use crate::{db::DbPool, models::shift_date};
 
 pub const DEFAULT_ARCHIVE_ROOT_FOLDER: &str = "Pusat_Data_Monitoring";
 pub const MIN_RETENTION_DAYS: i32 = 14;
+
+static ARCHIVE_TABLES_READY: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Debug, Serialize, Deserialize, FromRow)]
 #[serde(rename_all = "camelCase")]
@@ -93,7 +97,13 @@ pub struct UpdateArchiveSettingsInput {
 }
 
 /// Memastikan tabel `drive_archive_index` dan `drive_archive_settings` tersedia secara idempoten.
+/// Hanya mengeksekusi DDL sekali per proses server (di-cache via `AtomicBool`) agar polling UI
+/// tidak membebani Supabase dengan query DDL berulang setiap 2,5 detik.
 pub async fn ensure_drive_archive_tables(pool: &DbPool) -> Result<(), String> {
+    if ARCHIVE_TABLES_READY.load(Ordering::Acquire) {
+        return Ok(());
+    }
+
     let ddls = [
         r#"
         CREATE TABLE IF NOT EXISTS public.drive_archive_index (
@@ -178,6 +188,7 @@ pub async fn ensure_drive_archive_tables(pool: &DbPool) -> Result<(), String> {
             .map_err(|e| format!("ddl drive archive center: {e}"))?;
     }
 
+    ARCHIVE_TABLES_READY.store(true, Ordering::Release);
     Ok(())
 }
 
@@ -261,6 +272,41 @@ pub async fn record_archive_run_status(
         .await
         .map_err(|e| format!("record_archive_run_status: {e}"))?;
     Ok(())
+}
+
+/// Memperbarui teks progres langkah demi langkah saat proses backup sedang berjalan (`RUNNING`),
+/// sehingga UI Admin bisa menampilkan tahap aktif secara langsung (tanpa menunggu selesai).
+pub async fn update_archive_progress(pool: &DbPool, step_message: &str) {
+    let _ = sqlx::query(
+        r#"
+        UPDATE public.drive_archive_settings
+        SET last_run_summary = $1, updated_at = NOW()
+        WHERE id = 1 AND last_run_status = 'RUNNING'
+        "#,
+    )
+    .bind(step_message)
+    .execute(pool)
+    .await;
+}
+
+/// Memulihkan status `RUNNING` yang yatim/terhenti (misalnya akibat server restart/redeploy
+/// atau kegagalan tak terduga) menjadi `ERROR` agar tombol backup di UI tidak pernah terkunci selamanya.
+pub async fn recover_stale_running_archive(pool: &DbPool, reason: &str) -> Result<bool, String> {
+    let updated: Option<i32> = sqlx::query_scalar(
+        r#"
+        UPDATE public.drive_archive_settings
+        SET last_run_status = 'ERROR',
+            last_run_summary = $1,
+            updated_at = NOW()
+        WHERE id = 1 AND last_run_status = 'RUNNING'
+        RETURNING id
+        "#,
+    )
+    .bind(reason)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| format!("recover_stale_running_archive: {e}"))?;
+    Ok(updated.is_some())
 }
 
 pub async fn upsert_archive_index(

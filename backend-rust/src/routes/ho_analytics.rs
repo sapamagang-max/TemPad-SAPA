@@ -17,8 +17,8 @@ use crate::{
     archive_store::{
         compute_purge_cutoff_date, ensure_drive_archive_tables,
         find_oldest_verified_purge_candidates, list_archive_index, load_archive_settings,
-        record_archive_run_status, update_archive_settings, DriveArchiveIndexRow,
-        UpdateArchiveSettingsInput,
+        record_archive_run_status, recover_stale_running_archive, update_archive_settings,
+        DriveArchiveIndexRow, UpdateArchiveSettingsInput,
     },
     archive_worker::{
         archive_process_lock, archive_single_day, diagnose_archive_error,
@@ -2297,9 +2297,22 @@ pub async fn get_analytics_archives(
         .await
         .map_err(|e| HoError::internal("menyiapkan tabel arsip Google Drive", e))?;
 
-    let settings = load_archive_settings(&state.pool)
+    let mut settings = load_archive_settings(&state.pool)
         .await
         .map_err(|e| HoError::internal("memuat pengaturan arsip Google Drive", e))?;
+
+    // Self-healing otomatis: jika DB masih menandai RUNNING padahal tidak ada proses backup
+    // yang benar-benar berjalan di server ini (lock bebas), pulihkan otomatis agar UI tidak macet!
+    let is_actually_running_in_process = archive_process_lock().try_lock().is_err();
+    if settings.last_run_status.as_deref() == Some("RUNNING") && !is_actually_running_in_process {
+        let recover_msg = "Proses backup sebelumnya terhenti tak terduga (tidak lagi aktif di server). Silakan klik Arsipkan ke Drive kembali.";
+        if let Ok(true) = recover_stale_running_archive(&state.pool, recover_msg).await {
+            tracing::warn!("Auto-recovered stale RUNNING archive status di database");
+            if let Ok(refreshed) = load_archive_settings(&state.pool).await {
+                settings = refreshed;
+            }
+        }
+    }
 
     // 1. Hitung statistik total langsung lewat SQL (akurat untuk ribuan hari / bertahun-tahun!)
     let agg_row = sqlx::query(
@@ -2319,13 +2332,13 @@ pub async fn get_analytics_archives(
     .await
     .map_err(|e| HoError::internal("menghitung ringkasan arsip Google Drive", e))?;
 
-    let total_daily_archives: i64 = agg_row.get("total_daily");
-    let total_verified_days: i64 = agg_row.get("verified_daily");
-    let total_failed_days: i64 = agg_row.get("failed_daily");
-    let total_purged_days: i64 = agg_row.get("purged_daily");
-    let total_archived_rows: i64 = agg_row.get("total_archived_rows");
-    let total_excel_bytes: i64 = agg_row.get("total_excel_bytes");
-    let total_machine_bytes: i64 = agg_row.get("total_machine_bytes");
+    let total_daily_archives: i64 = agg_row.try_get("total_daily").unwrap_or(0);
+    let total_verified_days: i64 = agg_row.try_get("verified_daily").unwrap_or(0);
+    let total_failed_days: i64 = agg_row.try_get("failed_daily").unwrap_or(0);
+    let total_purged_days: i64 = agg_row.try_get("purged_daily").unwrap_or(0);
+    let total_archived_rows: i64 = agg_row.try_get("total_archived_rows").unwrap_or(0);
+    let total_excel_bytes: i64 = agg_row.try_get("total_excel_bytes").unwrap_or(0);
+    let total_machine_bytes: i64 = agg_row.try_get("total_machine_bytes").unwrap_or(0);
 
     // 2. Ambil masing-masing scope secara terpisah agar Bulanan & Tahunan tidak pernah tenggelam oleh ribuan baris Harian
     let (
@@ -2490,56 +2503,81 @@ pub async fn post_admin_archive_run_now(
 
     let state_bg = state.clone();
     let admin_name = admin.nama.clone();
+    let date_label_bg = date_label.clone();
+
+    // Pola Watcher Anti-Stuck: pekerjaan dijalankan di inner task terpisah dengan hard timeout 5 menit.
+    // Bila inner task mengalami error, timeout, maupun PANIC tak terduga, outer watcher 100% DIJAMIN
+    // memperbarui status DB dari RUNNING -> ERROR agar UI tidak pernah macet selamanya!
     tokio::spawn(async move {
         let _guard = owned_guard;
-        match archive_single_day(&state_bg, target_date).await {
-            Ok(daily_report) => {
-                let mut rollup_note = String::new();
-                if rebuild_rollup {
-                    match rebuild_monthly_and_yearly_rollups(
-                        &state_bg,
-                        target_date.year(),
-                        target_date.month(),
-                        include_yearly,
-                    )
-                    .await
-                    {
-                        Ok(rep) => {
-                            rollup_note = format!(
-                                " Kumpulan bulanan {} ({} hari){} diperbarui.",
-                                rep.period_key,
-                                rep.days_included,
-                                if rep.yearly_updated { " + tahunan" } else { "" }
-                            );
-                        }
-                        Err(err) => {
-                            let diag = diagnose_archive_error(&err);
-                            let _ = record_archive_run_status(
-                                &state_bg.pool,
-                                false,
-                                "ERROR",
-                                &diag.summary_line(),
-                            )
-                            .await;
-                            return;
-                        }
-                    }
-                }
+        let state_work = state_bg.clone();
+        let admin_work = admin_name.clone();
 
-                let summary_msg = format!(
-                    "Backup manual oleh {} untuk {} selesai ({} tiket, {} Region, verified={}).{}",
-                    admin_name,
-                    daily_report.tanggal,
-                    daily_report.total_tickets,
-                    daily_report.regions_archived.len(),
-                    daily_report.verified,
-                    rollup_note
+        let worker_handle = tokio::spawn(async move {
+            let daily_report = archive_single_day(&state_work, target_date).await?;
+            let mut rollup_note = String::new();
+            if rebuild_rollup {
+                let rep = rebuild_monthly_and_yearly_rollups(
+                    &state_work,
+                    target_date.year(),
+                    target_date.month(),
+                    include_yearly,
+                )
+                .await?;
+                rollup_note = format!(
+                    " Kumpulan bulanan {} ({} hari){} diperbarui.",
+                    rep.period_key,
+                    rep.days_included,
+                    if rep.yearly_updated { " + tahunan" } else { "" }
                 );
+            }
+            Ok::<String, String>(format!(
+                "Backup manual oleh {} untuk {} selesai ({} tiket, {} Region, verified={}).{}",
+                admin_work,
+                daily_report.tanggal,
+                daily_report.total_tickets,
+                daily_report.regions_archived.len(),
+                daily_report.verified,
+                rollup_note
+            ))
+        });
+
+        match tokio::time::timeout(Duration::from_secs(300), worker_handle).await {
+            Ok(Ok(Ok(summary_msg))) => {
                 let _ = record_archive_run_status(&state_bg.pool, false, "OK", &summary_msg).await;
                 overview_cache().write().await.clear();
             }
-            Err(err) => {
+            Ok(Ok(Err(err))) => {
                 let diag = diagnose_archive_error(&err);
+                tracing::warn!(tanggal = %date_label_bg, "Backup manual gagal: {}", diag.summary_line());
+                let _ = record_archive_run_status(
+                    &state_bg.pool,
+                    false,
+                    "ERROR",
+                    &diag.summary_line(),
+                )
+                .await;
+            }
+            Ok(Err(join_err)) => {
+                let raw_msg = format!(
+                    "Proses backup {date_label_bg} terhenti karena kesalahan internal (panic: {join_err})."
+                );
+                tracing::error!("{raw_msg}");
+                let diag = diagnose_archive_error(&raw_msg);
+                let _ = record_archive_run_status(
+                    &state_bg.pool,
+                    false,
+                    "ERROR",
+                    &diag.summary_line(),
+                )
+                .await;
+            }
+            Err(_) => {
+                let raw_msg = format!(
+                    "Proses backup {date_label_bg} melebihi batas waktu 5 menit dan dibatalkan otomatis (timeout)."
+                );
+                tracing::warn!("{raw_msg}");
+                let diag = diagnose_archive_error(&raw_msg);
                 let _ = record_archive_run_status(
                     &state_bg.pool,
                     false,
@@ -2556,6 +2594,36 @@ pub async fn post_admin_archive_run_now(
         "started": true,
         "tanggal": date_label,
         "message": format!("Proses backup {} ke Google Drive sedang berjalan di latar belakang...", date_label),
+    })))
+}
+
+/// POST /api/admin/archive/reset-status
+/// Reset manual status `RUNNING` yang tersangkut (hanya jika tidak ada proses aktif di server).
+pub async fn post_admin_archive_reset_status(
+    State(state): State<AppState>,
+    jar: CookieJar,
+) -> Result<Json<Value>, HoError> {
+    let admin = require_ho_super_admin(&jar, &state.config.ho_auth_secret)?;
+    if archive_process_lock().try_lock().is_err() {
+        return Err(HoError::bad_request(
+            "Proses Backup Masih Aktif Berjalan",
+            "Server saat ini benar-benar sedang mengunggah file ke Google Drive (belum terhenti).",
+            "Tunggu beberapa detik hingga tahap progres selesai atau mencapai batas waktu otomatis.",
+        ));
+    }
+
+    let msg = format!(
+        "Status backup sebelumnya di-reset manual oleh {} — siap menjalankan backup baru.",
+        admin.nama
+    );
+    let recovered = recover_stale_running_archive(&state.pool, &msg)
+        .await
+        .map_err(|e| HoError::internal("mereset status arsip", e))?;
+
+    Ok(Json(json!({
+        "ok": true,
+        "recovered": recovered,
+        "message": msg,
     })))
 }
 

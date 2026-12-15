@@ -884,7 +884,7 @@ impl GoogleDriveClient {
                     .patch(format!(
                         "https://www.googleapis.com/upload/drive/v3/files/{fid}"
                     ))
-                    .timeout(Duration::from_secs(120))
+                    .timeout(Duration::from_secs(45))
                     .bearer_auth(&token)
                     .query(&[
                         ("uploadType", "media"),
@@ -959,7 +959,7 @@ impl GoogleDriveClient {
             let res = self
                 .http
                 .post("https://www.googleapis.com/upload/drive/v3/files")
-                .timeout(Duration::from_secs(120))
+                .timeout(Duration::from_secs(45))
                 .bearer_auth(&token)
                 .query(&[
                     ("uploadType", "multipart"),
@@ -1095,7 +1095,7 @@ impl GoogleDriveClient {
             .get(format!(
                 "https://www.googleapis.com/drive/v3/files/{clean_id}"
             ))
-            .timeout(Duration::from_secs(120))
+            .timeout(Duration::from_secs(60))
             .bearer_auth(&token)
             .query(&[("alt", "media"), ("supportsAllDrives", "true")])
             .send()

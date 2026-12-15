@@ -290,6 +290,10 @@ pub fn ho_router(state: AppState) -> Router {
             "/admin/archive/purge-now",
             post(ho_analytics::post_admin_archive_purge_now),
         )
+        .route(
+            "/admin/archive/reset-status",
+            post(ho_analytics::post_admin_archive_reset_status),
+        )
         // Admin
         .route("/admin/init", get(ho_admin::admin_init))
         .route(

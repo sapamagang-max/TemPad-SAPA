@@ -334,9 +334,17 @@ async fn main() {
         let tickets_t = tickets.clone();
         tokio::spawn(async move {
             let today = today_date_wib();
-            // Pastikan tabel katalog & pengaturan Arsip Google Drive tersedia
+            // Pastikan tabel katalog & pengaturan Arsip Google Drive tersedia, lalu pulihkan
+            // status RUNNING yatim (jika sebelumnya container restart/redeploy di tengah backup)
             if let Err(err) = archive_store::ensure_drive_archive_tables(&pool_t).await {
                 tracing::warn!("Gagal menyiapkan tabel drive_archive_index/settings: {err}");
+            } else if let Ok(true) = archive_store::recover_stale_running_archive(
+                &pool_t,
+                "Proses backup sebelumnya terhenti karena server restart/redeploy. Silakan jalankan ulang.",
+            )
+            .await
+            {
+                tracing::info!("Status backup Google Drive yang tertunda (RUNNING) dipulihkan saat startup");
             }
             // Normalisasi ringan bila ada pengajuan AC/AM hari ini/kemarin yang sebelumnya terlanjur berstatus "Selesai"
             if let Ok(res) = sqlx::query(

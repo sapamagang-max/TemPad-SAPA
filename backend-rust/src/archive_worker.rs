@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Datelike, NaiveDate, Timelike, Utc};
@@ -17,8 +17,8 @@ use crate::{
     archive_store::{
         compute_purge_cutoff_date, ensure_drive_archive_tables,
         find_oldest_verified_purge_candidates, load_archive_settings, mark_daily_archive_purged,
-        record_archive_run_status, upsert_archive_index, DriveArchiveIndexRow,
-        UpsertArchiveIndexInput, DEFAULT_ARCHIVE_ROOT_FOLDER,
+        record_archive_run_status, update_archive_progress, upsert_archive_index,
+        DriveArchiveIndexRow, UpsertArchiveIndexInput, DEFAULT_ARCHIVE_ROOT_FOLDER,
     },
     gdrive::DriveFileVerifyInfo,
     models::{
@@ -30,7 +30,7 @@ use crate::{
 
 const XLSX_MIME: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 const GZIP_MIME: &str = "application/gzip";
-const DRIVE_UPLOAD_PACE_MS: u64 = 200;
+const DRIVE_UPLOAD_PACE_MS: u64 = 100;
 const EXCEL_SAFE_MAX_ROWS_PER_SHEET: usize = 900_000;
 /// Batas aman baris detail mentah dalam 1 file gabungan Bulanan/Tahunan (.xlsx) agar RAM Railway
 /// tidak pernah OOM (<150 MB) dan file Excel tetap ringan dibuka (<35 MB), sementara ringkasan KPI/Grouping
@@ -40,7 +40,6 @@ const MAX_ROLLUP_EXCEL_DETAIL_ROWS: usize = 250_000;
 /// walau sistem berjalan bertahun-tahun (~192 MB mampu menyimpan ~800-1.000 hari file .jsonl.gz).
 const MAX_LOCAL_ARCHIVE_CACHE_BYTES: u64 = 192 * 1024 * 1024;
 const TARGET_LOCAL_ARCHIVE_CACHE_BYTES: u64 = 160 * 1024 * 1024;
-const ARCHIVE_ADVISORY_LOCK_KEY: i64 = 7_021_021;
 
 static ARCHIVE_PROCESS_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
@@ -175,8 +174,23 @@ pub fn diagnose_archive_error(raw: &str) -> FriendlyArchiveDiagnostic {
         };
     }
 
+    if lower.contains("terhenti")
+        || lower.contains("restart")
+        || lower.contains("redeploy")
+        || lower.contains("panic")
+    {
+        return FriendlyArchiveDiagnostic {
+            code: "ARCHIVE_JOB_INTERRUPTED".to_string(),
+            title: "Proses Backup Sebelumnya Terhenti".to_string(),
+            reason: raw.to_string(),
+            solution: "Klik 'Arsipkan ke Drive' sekali lagi untuk mengulang dari awal dengan aman (tidak akan menimbulkan duplikat file).".to_string(),
+            technical: tech,
+        };
+    }
+
     if lower.contains("timed out")
         || lower.contains("timeout")
+        || lower.contains("melebihi batas waktu")
         || lower.contains("connection")
         || lower.contains("network")
         || lower.contains("dns")
@@ -184,7 +198,7 @@ pub fn diagnose_archive_error(raw: &str) -> FriendlyArchiveDiagnostic {
         return FriendlyArchiveDiagnostic {
             code: "NETWORK_TIMEOUT".to_string(),
             title: "Koneksi Jaringan ke Google Drive / Database Terputus Sementara".to_string(),
-            reason: "Respon jaringan melambat atau terputus saat proses transfer arsip berlangsung.".to_string(),
+            reason: "Respon jaringan melambat atau melewati batas waktu saat proses transfer arsip berlangsung.".to_string(),
             solution: "Coba jalankan ulang beberapa saat lagi; scheduler otomatis juga akan mencoba ulang secara berkala.".to_string(),
             technical: tech,
         };
@@ -319,7 +333,9 @@ pub struct ArchivedUploadLogRecord {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ArchivedTempadLogRecord {
-    pub id: i64,
+    /// Di PostgreSQL kolom `tempad_submission_logs.id` bertipe `UUID`, sehingga disimpan sebagai `String`
+    /// agar tidak pernah gagal decode / panic saat membaca riwayat TemPad!
+    pub id: String,
     pub tanggal: String,
     pub shipment: String,
     pub kode_toko: Option<String>,
@@ -1206,7 +1222,7 @@ async fn load_day_upload_logs(
     state: &AppState,
     tanggal: NaiveDate,
 ) -> Vec<ArchivedUploadLogRecord> {
-    let rows = sqlx::query(
+    let rows = match sqlx::query(
         r#"
         SELECT id, tanggal, jam, shift_code, uploaded_by, total_rows,
                inserted_count, updated_count, unchanged_count, ds_count, reg_count, created_at
@@ -1218,25 +1234,38 @@ async fn load_day_upload_logs(
     .bind(tanggal)
     .fetch_all(&state.pool)
     .await
-    .unwrap_or_default();
+    {
+        Ok(r) => r,
+        Err(err) => {
+            tracing::warn!(tanggal = %tanggal, "Gagal memuat upload_activity_logs untuk arsip: {err}");
+            return Vec::new();
+        }
+    };
 
+    let fallback_date = tanggal.format("%Y-%m-%d").to_string();
     rows.into_iter()
         .map(|r| {
-            let dt: NaiveDate = r.get("tanggal");
-            let created: DateTime<Utc> = r.get("created_at");
+            let dt = r
+                .try_get::<NaiveDate, _>("tanggal")
+                .map(|d| d.format("%Y-%m-%d").to_string())
+                .unwrap_or_else(|_| fallback_date.clone());
+            let created = r
+                .try_get::<DateTime<Utc>, _>("created_at")
+                .map(|c| c.to_rfc3339())
+                .unwrap_or_default();
             ArchivedUploadLogRecord {
-                id: r.get("id"),
-                tanggal: dt.format("%Y-%m-%d").to_string(),
-                jam: r.get("jam"),
-                shift_code: r.get("shift_code"),
-                uploaded_by: r.get("uploaded_by"),
-                total_rows: r.get("total_rows"),
-                inserted_count: r.get("inserted_count"),
-                updated_count: r.get("updated_count"),
-                unchanged_count: r.get("unchanged_count"),
-                ds_count: r.get("ds_count"),
-                reg_count: r.get("reg_count"),
-                created_at: created.to_rfc3339(),
+                id: r.try_get("id").unwrap_or(0),
+                tanggal: dt,
+                jam: r.try_get("jam").unwrap_or_default(),
+                shift_code: r.try_get("shift_code").unwrap_or_default(),
+                uploaded_by: r.try_get("uploaded_by").unwrap_or_default(),
+                total_rows: r.try_get("total_rows").unwrap_or(0),
+                inserted_count: r.try_get("inserted_count").unwrap_or(0),
+                updated_count: r.try_get("updated_count").unwrap_or(0),
+                unchanged_count: r.try_get("unchanged_count").unwrap_or(0),
+                ds_count: r.try_get("ds_count").unwrap_or(0),
+                reg_count: r.try_get("reg_count").unwrap_or(0),
+                created_at: created,
             }
         })
         .collect()
@@ -1246,9 +1275,9 @@ async fn load_day_tempad_logs(
     state: &AppState,
     tanggal: NaiveDate,
 ) -> Vec<ArchivedTempadLogRecord> {
-    let rows = sqlx::query(
+    let rows = match sqlx::query(
         r#"
-        SELECT id, tanggal, shipment, kode_toko, actor_role, actor_name, actor_position,
+        SELECT id::TEXT AS id, tanggal, shipment, kode_toko, actor_role, actor_name, actor_position,
                submitted_status, submitted_kondisi_motor, submitted_jumlah_personil,
                submitted_grouping, submitted_kendala, created_at
         FROM public.tempad_submission_logs
@@ -1259,26 +1288,39 @@ async fn load_day_tempad_logs(
     .bind(tanggal)
     .fetch_all(&state.pool)
     .await
-    .unwrap_or_default();
+    {
+        Ok(r) => r,
+        Err(err) => {
+            tracing::warn!(tanggal = %tanggal, "Gagal memuat tempad_submission_logs untuk arsip: {err}");
+            return Vec::new();
+        }
+    };
 
+    let fallback_date = tanggal.format("%Y-%m-%d").to_string();
     rows.into_iter()
         .map(|r| {
-            let dt: NaiveDate = r.get("tanggal");
-            let created: DateTime<Utc> = r.get("created_at");
+            let dt = r
+                .try_get::<NaiveDate, _>("tanggal")
+                .map(|d| d.format("%Y-%m-%d").to_string())
+                .unwrap_or_else(|_| fallback_date.clone());
+            let created = r
+                .try_get::<DateTime<Utc>, _>("created_at")
+                .map(|c| c.to_rfc3339())
+                .unwrap_or_default();
             ArchivedTempadLogRecord {
-                id: r.get("id"),
-                tanggal: dt.format("%Y-%m-%d").to_string(),
-                shipment: r.get("shipment"),
-                kode_toko: r.get("kode_toko"),
-                actor_role: r.get("actor_role"),
-                actor_name: r.get("actor_name"),
-                actor_position: r.get("actor_position"),
-                submitted_status: r.get("submitted_status"),
-                submitted_kondisi_motor: r.get("submitted_kondisi_motor"),
-                submitted_jumlah_personil: r.get("submitted_jumlah_personil"),
-                submitted_grouping: r.get("submitted_grouping"),
-                submitted_kendala: r.get("submitted_kendala"),
-                created_at: created.to_rfc3339(),
+                id: r.try_get("id").unwrap_or_default(),
+                tanggal: dt,
+                shipment: r.try_get("shipment").unwrap_or_default(),
+                kode_toko: r.try_get("kode_toko").ok(),
+                actor_role: r.try_get("actor_role").unwrap_or_default(),
+                actor_name: r.try_get("actor_name").unwrap_or_default(),
+                actor_position: r.try_get("actor_position").ok(),
+                submitted_status: r.try_get("submitted_status").ok(),
+                submitted_kondisi_motor: r.try_get("submitted_kondisi_motor").ok(),
+                submitted_jumlah_personil: r.try_get("submitted_jumlah_personil").ok(),
+                submitted_grouping: r.try_get("submitted_grouping").ok(),
+                submitted_kendala: r.try_get("submitted_kendala").ok(),
+                created_at: created,
             }
         })
         .collect()
@@ -1419,18 +1461,37 @@ async fn archive_single_day_inner(
     let date_str = tanggal.format("%Y-%m-%d").to_string();
     let ym_str = tanggal.format("%Y-%m").to_string();
 
-    let records = load_day_tickets_for_archive(state, tanggal).await?;
+    update_archive_progress(
+        &state.pool,
+        &format!("[1/6] Memuat data monitoring & log aktivitas tanggal {date_str}..."),
+    )
+    .await;
+
+    let records = Arc::new(load_day_tickets_for_archive(state, tanggal).await?);
     if records.is_empty() {
         return Err(format!(
             "Tidak ada data monitoring pada tanggal {date_str} untuk diarsipkan."
         ));
     }
-    let upload_logs = load_day_upload_logs(state, tanggal).await;
-    let tempad_logs = load_day_tempad_logs(state, tanggal).await;
+    let (upload_logs, tempad_logs) = tokio::join!(
+        load_day_upload_logs(state, tanggal),
+        load_day_tempad_logs(state, tanggal),
+    );
+    let upload_logs = Arc::new(upload_logs);
+    let tempad_logs = Arc::new(tempad_logs);
 
-    let summary = compute_archive_analytics_summary(&date_str, &records);
+    let summary = Arc::new(compute_archive_analytics_summary(&date_str, &records));
 
     // 1. Siapkan folder `Pusat_Data_Monitoring/Harian/YYYY-MM/YYYY-MM-DD` & `_machine`
+    update_archive_progress(
+        &state.pool,
+        &format!(
+            "[2/6] Menyiapkan folder Google Drive untuk {date_str} ({} pesanan)...",
+            records.len()
+        ),
+    )
+    .await;
+
     let (day_folder_id, _) = gdrive
         .ensure_archive_path(&[
             root_name.clone(),
@@ -1451,12 +1512,18 @@ async fn archive_single_day_inner(
 
     let existing_daily = existing_archive_row(state, "DAILY", &date_str, "ALL").await;
 
-    // 2. Build file mesin `.jsonl.gz` & `analytics.json.gz` (di blocking thread agar async runtime tidak tersendat)
-    let rec_clone = records.clone();
-    let sum_clone = summary.clone();
+    // 2. Build file mesin `.jsonl.gz` & `analytics.json.gz` (di blocking thread tanpa duplikasi RAM!)
+    update_archive_progress(
+        &state.pool,
+        &format!("[3/6] Mengompresi & mengunggah arsip mesin {date_str} (.jsonl.gz)..."),
+    )
+    .await;
+
+    let rec_gz = Arc::clone(&records);
+    let sum_gz = Arc::clone(&summary);
     let (jsonl_gz, summary_gz) = tokio::task::spawn_blocking(move || {
-        let j = encode_jsonl_gz(&rec_clone)?;
-        let s = encode_json_gz(&sum_clone)?;
+        let j = encode_jsonl_gz(&rec_gz)?;
+        let s = encode_json_gz(&*sum_gz)?;
         Ok::<(Vec<u8>, Vec<u8>), String>((j, s))
     })
     .await
@@ -1498,11 +1565,17 @@ async fn archive_single_day_inner(
     tokio::time::sleep(Duration::from_millis(DRIVE_UPLOAD_PACE_MS)).await;
 
     // 3. Build & Upload Excel Pusat Nasional + Excel Riwayat Update
+    update_archive_progress(
+        &state.pool,
+        &format!("[4/6] Membuat & mengunggah Excel Pusat Nasional + Riwayat Update {date_str}..."),
+    )
+    .await;
+
     let date_s1 = date_str.clone();
-    let rec_x1 = records.clone();
-    let sum_x1 = summary.clone();
-    let up_x1 = upload_logs.clone();
-    let tp_x1 = tempad_logs.clone();
+    let rec_x1 = Arc::clone(&records);
+    let sum_x1 = Arc::clone(&summary);
+    let up_x1 = Arc::clone(&upload_logs);
+    let tp_x1 = Arc::clone(&tempad_logs);
     let (national_xlsx, audit_xlsx) = tokio::task::spawn_blocking(move || {
         let nat = build_daily_national_xlsx(&date_s1, &rec_x1, &sum_x1, &up_x1, &tp_x1)?;
         let aud = build_audit_logs_xlsx(&date_s1, &up_x1, &tp_x1)?;
@@ -1538,23 +1611,38 @@ async fn archive_single_day_inner(
     tokio::time::sleep(Duration::from_millis(DRIVE_UPLOAD_PACE_MS)).await;
 
     // 4. Build & Upload Excel per Region (hanya 5 Region -> hemat API call!)
-    let mut by_region: BTreeMap<String, Vec<ArchivedTicketRecord>> = BTreeMap::new();
-    for r in &records {
+    let mut by_region: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (idx, r) in records.iter().enumerate() {
         let reg = normalize_region_bucket(r.region.as_deref());
-        by_region.entry(reg).or_default().push(r.clone());
+        by_region.entry(reg).or_default().push(idx);
     }
 
+    let total_regions = by_region.len();
     let mut regions_archived = Vec::new();
-    for (region_name, reg_records) in by_region {
+    for (reg_idx, (region_name, reg_indices)) in by_region.into_iter().enumerate() {
+        update_archive_progress(
+            &state.pool,
+            &format!(
+                "[5/6] Mengunggah Excel Region {}/{}: {} ({} pesanan)...",
+                reg_idx + 1,
+                total_regions,
+                region_name,
+                reg_indices.len()
+            ),
+        )
+        .await;
+
         let slug = region_file_slug(&region_name);
         let file_name = format!("{slug}_{date_str}.xlsx");
         let existing_reg = existing_archive_row(state, "REGION_DAILY", &date_str, &region_name).await;
 
         let d_clone = date_str.clone();
         let r_name_clone = region_name.clone();
-        let r_count = reg_records.len() as i32;
+        let r_count = reg_indices.len() as i32;
+        let rec_reg = Arc::clone(&records);
         let reg_xlsx = tokio::task::spawn_blocking(move || {
-            let refs: Vec<&ArchivedTicketRecord> = reg_records.iter().collect();
+            let refs: Vec<&ArchivedTicketRecord> =
+                reg_indices.iter().map(|&i| &rec_reg[i]).collect();
             build_region_daily_xlsx(&d_clone, &r_name_clone, &refs)
         })
         .await
@@ -1605,6 +1693,11 @@ async fn archive_single_day_inner(
     }
 
     // 5. Verifikasi langsung ke Google Drive API (Safety Gate sebelum status VERIFIED)
+    update_archive_progress(
+        &state.pool,
+        &format!("[6/6] Memverifikasi keutuhan file {date_str} di Google Drive..."),
+    )
+    .await;
     let verify_jsonl = gdrive.verify_file_alive(&jsonl_receipt.file_id).await?;
     let verify_xlsx = gdrive.verify_file_alive(&national_receipt.file_id).await?;
     let is_verified = verify_jsonl.exists
@@ -1784,11 +1877,26 @@ async fn rebuild_monthly_and_yearly_rollups_inner(
     };
 
     let ym_key = format!("{year:04}-{month:02}");
+    update_archive_progress(
+        &state.pool,
+        &format!("Memperbarui Kumpulan Bulanan {ym_key} (membaca arsip harian)..."),
+    )
+    .await;
     let mut m_rollup = collect_streaming_rollup(state, &ym_key).await?;
 
     // 1. Update Kumpulan Bulanan per Region (`Pusat_Data_Monitoring/Pusat_Data_Region/REG_X/Kumpulan_REG_X_YYYY-MM.xlsx`)
+    let total_m_regions = m_rollup.region_summaries.len();
     let mut regions_updated = Vec::new();
-    for (region_name, reg_sum) in m_rollup.region_summaries {
+    for (idx, (region_name, reg_sum)) in m_rollup.region_summaries.into_iter().enumerate() {
+        update_archive_progress(
+            &state.pool,
+            &format!(
+                "Memperbarui Kumpulan Bulanan {ym_key}: Region {}/{} ({region_name})...",
+                idx + 1,
+                total_m_regions
+            ),
+        )
+        .await;
         let reg_recs = m_rollup
             .region_details
             .remove(&region_name)
@@ -2371,20 +2479,9 @@ pub async fn run_scheduled_archive_cycle(state: &AppState) {
         return;
     }
 
-    // PENTING: Pin session advisory lock & unlock pada 1 koneksi Postgres yang SAMA (`lock_conn`)
-    // agar lock tidak pernah bocor/nyangkut di connection pool walau berjalan bertahun-tahun!
-    let Ok(mut lock_conn) = state.pool.0.acquire().await else {
-        return;
-    };
-    let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
-        .bind(ARCHIVE_ADVISORY_LOCK_KEY)
-        .fetch_one(&mut *lock_conn)
-        .await
-        .unwrap_or(false);
-    if !locked {
-        return;
-    }
-
+    // Catatan PgBouncer: Tidak menggunakan `pg_try_advisory_lock` level-session pada Transaction Pooler
+    // Supabase (port 6543) agar tidak pernah bocor/error prepared statement; penguncian dijaga oleh
+    // `ARCHIVE_PROCESS_LOCK` per-proses dan pemeriksaan status di `drive_archive_settings`.
     let res = async {
         let settings = load_archive_settings(&state.pool).await?;
         let today = today_date_wib();
@@ -2395,8 +2492,21 @@ pub async fn run_scheduled_archive_cycle(state: &AppState) {
             let mut ok_dates: Vec<String> = Vec::new();
 
             for tgl in pending_dates {
-                match archive_single_day(state, tgl).await {
-                    Ok(rep) => {
+                let _ = record_archive_run_status(
+                    &state.pool,
+                    false,
+                    "RUNNING",
+                    &format!("Auto-backup terjadwal: memproses tanggal {tgl}..."),
+                )
+                .await;
+
+                match tokio::time::timeout(
+                    Duration::from_secs(300),
+                    archive_single_day(state, tgl),
+                )
+                .await
+                {
+                    Ok(Ok(rep)) => {
                         tracing::info!(
                             tanggal = %rep.tanggal,
                             tickets = rep.total_tickets,
@@ -2407,7 +2517,7 @@ pub async fn run_scheduled_archive_cycle(state: &AppState) {
                         archived_months.insert((tgl.year(), tgl.month()));
                         ok_dates.push(rep.tanggal);
                     }
-                    Err(err) => {
+                    Ok(Err(err)) => {
                         tracing::warn!(tanggal = %tgl, "Auto-backup harian ke Drive gagal: {err}");
                         let _ = record_archive_run_status(
                             &state.pool,
@@ -2417,15 +2527,31 @@ pub async fn run_scheduled_archive_cycle(state: &AppState) {
                         )
                         .await;
                     }
+                    Err(_) => {
+                        let msg = format!(
+                            "Auto-backup {tgl} melebihi batas waktu 5 menit dan dibatalkan otomatis."
+                        );
+                        tracing::warn!("{msg}");
+                        let _ = record_archive_run_status(&state.pool, false, "ERROR", &msg).await;
+                    }
                 }
             }
 
             for (yr, mo) in archived_months {
                 let is_first_day_of_month = today.day() == 1;
-                if let Err(err) =
-                    rebuild_monthly_and_yearly_rollups(state, yr, mo, is_first_day_of_month).await
+                match tokio::time::timeout(
+                    Duration::from_secs(300),
+                    rebuild_monthly_and_yearly_rollups(state, yr, mo, is_first_day_of_month),
+                )
+                .await
                 {
-                    tracing::warn!(year = yr, month = mo, "Gagal rollup bulanan/tahunan Drive: {err}");
+                    Ok(Ok(_)) => {}
+                    Ok(Err(err)) => {
+                        tracing::warn!(year = yr, month = mo, "Gagal rollup bulanan/tahunan Drive: {err}");
+                    }
+                    Err(_) => {
+                        tracing::warn!(year = yr, month = mo, "Timeout rollup bulanan/tahunan Drive (>5 menit)");
+                    }
                 }
             }
 
@@ -2471,11 +2597,6 @@ pub async fn run_scheduled_archive_cycle(state: &AppState) {
         let diag = diagnose_archive_error(&err);
         tracing::warn!("Siklus scheduler arsip Drive gagal: {}", diag.summary_line());
     }
-
-    let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
-        .bind(ARCHIVE_ADVISORY_LOCK_KEY)
-        .execute(&mut *lock_conn)
-        .await;
 }
 
 pub fn spawn_archive_scheduler(state: AppState) {
@@ -2684,6 +2805,33 @@ mod tests {
 
         let net = diagnose_archive_error("request timed out connecting to googleapis");
         assert_eq!(net.code, "NETWORK_TIMEOUT");
+
+        let intr = diagnose_archive_error(
+            "Proses backup sebelumnya terhenti karena server restart/redeploy.",
+        );
+        assert_eq!(intr.code, "ARCHIVE_JOB_INTERRUPTED");
+    }
+
+    #[test]
+    fn tempad_log_uuid_string_builds_audit_xlsx_cleanly() {
+        let log = ArchivedTempadLogRecord {
+            id: "550e8400-e29b-41d4-a716-446655440000".to_string(),
+            tanggal: "2026-12-14".to_string(),
+            shipment: "SHP999".to_string(),
+            kode_toko: Some("T001".to_string()),
+            actor_role: "AC".to_string(),
+            actor_name: "ABDUL".to_string(),
+            actor_position: Some("Area Coordinator".to_string()),
+            submitted_status: Some("Req Batal".to_string()),
+            submitted_kondisi_motor: None,
+            submitted_jumlah_personil: Some(2),
+            submitted_grouping: Some("Permintaan Konsumen".to_string()),
+            submitted_kendala: Some("[REQ BATAL] Konsumen minta batal".to_string()),
+            created_at: "2026-12-14T03:00:00Z".to_string(),
+        };
+        let xlsx = build_audit_logs_xlsx("2026-12-14", &[], &[log])
+            .expect("build audit xlsx with UUID tempad log");
+        assert!(xlsx.starts_with(b"PK"));
     }
 
     #[test]
