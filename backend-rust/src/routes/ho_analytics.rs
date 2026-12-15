@@ -2431,7 +2431,8 @@ pub struct RunArchiveNowBody {
 }
 
 /// POST /api/admin/archive/run-now
-/// Memicu arsip manual 1 tanggal ke Google Drive (`Pusat_Data_Monitoring`) + opsional rollup Bulanan/Tahunan.
+/// Memicu arsip manual 1 tanggal ke Google Drive (`Pusat_Data_Monitoring`) di latar belakang
+/// agar tidak pernah terkena HTTP gateway timeout (502/504) saat mengunggah banyak Excel/Gzip.
 pub async fn post_admin_archive_run_now(
     State(state): State<AppState>,
     jar: CookieJar,
@@ -2446,16 +2447,6 @@ pub async fn post_admin_archive_run_now(
         ));
     }
 
-    let _guard = tokio::time::timeout(Duration::from_secs(3), archive_process_lock().lock())
-        .await
-        .map_err(|_| {
-            HoError::bad_request(
-                "Proses Arsip Lain Sedang Berjalan",
-                "Saat ini sedang ada proses backup atau pembersihan arsip lain yang sedang berjalan di server.",
-                "Tunggu sekitar 30–60 detik hingga proses selesai, lalu klik Cek / Segarkan.",
-            )
-        })?;
-
     let today = today_date_wib();
     let target_date = match body.tanggal.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => NaiveDate::parse_from_str(raw, "%Y-%m-%d").map_err(|_| {
@@ -2468,56 +2459,103 @@ pub async fn post_admin_archive_run_now(
         None => shift_date(today, -1),
     };
 
-    let daily_report = match archive_single_day(&state, target_date).await {
-        Ok(rep) => rep,
-        Err(err) => {
-            let diag = diagnose_archive_error(&err);
-            let _ = record_archive_run_status(&state.pool, false, "ERROR", &diag.summary_line())
-                .await;
-            return Err(HoError::bad_request(diag.title, diag.reason, diag.solution));
-        }
-    };
+    if target_date > today {
+        return Err(HoError::bad_request(
+            "Tanggal Masa Depan Tidak Dapat Diarsipkan",
+            format!("Tanggal {target_date} melewati hari ini ({today})."),
+            "Pilih tanggal kemarin atau hari ini yang sudah memiliki data monitoring.",
+        ));
+    }
+
+    let owned_guard = archive_process_lock().try_lock().map_err(|_| {
+        HoError::bad_request(
+            "Proses Arsip Lain Sedang Berjalan",
+            "Saat ini sedang ada proses backup atau pembersihan arsip lain yang sedang berjalan di server.",
+            "Tunggu 20–60 detik hingga selesai; status otomatis akan diperbarui.",
+        )
+    })?;
 
     let rebuild_rollup = body.rebuild_rollup.unwrap_or(true);
     let include_yearly = body.include_yearly.unwrap_or(false);
-    let rollup_report = if rebuild_rollup {
-        match rebuild_monthly_and_yearly_rollups(
-            &state,
-            target_date.year(),
-            target_date.month(),
-            include_yearly,
-        )
-        .await
-        {
-            Ok(rep) => Some(rep),
+    let date_label = target_date.format("%Y-%m-%d").to_string();
+
+    let _ = ensure_drive_archive_tables(&state.pool).await;
+    let _ = record_archive_run_status(
+        &state.pool,
+        false,
+        "RUNNING",
+        &format!("Sedang mengarsipkan data {date_label} ke Google Drive (dimulai oleh {})...", admin.nama),
+    )
+    .await;
+
+    let state_bg = state.clone();
+    let admin_name = admin.nama.clone();
+    tokio::spawn(async move {
+        let _guard = owned_guard;
+        match archive_single_day(&state_bg, target_date).await {
+            Ok(daily_report) => {
+                let mut rollup_note = String::new();
+                if rebuild_rollup {
+                    match rebuild_monthly_and_yearly_rollups(
+                        &state_bg,
+                        target_date.year(),
+                        target_date.month(),
+                        include_yearly,
+                    )
+                    .await
+                    {
+                        Ok(rep) => {
+                            rollup_note = format!(
+                                " Kumpulan bulanan {} ({} hari){} diperbarui.",
+                                rep.period_key,
+                                rep.days_included,
+                                if rep.yearly_updated { " + tahunan" } else { "" }
+                            );
+                        }
+                        Err(err) => {
+                            let diag = diagnose_archive_error(&err);
+                            let _ = record_archive_run_status(
+                                &state_bg.pool,
+                                false,
+                                "ERROR",
+                                &diag.summary_line(),
+                            )
+                            .await;
+                            return;
+                        }
+                    }
+                }
+
+                let summary_msg = format!(
+                    "Backup manual oleh {} untuk {} selesai ({} tiket, {} Region, verified={}).{}",
+                    admin_name,
+                    daily_report.tanggal,
+                    daily_report.total_tickets,
+                    daily_report.regions_archived.len(),
+                    daily_report.verified,
+                    rollup_note
+                );
+                let _ = record_archive_run_status(&state_bg.pool, false, "OK", &summary_msg).await;
+                overview_cache().write().await.clear();
+            }
             Err(err) => {
                 let diag = diagnose_archive_error(&err);
-                let _ =
-                    record_archive_run_status(&state.pool, false, "ERROR", &diag.summary_line())
-                        .await;
-                return Err(HoError::bad_request(diag.title, diag.reason, diag.solution));
+                let _ = record_archive_run_status(
+                    &state_bg.pool,
+                    false,
+                    "ERROR",
+                    &diag.summary_line(),
+                )
+                .await;
             }
         }
-    } else {
-        None
-    };
-
-    let summary_msg = format!(
-        "Backup manual oleh {} untuk {} selesai ({} tiket, {} Region, verified={}).",
-        admin.nama,
-        daily_report.tanggal,
-        daily_report.total_tickets,
-        daily_report.regions_archived.len(),
-        daily_report.verified
-    );
-    let _ = record_archive_run_status(&state.pool, false, "OK", &summary_msg).await;
-    overview_cache().write().await.clear();
+    });
 
     Ok(Json(json!({
         "ok": true,
-        "daily": daily_report,
-        "rollup": rollup_report,
-        "message": summary_msg,
+        "started": true,
+        "tanggal": date_label,
+        "message": format!("Proses backup {} ke Google Drive sedang berjalan di latar belakang...", date_label),
     })))
 }
 
