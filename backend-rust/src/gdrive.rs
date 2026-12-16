@@ -1263,6 +1263,11 @@ impl ProofCache {
         )
     }
 
+    pub async fn invalidate_date(&self, tanggal: NaiveDate) {
+        let mut g = self.days.write().await;
+        g.remove(&tanggal);
+    }
+
     async fn lock_for_date(&self, tanggal: NaiveDate) -> Arc<Mutex<()>> {
         let mut locks = self.day_locks.lock().await;
         locks

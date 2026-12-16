@@ -464,6 +464,40 @@ pub fn classify_special_request(
     None
 }
 
+/// Mengumpulkan baris tiket dari multi-hari (`days`) tanpa duplikat lintas tanggal.
+/// Jika nomor shipment muncul di beberapa hari (mis. Kemarin dan Hari Ini), HANYA baris dari
+/// tanggal terbaru (`tanggal` paling besar) yang dipertahankan agar tidak pernah double-count.
+pub fn collect_dedup_multi_day_tickets<'a>(
+    days: &'a [Arc<CachedDay>],
+) -> Vec<(&'a SnapshotTicketRow, Option<&'a str>)> {
+    if days.is_empty() {
+        return Vec::new();
+    }
+    if days.len() == 1 {
+        let lp = days[0].latest_pull_jam.as_deref();
+        return days[0].tickets.iter().map(|t| (t, lp)).collect();
+    }
+
+    let mut sorted_days: Vec<&'a Arc<CachedDay>> = days.iter().collect();
+    sorted_days.sort_by(|a, b| b.tanggal.cmp(&a.tanggal));
+
+    let total_est: usize = sorted_days.iter().map(|d| d.tickets.len()).sum();
+    let mut seen: HashSet<String> = HashSet::with_capacity(total_est);
+    let mut out: Vec<(&'a SnapshotTicketRow, Option<&'a str>)> = Vec::with_capacity(total_est);
+
+    for day in sorted_days {
+        let lp = day.latest_pull_jam.as_deref();
+        for t in &day.tickets {
+            let key = t.shipment.trim().to_uppercase();
+            if !key.is_empty() && !seen.insert(key) {
+                continue;
+            }
+            out.push((t, lp));
+        }
+    }
+    out
+}
+
 pub fn compute_special_requests(
     days: &[(&CachedDay, bool)],
     workflow_nodes: &[WorkflowNodeRow],
@@ -471,8 +505,20 @@ pub fn compute_special_requests(
     let mut summary = SpecialRequestSummary::default();
     let mut items: Vec<(DateTime<Utc>, SpecialRequestItemDto)> = Vec::new();
 
-    for &(day, is_yesterday) in days {
+    // Urutkan dari tanggal terbaru (Hari Ini) -> Kemarin, lalu cegah shipment kembar lintas hari!
+    let mut sorted_days: Vec<(&CachedDay, bool)> = days.to_vec();
+    sorted_days.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.tanggal.cmp(&a.0.tanggal)));
+    let multi_day = sorted_days.len() > 1;
+    let mut seen_shipments: HashSet<String> = HashSet::new();
+
+    for &(day, is_yesterday) in &sorted_days {
         for t in &day.tickets {
+            if multi_day {
+                let ship_key = t.shipment.trim().to_uppercase();
+                if !ship_key.is_empty() && !seen_shipments.insert(ship_key) {
+                    continue;
+                }
+            }
             let Some((kind, is_processed, ac_sub_category, clean_kendala)) =
                 classify_special_request(t, workflow_nodes)
             else {
@@ -2126,12 +2172,11 @@ pub fn compute_monitoring_facets(days: &[Arc<CachedDay>], f: &TicketFilter) -> M
     let mut total_unfiltered_rows: i64 = 0;
     let mut total_filtered_rows: i64 = 0;
 
-    for day in days {
-        for t in &day.tickets {
-            if f.hide_sampai_tujuan && is_sampai_tujuan(t.status_order_pusat.as_deref()) {
-                continue;
-            }
-            total_unfiltered_rows += 1;
+    for (t, _) in collect_dedup_multi_day_tickets(days) {
+        if f.hide_sampai_tujuan && is_sampai_tujuan(t.status_order_pusat.as_deref()) {
+            continue;
+        }
+        total_unfiltered_rows += 1;
 
             let mut failed: u16 = 0;
             if !matches_multi_str_ci(&t.tipe, f.tipe.as_deref()) {
@@ -2261,7 +2306,6 @@ pub fn compute_monitoring_facets(days: &[Arc<CachedDay>], f: &TicketFilter) -> M
                     }
                 }
             }
-        }
     }
 
     let region_counts = map_to_sorted_counts(region_map);
@@ -2326,31 +2370,29 @@ pub fn compute_multi_day_pic_recap(
     hide_sampai: bool,
 ) -> Vec<PicRecapItem> {
     let mut map: HashMap<String, (i64, i64, i64)> = HashMap::new();
-    for day in days {
-        for t in &day.tickets {
-            if hide_sampai && is_sampai_tujuan(t.status_order_pusat.as_deref()) {
-                continue;
-            }
-            if !matches_multi_str_ci(&t.tipe, tipe) {
-                continue;
-            }
-            if !matches_jam(t, jam) {
-                continue;
-            }
-            let pic_key = t
-                .pic
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("Belum Dipetakan")
-                .to_string();
-            let entry = map.entry(pic_key).or_insert((0, 0, 0));
-            entry.0 += 1;
-            if is_ticket_done(&t.status) {
-                entry.2 += 1;
-            } else {
-                entry.1 += 1;
-            }
+    for (t, _) in collect_dedup_multi_day_tickets(days) {
+        if hide_sampai && is_sampai_tujuan(t.status_order_pusat.as_deref()) {
+            continue;
+        }
+        if !matches_multi_str_ci(&t.tipe, tipe) {
+            continue;
+        }
+        if !matches_jam(t, jam) {
+            continue;
+        }
+        let pic_key = t
+            .pic
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Belum Dipetakan")
+            .to_string();
+        let entry = map.entry(pic_key).or_insert((0, 0, 0));
+        entry.0 += 1;
+        if is_ticket_done(&t.status) {
+            entry.2 += 1;
+        } else {
+            entry.1 += 1;
         }
     }
 
@@ -2716,20 +2758,17 @@ pub fn compute_multi_day_tickets_page(
         .filter(|s| !s.is_empty());
 
     let mut matched: Vec<(&SnapshotTicketRow, Option<&str>)> = Vec::new();
-    for day in days {
-        let lp = day.latest_pull_jam.as_deref();
-        for t in &day.tickets {
-            if !filter_ticket_common(t, f) {
-                continue;
-            }
-            if !matches_source(t, &f.source) {
-                continue;
-            }
-            if !matches_search(t, needle.as_deref()) {
-                continue;
-            }
-            matched.push((t, lp));
+    for (t, lp) in collect_dedup_multi_day_tickets(days) {
+        if !filter_ticket_common(t, f) {
+            continue;
         }
+        if !matches_source(t, &f.source) {
+            continue;
+        }
+        if !matches_search(t, needle.as_deref()) {
+            continue;
+        }
+        matched.push((t, lp));
     }
 
     let sort_by = f.sort_by.as_deref().map(str::trim).unwrap_or("");
@@ -2819,12 +2858,12 @@ pub fn compute_multi_day_ac_recap(
     page: i64,
     page_size: i64,
 ) -> (Vec<AcRecapRow>, i64) {
-    let mut combined_tickets = Vec::new();
-    for day in days {
-        combined_tickets.extend(day.tickets.iter().cloned());
-    }
+    let combined_tickets: Vec<SnapshotTicketRow> = collect_dedup_multi_day_tickets(days)
+        .into_iter()
+        .map(|(t, _)| t.clone())
+        .collect();
     let merged_day = build_cached_day(
-        days.first().map(|d| d.tanggal).unwrap_or_else(today_date_wib),
+        days.iter().map(|d| d.tanggal).max().unwrap_or_else(today_date_wib),
         combined_tickets,
     );
     compute_ac_recap(&merged_day, f, page, page_size)
@@ -2836,12 +2875,12 @@ pub fn compute_multi_day_store_recap(
     page: i64,
     page_size: i64,
 ) -> (Vec<StoreRecapRow>, i64) {
-    let mut combined_tickets = Vec::new();
-    for day in days {
-        combined_tickets.extend(day.tickets.iter().cloned());
-    }
+    let combined_tickets: Vec<SnapshotTicketRow> = collect_dedup_multi_day_tickets(days)
+        .into_iter()
+        .map(|(t, _)| t.clone())
+        .collect();
     let merged_day = build_cached_day(
-        days.first().map(|d| d.tanggal).unwrap_or_else(today_date_wib),
+        days.iter().map(|d| d.tanggal).max().unwrap_or_else(today_date_wib),
         combined_tickets,
     );
     compute_store_recap(&merged_day, f, page, page_size)
@@ -3227,5 +3266,64 @@ mod tests {
         t_req.status = "Batal Disetujui".to_string();
         let (_, done3, _, _) = classify_special_request(&t_req, &nodes).unwrap();
         assert!(done3);
+    }
+
+    #[test]
+    fn multi_day_dedup_keeps_newest_date_with_updated_sla_and_prevents_double_special_requests() {
+        let yesterday = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 16).unwrap();
+
+        let mut y_dup = make_ticket(
+            10,
+            Some("ANA"),
+            Some("ARISE JULIKA"),
+            Some("PA25"),
+            "S-261214-AGNXJZZ",
+            "Reg 1",
+            "PALEMBANG",
+        );
+        y_dup.tanggal = yesterday;
+        y_dup.sla = Some("4. > 1 Jam".to_string());
+        y_dup.kendala = Some("[REQ BATAL] (Item Kosong) batal".to_string());
+        y_dup.updated_by = Some("AC: ARISE JULIKA".to_string());
+
+        let mut y_only = make_ticket(
+            11,
+            Some("ANA"),
+            Some("ARISE JULIKA"),
+            Some("PA25"),
+            "S-261214-ONLYYEST",
+            "Reg 1",
+            "PALEMBANG",
+        );
+        y_only.tanggal = yesterday;
+        y_only.sla = Some("5. > 2 Jam".to_string());
+
+        let mut t_dup = y_dup.clone();
+        t_dup.id = 20;
+        t_dup.tanggal = today;
+        t_dup.sla = Some("7. > 12 Jam".to_string());
+
+        let day_today = build_cached_day(today, vec![t_dup]);
+        let day_yesterday = build_cached_day(yesterday, vec![y_dup, y_only]);
+
+        let (rows, total) = compute_multi_day_tickets_page(
+            &[day_yesterday.clone(), day_today.clone()],
+            &TicketFilter::default(),
+            1,
+            50,
+        );
+        assert_eq!(total, 2);
+        let dup_row = rows.iter().find(|r| r.shipment == "S-261214-AGNXJZZ").unwrap();
+        assert_eq!(dup_row.id, 20);
+        assert_eq!(dup_row.sla.as_deref(), Some("7. > 12 Jam"));
+
+        let (summary, req_items) =
+            compute_special_requests(&[(&day_today, false), (&day_yesterday, true)], &[]);
+        assert_eq!(summary.req_batal_total, 1);
+        assert_eq!(req_items.len(), 1);
+        assert_eq!(req_items[0].id, 20);
+        assert!(!req_items[0].is_yesterday);
+        assert_eq!(req_items[0].sla.as_deref(), Some("7. > 12 Jam"));
     }
 }

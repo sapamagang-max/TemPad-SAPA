@@ -1300,16 +1300,27 @@ async fn fetch_scoped_snapshot_tickets(
     dates: &[NaiveDate],
     filter_kode_toko: Option<&str>,
 ) -> Result<Vec<SnapshotTicketRow>, TempadError> {
-    let days = state
+    let mut days = state
         .tickets
         .get_days(&state.pool, dates, false)
         .await
         .map_err(TempadError::internal)?;
 
+    // Urutkan dari tanggal terbaru ke terlama dan cegah shipment yang sama muncul ganda lintas hari
+    days.sort_by(|a, b| b.tanggal.cmp(&a.tanggal));
+    let multi_day = days.len() > 1;
+    let mut seen_shipments: HashSet<String> = HashSet::new();
+
     let mut out = Vec::new();
     for day in &days {
         for r in &day.tickets {
             if matches_tempad_scope(r, session, filter_kode_toko) {
+                if multi_day {
+                    let ship_key = r.shipment.trim().to_uppercase();
+                    if !ship_key.is_empty() && !seen_shipments.insert(ship_key) {
+                        continue;
+                    }
+                }
                 out.push(r.clone());
             }
         }
@@ -2060,15 +2071,19 @@ pub async fn ac_am_summary(
     });
 
     // Ambil bukti dari RAM ProofCache (0 query DB saat hangat!) dan filter HANYA milik tiket AC/AM ini!
+    // Jika tiket rollover dari kemarin belum punya baris proof dengan tanggal hari ini, fallback otomatis ke proof kemarin.
     let proofs_map = state.proofs.get_proofs_map(&state.pool, &target_dates).await;
-    let allowed_proof_keys: HashSet<String> = tickets
-        .iter()
-        .map(|t| format!("{}|{}|{}", t.tanggal, t.tipe.trim(), t.shipment.trim()))
-        .collect();
+    let yesterday_str = yesterday.format("%Y-%m-%d").to_string();
     let mut proofs_by_key = serde_json::Map::new();
-    for (k, v) in proofs_map {
-        if allowed_proof_keys.contains(&k) {
-            proofs_by_key.insert(k, v.to_json());
+    for t in &tickets {
+        let key = format!("{}|{}|{}", t.tanggal, t.tipe.trim(), t.shipment.trim());
+        if let Some(v) = proofs_map.get(&key) {
+            proofs_by_key.insert(key, v.to_json());
+        } else if include_yesterday && t.tanggal != yesterday_str {
+            let y_key = format!("{}|{}|{}", yesterday_str, t.tipe.trim(), t.shipment.trim());
+            if let Some(v) = proofs_map.get(&y_key) {
+                proofs_by_key.insert(key, v.to_json());
+            }
         }
     }
 
@@ -2307,12 +2322,11 @@ pub async fn create_ac_am_ticket(
         None
     };
 
-    // Cegah duplikat shipment pada tanggal yang sama
+    // Cegah duplikat shipment pada tanggal yang sama (lintas tipe DS/REG maupun sama)
     let dup_exists: Option<i64> = sqlx::query_scalar(
-        "SELECT id FROM public.monitoring_tickets WHERE tanggal = $1 AND tipe = $2 AND UPPER(shipment) = UPPER($3) LIMIT 1",
+        "SELECT id FROM public.monitoring_tickets WHERE tanggal = $1 AND UPPER(TRIM(shipment)) = UPPER(TRIM($2)) LIMIT 1",
     )
     .bind(tanggal)
-    .bind(&tipe)
     .bind(&shipment)
     .fetch_optional(&state.pool)
     .await
@@ -2320,7 +2334,7 @@ pub async fn create_ac_am_ticket(
 
     if dup_exists.is_some() {
         return Err(TempadError::bad_request(format!(
-            "No. Shipment {shipment} ({tipe}) sudah terdaftar pada tanggal {}.",
+            "No. Shipment {shipment} sudah terdaftar pada tanggal {}.",
             tanggal.format("%Y-%m-%d")
         )));
     }

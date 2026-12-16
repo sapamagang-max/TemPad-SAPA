@@ -179,12 +179,24 @@ async fn main() {
     let gdrive_client = gdrive::GoogleDriveClient::from_config(&config);
 
     // Pastikan tabel bukti otorisasi & workflow node siap di background tanpa memblokir startup
+    // serta sinkronkan carry-forward lintas hari (Kemarin -> Hari Ini) agar data rollout tetap utuh
     {
         let pool_ddl = pool.clone();
         let cache_ddl = cache.clone();
+        let proofs_ddl = proofs.clone();
         tokio::spawn(async move {
             if let Err(err) = gdrive::ensure_proof_table(&pool_ddl).await {
                 tracing::warn!("Auto-init tabel ticket_proof_authorizations: {err}");
+            } else {
+                let (cf_rows, cf_proofs) =
+                    routes::ho_upload::carry_forward_yesterday_to_today(&pool_ddl, Some(&proofs_ddl), None).await;
+                if cf_rows > 0 || cf_proofs > 0 {
+                    tracing::info!(
+                        cf_rows,
+                        cf_proofs,
+                        "Startup carry-forward lintas hari (Kemarin -> Hari Ini) diterapkan"
+                    );
+                }
             }
             if let Err(err) = cache::ensure_workflow_nodes_table(&pool_ddl).await {
                 tracing::warn!("Auto-init tabel pengajuan_workflow_nodes: {err}");

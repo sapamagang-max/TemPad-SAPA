@@ -8,6 +8,7 @@ import {
   FileSpreadsheet,
   Loader2,
   Search,
+  ShieldAlert,
   Sparkles,
   Store,
   X,
@@ -232,7 +233,21 @@ export function TokoEntryPortal({
         </div>
       </header>
 
-      <main className="mx-auto flex w-full max-w-2xl flex-1 flex-col gap-4 px-4 pt-5 pb-14">
+      <main className="mx-auto flex w-full max-w-2xl flex-1 flex-col gap-3.5 px-4 pt-4 pb-14">
+        {/* Peringatan ringkas batas kewenangan pengajuan pembatalan/POD */}
+        <div className="flex items-start gap-2 rounded-xl border border-amber-300 bg-amber-50/95 px-3 py-2 text-[11.5px] font-semibold text-amber-950 shadow-2xs">
+          <ShieldAlert
+            className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
+            aria-hidden="true"
+          />
+          <p className="leading-snug">
+            <span className="font-extrabold text-amber-900">Perhatian:</span>{" "}
+            Pengajuan kendala <strong>pembatalan</strong> atau{" "}
+            <strong>POD</strong> hanya dapat dilakukan oleh{" "}
+            <strong>AC/AM</strong> dengan melampirkan bukti pendukung.
+          </p>
+        </div>
+
         {existingSupBanner && (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs">
             <span className="font-semibold text-emerald-900">

@@ -15,6 +15,7 @@ import {
   RefreshCw,
   Search,
   Send,
+  ShieldAlert,
   UserCheck,
 } from "lucide-react";
 import type {
@@ -846,6 +847,20 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
           </button>
         </div>
       )}
+
+      {/* Peringatan ringkas kewenangan AC/AM (menonjol tapi tidak mengganggu) */}
+      <div className="flex items-start gap-2 rounded-xl border border-amber-300 bg-amber-50/95 px-3 py-2 text-[11.5px] font-semibold text-amber-950 shadow-2xs">
+        <ShieldAlert
+          className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
+          aria-hidden="true"
+        />
+        <p className="leading-snug">
+          <span className="font-extrabold text-amber-900">Perhatian:</span>{" "}
+          Pengajuan kendala <strong>pembatalan</strong> atau{" "}
+          <strong>POD</strong> hanya dapat dilakukan oleh{" "}
+          <strong>AC/AM</strong> dengan melampirkan bukti pendukung.
+        </p>
+      </div>
 
       <form
         id="toko-report-form"

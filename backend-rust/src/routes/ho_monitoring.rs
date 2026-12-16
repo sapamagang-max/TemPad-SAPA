@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::convert::Infallible;
 use std::time::Duration;
 
@@ -1483,6 +1483,7 @@ pub async fn list_special_requests(
         (pics, nodes, dd, phones)
     };
 
+    let yesterday_str = yesterday.format("%Y-%m-%d").to_string();
     let enriched_items: Vec<Value> = filtered
         .into_iter()
         .map(|mut item| {
@@ -1496,10 +1497,19 @@ pub async fn list_special_requests(
             let key = format!("{}|{}|{}", item.tanggal, item.tipe.trim(), item.shipment.trim());
             let mut obj = serde_json::to_value(&item).unwrap_or_else(|_| json!({}));
             if let Some(map) = obj.as_object_mut() {
-                let proof_val = proofs_map
-                    .get(&key)
-                    .map(|p| p.to_json())
-                    .unwrap_or(Value::Null);
+                let proof_opt = proofs_map.get(&key).or_else(|| {
+                    if include_yesterday && !item.is_yesterday {
+                        proofs_map.get(&format!(
+                            "{}|{}|{}",
+                            yesterday_str,
+                            item.tipe.trim(),
+                            item.shipment.trim()
+                        ))
+                    } else {
+                        None
+                    }
+                });
+                let proof_val = proof_opt.map(|p| p.to_json()).unwrap_or(Value::Null);
                 map.insert("proof".to_string(), proof_val);
             }
             obj
@@ -1576,6 +1586,7 @@ pub async fn focus_detail(
         .map_err(|e| HoError::internal("memuat data fokus hari ini", e))?;
     let yesterday_day = state.tickets.get_day(&state.pool, yesterday, fresh).await.ok();
 
+    let mut seen_focus_shipments: HashSet<String> = HashSet::new();
     let mut matched_rows: Vec<(SnapshotTicketRow, Option<String>, bool)> = Vec::new();
     let mut collect_from = |day: &crate::ticket_cache::CachedDay, is_yest: bool| {
         let lp = day.latest_pull_jam.clone();
@@ -1605,6 +1616,10 @@ pub async fn focus_detail(
                         .unwrap_or(false)
             };
             if hit {
+                let ship_key = t.shipment.trim().to_uppercase();
+                if !ship_key.is_empty() && !seen_focus_shipments.insert(ship_key) {
+                    continue;
+                }
                 matched_rows.push((t.clone(), lp.clone(), is_yest));
             }
         }
@@ -1612,7 +1627,7 @@ pub async fn focus_detail(
 
     collect_from(&today_day, false);
     if let Some(ref yday) = yesterday_day {
-        // Sertakan data kemarin jika hari ini belum ada atau ada yang belum beres / berasal dari kemarin
+        // Sertakan data kemarin hanya jika shipment belum muncul di hari ini (hindari data ganda!)
         collect_from(yday, true);
     }
 
@@ -1651,6 +1666,7 @@ pub async fn focus_detail(
     let mut req_batal_count = 0i64;
     let mut tidak_pod_count = 0i64;
 
+    let yesterday_str = yesterday.format("%Y-%m-%d").to_string();
     let mut ticket_values: Vec<Value> = Vec::with_capacity(matched_rows.len());
     for (row, lp, is_yest) in &matched_rows {
         if !is_yest {
@@ -1676,14 +1692,27 @@ pub async fn focus_detail(
             }
         }
         let key = format!("{}|{}|{}", row.tanggal, row.tipe.trim(), row.shipment.trim());
+        let proof_val = proofs_map
+            .get(&key)
+            .or_else(|| {
+                if !is_yest {
+                    proofs_map.get(&format!(
+                        "{}|{}|{}",
+                        yesterday_str,
+                        row.tipe.trim(),
+                        row.shipment.trim()
+                    ))
+                } else {
+                    None
+                }
+            })
+            .map(|p| p.to_json())
+            .unwrap_or(Value::Null);
         let mut val = serde_json::to_value(&dto).unwrap_or_else(|_| json!({}));
         if let Some(map) = val.as_object_mut() {
             map.insert("is_yesterday".to_string(), json!(*is_yest));
             map.insert("source_kind".to_string(), json!(ticket_update_source(row.updated_by.as_deref())));
-            map.insert(
-                "proof".to_string(),
-                proofs_map.get(&key).map(|p| p.to_json()).unwrap_or(Value::Null),
-            );
+            map.insert("proof".to_string(), proof_val);
         }
         ticket_values.push(val);
     }
@@ -2474,121 +2503,117 @@ pub async fn list_tempad_responses(
 
     let master = state.cache.read().await;
     let mut entries: Vec<(chrono::DateTime<chrono::Utc>, Value)> = Vec::new();
-
-    for day in &days {
-        let lp = day.latest_pull_jam.as_deref();
-        for t in &day.tickets {
-            if let Some(ref pf) = pic_filter {
-                let tp = t.pic.as_deref().map(str::trim).unwrap_or("");
-                if pf.eq_ignore_ascii_case("Belum Dipetakan") {
-                    if !tp.is_empty() {
-                        continue;
-                    }
-                } else if !tp.eq_ignore_ascii_case(pf) {
+    for (t, lp) in crate::ticket_cache::collect_dedup_multi_day_tickets(&days) {
+        if let Some(ref pf) = pic_filter {
+            let tp = t.pic.as_deref().map(str::trim).unwrap_or("");
+            if pf.eq_ignore_ascii_case("Belum Dipetakan") {
+                if !tp.is_empty() {
                     continue;
                 }
-            }
-
-            let log_opt = log_map.get(&(t.tanggal, t.shipment.trim().to_uppercase()));
-            let actor_role_opt: Option<String> = if let Some(l) = log_opt {
-                Some(l.actor_role.trim().to_uppercase())
-            } else {
-                infer_tempad_actor_kind(t).map(|k| k.to_string())
-            };
-
-            let Some(actor_role) = actor_role_opt else {
+            } else if !tp.eq_ignore_ascii_case(pf) {
                 continue;
-            };
-
-            if actor_role == "TOKO" {
-                toko_count += 1;
-            } else {
-                ac_am_count += 1;
             }
-            status_set.insert(t.status.trim().to_string());
-
-            match role_filter.as_str() {
-                "TOKO" if actor_role != "TOKO" => continue,
-                "AC_AM" if actor_role == "TOKO" => continue,
-                _ => {}
-            }
-
-            if let Some(ref sf) = status_filter {
-                if !t.status.trim().eq_ignore_ascii_case(sf) {
-                    continue;
-                }
-            }
-
-            let actor_name = log_opt
-                .map(|l| l.actor_name.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| {
-                    let raw_by = t.updated_by.as_deref().unwrap_or("").trim();
-                    raw_by
-                        .split_once(':')
-                        .map(|(_, right)| right.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| t.nama_pejabat.clone())
-                        .or_else(|| {
-                            if actor_role == "AC" {
-                                t.nama_ac.clone()
-                            } else if actor_role == "AM" {
-                                t.nama_am.clone()
-                            } else {
-                                None
-                            }
-                        })
-                        .unwrap_or_else(|| "-".to_string())
-                });
-
-            let actor_position = log_opt.and_then(|l| l.actor_position.clone());
-            let tempad_submitted_at = log_opt
-                .map(|l| l.created_at)
-                .unwrap_or(t.updated_at);
-            let tempad_choice = derive_tempad_choice(
-                &actor_role,
-                t.kendala
-                    .as_deref()
-                    .or_else(|| log_opt.and_then(|l| l.submitted_kendala.as_deref())),
-                log_opt.map(|l| l.submitted_status.as_str()),
-                &t.status,
-            );
-            let clean_kendala = clean_kendala_for_display(t.kendala.as_deref());
-
-            let mut dto = MonitoringTicketDto::from_snapshot(t.clone(), lp);
-            enrich_ticket_dto_from_master(&mut dto, &master);
-
-            if let Some(ref q_needle) = needle {
-                let hit = dto.shipment.to_lowercase().contains(q_needle)
-                    || dto.kode_toko.as_deref().unwrap_or("").to_lowercase().contains(q_needle)
-                    || dto.nama_toko.as_deref().unwrap_or("").to_lowercase().contains(q_needle)
-                    || dto.nama_konsumen.as_deref().unwrap_or("").to_lowercase().contains(q_needle)
-                    || dto.nama_ac.as_deref().unwrap_or("").to_lowercase().contains(q_needle)
-                    || dto.cabang.as_deref().unwrap_or("").to_lowercase().contains(q_needle)
-                    || dto.grouping.as_deref().unwrap_or("").to_lowercase().contains(q_needle)
-                    || dto.kendala.as_deref().unwrap_or("").to_lowercase().contains(q_needle)
-                    || dto.status.to_lowercase().contains(q_needle)
-                    || actor_name.to_lowercase().contains(q_needle);
-                if !hit {
-                    continue;
-                }
-            }
-
-            entries.push((
-                tempad_submitted_at,
-                json!({
-                    "actorRole": actor_role,
-                    "actorName": actor_name,
-                    "actorPosition": actor_position,
-                    "tempadChoice": tempad_choice,
-                    "tempadSubmittedAt": tempad_submitted_at.to_rfc3339(),
-                    "submittedGrouping": log_opt.and_then(|l| l.submitted_grouping.clone()),
-                    "submittedKendala": log_opt.and_then(|l| l.submitted_kendala.clone()),
-                    "cleanKendala": clean_kendala,
-                    "ticket": dto,
-                }),
-            ));
         }
+
+        let log_opt = log_map.get(&(t.tanggal, t.shipment.trim().to_uppercase()));
+        let actor_role_opt: Option<String> = if let Some(l) = log_opt {
+            Some(l.actor_role.trim().to_uppercase())
+        } else {
+            infer_tempad_actor_kind(t).map(|k| k.to_string())
+        };
+
+        let Some(actor_role) = actor_role_opt else {
+            continue;
+        };
+
+        if actor_role == "TOKO" {
+            toko_count += 1;
+        } else {
+            ac_am_count += 1;
+        }
+        status_set.insert(t.status.trim().to_string());
+
+        match role_filter.as_str() {
+            "TOKO" if actor_role != "TOKO" => continue,
+            "AC_AM" if actor_role == "TOKO" => continue,
+            _ => {}
+        }
+
+        if let Some(ref sf) = status_filter {
+            if !t.status.trim().eq_ignore_ascii_case(sf) {
+                continue;
+            }
+        }
+
+        let actor_name = log_opt
+            .map(|l| l.actor_name.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                let raw_by = t.updated_by.as_deref().unwrap_or("").trim();
+                raw_by
+                    .split_once(':')
+                    .map(|(_, right)| right.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| t.nama_pejabat.clone())
+                    .or_else(|| {
+                        if actor_role == "AC" {
+                            t.nama_ac.clone()
+                        } else if actor_role == "AM" {
+                            t.nama_am.clone()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_else(|| "-".to_string())
+            });
+
+        let actor_position = log_opt.and_then(|l| l.actor_position.clone());
+        let tempad_submitted_at = log_opt
+            .map(|l| l.created_at)
+            .unwrap_or(t.updated_at);
+        let tempad_choice = derive_tempad_choice(
+            &actor_role,
+            t.kendala
+                .as_deref()
+                .or_else(|| log_opt.and_then(|l| l.submitted_kendala.as_deref())),
+            log_opt.map(|l| l.submitted_status.as_str()),
+            &t.status,
+        );
+        let clean_kendala = clean_kendala_for_display(t.kendala.as_deref());
+
+        let mut dto = MonitoringTicketDto::from_snapshot(t.clone(), lp);
+        enrich_ticket_dto_from_master(&mut dto, &master);
+
+        if let Some(ref q_needle) = needle {
+            let hit = dto.shipment.to_lowercase().contains(q_needle)
+                || dto.kode_toko.as_deref().unwrap_or("").to_lowercase().contains(q_needle)
+                || dto.nama_toko.as_deref().unwrap_or("").to_lowercase().contains(q_needle)
+                || dto.nama_konsumen.as_deref().unwrap_or("").to_lowercase().contains(q_needle)
+                || dto.nama_ac.as_deref().unwrap_or("").to_lowercase().contains(q_needle)
+                || dto.cabang.as_deref().unwrap_or("").to_lowercase().contains(q_needle)
+                || dto.grouping.as_deref().unwrap_or("").to_lowercase().contains(q_needle)
+                || dto.kendala.as_deref().unwrap_or("").to_lowercase().contains(q_needle)
+                || dto.status.to_lowercase().contains(q_needle)
+                || actor_name.to_lowercase().contains(q_needle);
+            if !hit {
+                continue;
+            }
+        }
+
+        entries.push((
+            tempad_submitted_at,
+            json!({
+                "actorRole": actor_role,
+                "actorName": actor_name,
+                "actorPosition": actor_position,
+                "tempadChoice": tempad_choice,
+                "tempadSubmittedAt": tempad_submitted_at.to_rfc3339(),
+                "submittedGrouping": log_opt.and_then(|l| l.submitted_grouping.clone()),
+                "submittedKendala": log_opt.and_then(|l| l.submitted_kendala.clone()),
+                "cleanKendala": clean_kendala,
+                "ticket": dto,
+            }),
+        ));
     }
 
     entries.sort_by(|a, b| b.0.cmp(&a.0));

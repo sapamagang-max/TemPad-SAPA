@@ -9,10 +9,12 @@ use sqlx::FromRow;
 
 use crate::{
     auth::{require_ho_session, require_ho_super_admin},
+    db::DbPool,
     error::HoError,
+    gdrive::ProofCache,
     models::{
-        clean_opt_str, current_hour_wib, detect_tipe_from_store_name, normalize_jam_sort_key,
-        today_date_wib, today_string_wib,
+        clean_opt_str, current_hour_wib, detect_tipe_from_store_name, get_sla_priority_score,
+        normalize_jam_sort_key, shift_date, today_date_wib, today_string_wib,
     },
     routes::{ho_schedule::derive_shift_code_from_jam, AppState},
 };
@@ -243,7 +245,140 @@ fn has_ticket_changes(existing: &ExistingCompareRow, incoming: &UpsertTicketPayl
     false
 }
 
-/// POST /api/upload/tickets — RAM-enriched + single-SQL bulk upsert + single-SQL carry-forward
+/// Carry-Forward lintas hari (Kemarin -> Hari Ini):
+/// Jika pesanan dari kemarin muncul lagi hari ini dan baris hari ini masih `Belum` (belum ada respon),
+/// salin otomatis status/kendala/grouping/motor/personil/pejabat + bukti otorisasi dari kemarin ke hari ini
+/// agar AC/AM/Toko tidak mengisi dua kali dan riwayat proses PIC tetap terjaga sementara SLA memakai nilai terbaru hari ini.
+pub async fn carry_forward_yesterday_to_today(
+    pool: &DbPool,
+    proofs: Option<&ProofCache>,
+    shipments_upper: Option<&[String]>,
+) -> (i64, i64) {
+    let today_date = today_date_wib();
+    let yesterday_date = shift_date(today_date, -1);
+
+    let filter_vec: Option<Vec<String>> = shipments_upper.map(|slice| {
+        slice
+            .iter()
+            .map(|s| s.trim().to_uppercase())
+            .filter(|s| !s.is_empty())
+            .collect()
+    });
+    if let Some(ref v) = filter_vec {
+        if v.is_empty() {
+            return (0, 0);
+        }
+    }
+
+    let tickets_copied: i64 = sqlx::query(
+        r#"
+        WITH yesterday_responded AS (
+          SELECT DISTINCT ON (UPPER(TRIM(shipment)))
+            UPPER(TRIM(shipment)) AS ship_key,
+            COALESCE(NULLIF(TRIM(status), ''), 'Belum') AS status,
+            kondisi_motor, jumlah_personil, nama_pejabat, kendala, "grouping",
+            status_konfirmasi_toko, input_pusat_bantuan, kategori_pusat_bantuan,
+            input_admin_tools, gli, updated_by
+          FROM public.monitoring_tickets
+          WHERE tanggal = $2
+            AND ($3::TEXT[] IS NULL OR UPPER(TRIM(shipment)) = ANY($3))
+            AND (
+              LOWER(COALESCE(status, 'belum')) NOT IN ('', 'belum')
+              OR NULLIF(TRIM(COALESCE(updated_by, '')), '') IS NOT NULL
+              OR NULLIF(TRIM(COALESCE(kendala, '')), '') IS NOT NULL
+              OR NULLIF(TRIM(COALESCE("grouping", '')), '') IS NOT NULL
+              OR NULLIF(TRIM(COALESCE(kondisi_motor, '')), '') IS NOT NULL
+              OR COALESCE(gli, false) = true
+            )
+          ORDER BY UPPER(TRIM(shipment)), updated_at DESC, id DESC
+        )
+        UPDATE public.monitoring_tickets t
+        SET
+          status = y.status,
+          kondisi_motor = y.kondisi_motor,
+          jumlah_personil = y.jumlah_personil,
+          nama_pejabat = y.nama_pejabat,
+          kendala = y.kendala,
+          "grouping" = y."grouping",
+          status_konfirmasi_toko = y.status_konfirmasi_toko,
+          input_pusat_bantuan = y.input_pusat_bantuan,
+          kategori_pusat_bantuan = y.kategori_pusat_bantuan,
+          input_admin_tools = y.input_admin_tools,
+          gli = y.gli,
+          updated_by = y.updated_by,
+          updated_at = now()
+        FROM yesterday_responded y
+        WHERE t.tanggal = $1
+          AND UPPER(TRIM(t.shipment)) = y.ship_key
+          AND ($3::TEXT[] IS NULL OR UPPER(TRIM(t.shipment)) = ANY($3))
+          AND LOWER(COALESCE(t.status, 'belum')) IN ('', 'belum')
+          AND NULLIF(TRIM(COALESCE(t.updated_by, '')), '') IS NULL
+          AND NULLIF(TRIM(COALESCE(t.kendala, '')), '') IS NULL
+          AND NULLIF(TRIM(COALESCE(t."grouping", '')), '') IS NULL
+          AND NULLIF(TRIM(COALESCE(t.kondisi_motor, '')), '') IS NULL
+          AND COALESCE(t.gli, false) = false
+        "#,
+    )
+    .bind(today_date)
+    .bind(yesterday_date)
+    .bind(filter_vec.as_deref())
+    .execute(pool)
+    .await
+    .map(|r| r.rows_affected() as i64)
+    .unwrap_or(0);
+
+    let proofs_copied: i64 = sqlx::query(
+        r#"
+        INSERT INTO public.ticket_proof_authorizations (
+          tanggal, tipe, shipment,
+          kode_toko, nama_toko, cabang, nama_ac, nama_am, pic,
+          status_pesanan, kategori_alasan,
+          has_image, approved_without_image, approved_by,
+          drive_file_id, drive_file_name, drive_web_view_link,
+          drive_primary_path, drive_shortcut_paths, image_size_bytes,
+          actor_role, actor_name, created_at, updated_at
+        )
+        SELECT DISTINCT ON (t.tipe, t.shipment)
+          $1, t.tipe, t.shipment,
+          COALESCE(t.kode_toko, p.kode_toko),
+          COALESCE(t.nama_toko, p.nama_toko),
+          COALESCE(t.cabang, p.cabang),
+          COALESCE(t.nama_ac, p.nama_ac),
+          COALESCE(t.nama_am, p.nama_am),
+          COALESCE(t.pic, p.pic),
+          p.status_pesanan, p.kategori_alasan,
+          p.has_image, p.approved_without_image, p.approved_by,
+          p.drive_file_id, p.drive_file_name, p.drive_web_view_link,
+          p.drive_primary_path, p.drive_shortcut_paths, p.image_size_bytes,
+          p.actor_role, p.actor_name, NOW(), NOW()
+        FROM public.monitoring_tickets t
+        JOIN public.ticket_proof_authorizations p
+          ON p.tanggal = $2
+         AND UPPER(TRIM(p.shipment)) = UPPER(TRIM(t.shipment))
+        WHERE t.tanggal = $1
+          AND ($3::TEXT[] IS NULL OR UPPER(TRIM(t.shipment)) = ANY($3))
+        ORDER BY t.tipe, t.shipment, (CASE WHEN p.tipe = t.tipe THEN 0 ELSE 1 END), p.updated_at DESC
+        ON CONFLICT (tanggal, tipe, shipment) DO NOTHING
+        "#,
+    )
+    .bind(today_date)
+    .bind(yesterday_date)
+    .bind(filter_vec.as_deref())
+    .execute(pool)
+    .await
+    .map(|r| r.rows_affected() as i64)
+    .unwrap_or(0);
+
+    if proofs_copied > 0 {
+        if let Some(pc) = proofs {
+            pc.invalidate_date(today_date).await;
+        }
+    }
+
+    (tickets_copied, proofs_copied)
+}
+
+/// POST /api/upload/tickets — RAM-enriched + single-SQL bulk upsert + single-SQL carry-forward (harian & lintas hari)
 pub async fn upload_tickets(
     State(state): State<AppState>,
     jar: CookieJar,
@@ -321,7 +456,7 @@ pub async fn upload_tickets(
                 .and_then(|t| t.no_am.clone())
                 .or_else(|| clean_opt_str(row.no_am));
 
-            let key = format!("{resolved_tipe}::{shipment}");
+            let key = format!("{resolved_tipe}::{}", shipment.to_uppercase());
             dedup_map.insert(
                 key,
                 UpsertTicketPayload {
@@ -402,25 +537,34 @@ pub async fn upload_tickets(
 
     let existing_map: HashMap<String, ExistingCompareRow> = existing_rows
         .into_iter()
-        .map(|r| (format!("{}::{}", r.tipe, r.shipment), r))
+        .map(|r| (format!("{}::{}", r.tipe, r.shipment.trim().to_uppercase()), r))
         .collect();
 
     let mut to_upsert: Vec<&UpsertTicketPayload> = Vec::new();
+    let mut sla_force_rows: Vec<(&str, &str, &str)> = Vec::new();
     let mut unchanged_count = 0usize;
     let mut preserved_ops_count = 0i64;
 
     for row in &payload_rows {
-        let key = format!("{}::{}", row.tipe, row.shipment);
+        let key = format!("{}::{}", row.tipe, row.shipment.trim().to_uppercase());
         match existing_map.get(&key) {
             Some(ex) => {
                 let same_jam_already = jam_already_recorded(ex, &jam);
                 let newer_or_same_hour =
                     incoming_jam_key >= normalize_jam_sort_key(&ex.last_jam);
+                let incoming_sla_score = get_sla_priority_score(row.sla.as_deref());
+                let existing_sla_score = get_sla_priority_score(ex.sla.as_deref());
+                let incoming_sla_trimmed = norm(row.sla.as_deref());
+                let sla_escalated = !incoming_sla_trimmed.is_empty()
+                    && (incoming_sla_score > existing_sla_score
+                        || (incoming_sla_score == 0
+                            && incoming_sla_trimmed != norm(ex.sla.as_deref())));
+
                 let fields_changed = if newer_or_same_hour {
                     has_ticket_changes(ex, row)
                 } else {
-                    // Backfill jam lebih lama tidak boleh menimpa SLA/status pusat yang lebih baru
-                    false
+                    // Meskipun jam upload lebih awal / keliru, eskalasi SLA (mis. 1 Jam -> 12 Jam) WAJIB tetap diperbarui!
+                    sla_escalated
                 };
 
                 if same_jam_already && !fields_changed {
@@ -428,6 +572,13 @@ pub async fn upload_tickets(
                 } else {
                     if !same_jam_already && has_operational_progress(ex) {
                         preserved_ops_count += 1;
+                    }
+                    if !newer_or_same_hour && sla_escalated {
+                        sla_force_rows.push((
+                            row.tipe.as_str(),
+                            row.shipment.as_str(),
+                            incoming_sla_trimmed,
+                        ));
                     }
                     to_upsert.push(row);
                 }
@@ -453,6 +604,19 @@ pub async fn upload_tickets(
 
         inserted_count = ins;
         updated_count = upd;
+
+        // Pastikan eskalasi SLA tetap tertulis ke DB walaupun jam tarikan lebih awal dari last_jam_sort
+        for (tipe_v, ship_v, sla_v) in sla_force_rows {
+            let _ = sqlx::query(
+                "UPDATE public.monitoring_tickets SET sla = $1, updated_at = now() WHERE tanggal = $2 AND tipe = $3 AND shipment = $4",
+            )
+            .bind(sla_v)
+            .bind(tanggal_date)
+            .bind(tipe_v)
+            .bind(ship_v)
+            .execute(&state.pool)
+            .await;
+        }
     }
 
     // 3. Carry-Forward:
@@ -520,6 +684,16 @@ pub async fn upload_tickets(
     } else {
         0
     };
+
+    // 3b. Cross-Day Carry-Forward (Kemarin -> Hari Ini):
+    //     Jika shipment kemarin masih muncul di tarikan hari ini dan baris hari ini belum ada progres,
+    //     wariskan otomatis status, kendala, grouping, kontak/motor/personil, serta bukti foto/acc ke hari ini!
+    let (cross_day_carried, _) = if !unique_shipments.is_empty() {
+        carry_forward_yesterday_to_today(&state.pool, Some(&state.proofs), Some(&unique_shipments)).await
+    } else {
+        (0, 0)
+    };
+    let carried_forward_count = carried_forward_count + cross_day_carried;
 
     // Catat aktivitas upload ke upload_activity_logs (akumulasi per sesi upload)
     let shift_code = derive_shift_code_from_jam(&jam);
