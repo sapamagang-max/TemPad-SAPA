@@ -1457,7 +1457,7 @@ pub async fn list_special_requests(
     };
     let proofs_map = state.proofs.get_proofs_map(&state.pool, &proof_dates).await;
 
-    let (active_pics, workflow_nodes, dropdowns, ac_phone_map) = {
+    let (active_pics, workflow_nodes, dropdowns, ac_phone_map, am_phone_map) = {
         let cache = state.cache.read().await;
         let pics: Vec<String> = cache
             .users
@@ -1471,16 +1471,23 @@ pub async fn list_special_requests(
             cache.workflow_nodes.clone()
         };
         let dd = cache.active_grouped_dropdowns();
-        let mut phones: HashMap<String, String> = HashMap::new();
+        let mut ac_phones: HashMap<String, String> = HashMap::new();
+        let mut am_phones: HashMap<String, String> = HashMap::new();
         for s in &cache.stores {
             if let (Some(ac), Some(no)) = (
                 s.nama_ac.as_deref().map(str::trim).filter(|v| !v.is_empty()),
                 s.no_ac.as_deref().map(str::trim).filter(|v| !v.is_empty()),
             ) {
-                phones.entry(ac.to_uppercase()).or_insert_with(|| no.to_string());
+                ac_phones.entry(ac.to_uppercase()).or_insert_with(|| no.to_string());
+            }
+            if let (Some(am), Some(no)) = (
+                s.nama_am.as_deref().map(str::trim).filter(|v| !v.is_empty()),
+                s.no_am.as_deref().map(str::trim).filter(|v| !v.is_empty()),
+            ) {
+                am_phones.entry(am.to_uppercase()).or_insert_with(|| no.to_string());
             }
         }
-        (pics, nodes, dd, phones)
+        (pics, nodes, dd, ac_phones, am_phones)
     };
 
     let yesterday_str = yesterday.format("%Y-%m-%d").to_string();
@@ -1491,6 +1498,13 @@ pub async fn list_special_requests(
                 if let Some(ac_name) = item.nama_ac.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     if let Some(found_phone) = ac_phone_map.get(&ac_name.to_uppercase()) {
                         item.no_ac = Some(found_phone.clone());
+                    }
+                }
+            }
+            if item.no_am.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                if let Some(am_name) = item.nama_am.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Some(found_phone) = am_phone_map.get(&am_name.to_uppercase()) {
+                        item.no_am = Some(found_phone.clone());
                     }
                 }
             }
