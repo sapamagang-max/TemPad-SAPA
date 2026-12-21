@@ -232,6 +232,93 @@ pub fn ticket_is_req_batal(kendala: Option<&str>) -> bool {
         .unwrap_or(false)
 }
 
+pub fn ticket_is_toko_req_batal(
+    updated_by: Option<&str>,
+    grouping: Option<&str>,
+    kendala: Option<&str>,
+) -> bool {
+    if ticket_update_source(updated_by) != "TOKO" {
+        return false;
+    }
+    let kendala_upper = kendala.map(|s| s.trim().to_uppercase()).unwrap_or_default();
+    if kendala_upper.starts_with("[REQ BATAL TOKO]") {
+        return true;
+    }
+    grouping
+        .map(|g| g.trim().eq_ignore_ascii_case("pembatalan order"))
+        .unwrap_or(false)
+}
+
+pub fn is_generic_pembatalan_grouping(raw: &str) -> bool {
+    raw.trim().eq_ignore_ascii_case("pembatalan order")
+}
+
+/// Mengekstrak kategori/alasan spesifik di dalam tanda kurung `(...)` atau pemisah `—` / ` - `
+/// setelah tag terstruktur TemPad seperti `[REQ BATAL]`, `[REQ BATAL TOKO]`, `[AKAN DIKIRIM]`, `[SELESAI KIRIM]`.
+pub fn extract_kendala_category(kendala: Option<&str>) -> Option<String> {
+    let raw = kendala?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let upper = raw.to_uppercase();
+    let mut after: Option<&str> = None;
+    for tag in [
+        "[REQ BATAL TOKO]",
+        "[REQ BATAL]",
+        "[AKAN DIKIRIM]",
+        "[SELESAI KIRIM]",
+        "[SELESAI DIKIRIM]",
+    ] {
+        if upper.starts_with(tag) {
+            after = Some(raw[tag.len()..].trim());
+            break;
+        }
+    }
+    let rest = after?;
+    if rest.is_empty() {
+        return None;
+    }
+    let (sub_opt, _) = split_sub_category_and_desc(rest);
+    if let Some(sub) = sub_opt {
+        if !is_generic_pembatalan_grouping(&sub) {
+            return Some(sub);
+        }
+    }
+    if let Some((cat, _)) = rest.split_once('—') {
+        let c = cat.trim();
+        if !c.is_empty() && !is_generic_pembatalan_grouping(c) {
+            return Some(c.to_string());
+        }
+    }
+    if let Some((cat, _)) = rest.split_once(" - ") {
+        let c = cat.trim();
+        if !c.is_empty() && !is_generic_pembatalan_grouping(c) {
+            return Some(c.to_string());
+        }
+    }
+    None
+}
+
+/// Menghasilkan nilai Grouping efektif (murni nama kategori) untuk Pareto Analytics, Monitoring, & Google Sheets.
+/// - Jika kolom `grouping` sudah berisi kategori spesifik (bukan kosong dan bukan label generik "Pembatalan Order"), gunakan langsung.
+/// - Jika kolom `grouping` kosong atau masih berisi "Pembatalan Order", ambil otomatis kategori spesifik dari `kendala`
+///   seperti `[REQ BATAL] (Item Kosong)` atau `[REQ BATAL TOKO] (Konsumen Salah Alamat)`.
+pub fn resolve_effective_grouping(
+    grouping: Option<&str>,
+    kendala: Option<&str>,
+) -> Option<String> {
+    let g = grouping.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(val) = g {
+        if !is_generic_pembatalan_grouping(val) {
+            return Some(val.to_string());
+        }
+    }
+    if let Some(from_kendala) = extract_kendala_category(kendala) {
+        return Some(from_kendala);
+    }
+    g.map(str::to_string)
+}
+
 pub fn ticket_is_tidak_bisa_pod(kendala: Option<&str>) -> bool {
     kendala
         .map(|s| {

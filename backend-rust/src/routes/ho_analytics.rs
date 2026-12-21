@@ -255,22 +255,16 @@ fn extract_req_batal_reason(row: &SlimAnalyticsTicketRow) -> Option<String> {
     if !raw.to_uppercase().starts_with("[REQ BATAL]") {
         return None;
     }
+    if let Some(cat) = crate::ticket_cache::extract_kendala_category(Some(raw)) {
+        return Some(cat);
+    }
+    if let Some(g) = crate::ticket_cache::resolve_effective_grouping(
+        row.grouping.as_deref(),
+        row.kendala.as_deref(),
+    ) {
+        return Some(g);
+    }
     let after = raw["[REQ BATAL]".len()..].trim();
-    if let Some((cat, _desc)) = after.split_once('—') {
-        let c = cat.trim();
-        if !c.is_empty() {
-            return Some(c.to_string());
-        }
-    }
-    if let Some((cat, _desc)) = after.split_once(" - ") {
-        let c = cat.trim();
-        if !c.is_empty() {
-            return Some(c.to_string());
-        }
-    }
-    if let Some(g) = row.grouping.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        return Some(g.to_string());
-    }
     if !after.is_empty() {
         let short: String = after.chars().take(48).collect();
         return Some(short);
@@ -582,7 +576,11 @@ fn compute_kpi_snapshot(rows: &[&SlimAnalyticsTicketRow]) -> KpiSnapshot {
         if is_over_one_hour(r.sla.as_deref()) {
             over_1h += 1;
         }
-        let has_grp = !r.grouping.as_deref().unwrap_or("").trim().is_empty();
+        let has_grp = crate::ticket_cache::resolve_effective_grouping(
+            r.grouping.as_deref(),
+            r.kendala.as_deref(),
+        )
+        .is_some();
         if has_grp {
             mapped_grp += 1;
         }
@@ -727,8 +725,11 @@ pub async fn get_analytics_overview(
         if let Some(p) = r.pic.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             pics_set.insert(p.to_string());
         }
-        if let Some(g) = r.grouping.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            groupings_set.insert(g.to_string());
+        if let Some(g) = crate::ticket_cache::resolve_effective_grouping(
+            r.grouping.as_deref(),
+            r.kendala.as_deref(),
+        ) {
+            groupings_set.insert(g);
         }
     }
 
@@ -853,11 +854,11 @@ pub async fn get_analytics_overview(
         let sla_idx = (get_sla_priority_score(r.sla.as_deref()) - 1).clamp(0, 6) as usize;
         let is_ds = r.tipe.trim().eq_ignore_ascii_case("DS");
         let src = classify_followup_source(r);
-        let grp_clean = r
-            .grouping
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let grp_owned = crate::ticket_cache::resolve_effective_grouping(
+            r.grouping.as_deref(),
+            r.kendala.as_deref(),
+        );
+        let grp_clean = grp_owned.as_deref();
         let has_followup = src != "NONE" || grp_clean.is_some();
         let is_stuck = r.jam_count.unwrap_or(1) >= 2;
         let special_tag = detect_special_tag(r.kendala.as_deref());
@@ -2113,7 +2114,11 @@ pub async fn post_analytics_drilldown(
                 return false;
             }
             if let Some(ref gf) = grouping_filter {
-                let rg = r.grouping.as_deref().unwrap_or("").trim();
+                let rg_owned = crate::ticket_cache::resolve_effective_grouping(
+                    r.grouping.as_deref(),
+                    r.kendala.as_deref(),
+                );
+                let rg = rg_owned.as_deref().unwrap_or("");
                 if gf == "__UNMAPPED__" {
                     if !rg.is_empty() {
                         return false;
@@ -2236,7 +2241,10 @@ pub async fn post_analytics_drilldown(
                 "pic": r.pic,
                 "status": r.status,
                 "isDone": is_ticket_done(&r.status),
-                "grouping": r.grouping,
+                "grouping": crate::ticket_cache::resolve_effective_grouping(
+                    r.grouping.as_deref(),
+                    r.kendala.as_deref(),
+                ),
                 "kendala": r.kendala,
                 "updatedBy": r.updated_by,
                 "followupSource": classify_followup_source(r),
@@ -2717,6 +2725,64 @@ mod tests {
         assert_eq!(snap.resolved_count, 1);
         assert_eq!(snap.repeated_pull_count, 2);
         assert_eq!(snap.req_batal_count, 1);
+
+        // Uji REQ BATAL dengan grouping kosong atau generik "Pembatalan Order" harus terurai murni ke kategori spesifik
+        let r_paren_null = sample_row(
+            "4. > 1 Jam",
+            "Belum",
+            None,
+            Some("[REQ BATAL] (Item Kosong) Stok habis di toko"),
+            Some("AC: BUDI"),
+            1,
+        );
+        let r_paren_generic = sample_row(
+            "4. > 1 Jam",
+            "Sudah Batal",
+            Some("Pembatalan Order"),
+            Some("[REQ BATAL] (Diluar Jangkauan Toko) Alamat jauh"),
+            Some("PIC HO"),
+            1,
+        );
+        let r_toko_batal = sample_row(
+            "4. > 1 Jam",
+            "Selesai",
+            Some("Konsumen Tidak Bisa Dihubungi"),
+            Some("[REQ BATAL TOKO] (Konsumen Tidak Bisa Dihubungi) Sudah telpon 3x"),
+            Some("TOKO: T009"),
+            1,
+        );
+        assert_eq!(
+            crate::ticket_cache::resolve_effective_grouping(
+                r_paren_null.grouping.as_deref(),
+                r_paren_null.kendala.as_deref(),
+            )
+            .as_deref(),
+            Some("Item Kosong")
+        );
+        assert_eq!(
+            crate::ticket_cache::resolve_effective_grouping(
+                r_paren_generic.grouping.as_deref(),
+                r_paren_generic.kendala.as_deref(),
+            )
+            .as_deref(),
+            Some("Diluar Jangkauan Toko")
+        );
+        assert_eq!(
+            extract_req_batal_reason(&r_paren_null).as_deref(),
+            Some("Item Kosong")
+        );
+        assert_eq!(
+            extract_req_batal_reason(&r_paren_generic).as_deref(),
+            Some("Diluar Jangkauan Toko")
+        );
+        assert!(crate::ticket_cache::ticket_is_toko_req_batal(
+            r_toko_batal.updated_by.as_deref(),
+            r_toko_batal.grouping.as_deref(),
+            r_toko_batal.kendala.as_deref(),
+        ));
+        assert!(!crate::ticket_cache::ticket_is_req_batal(
+            r_toko_batal.kendala.as_deref()
+        ));
     }
 }
 

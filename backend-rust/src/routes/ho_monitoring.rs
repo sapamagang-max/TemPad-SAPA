@@ -2023,10 +2023,16 @@ pub async fn process_special_request(
         if node.next_grouping.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
             node.next_grouping.clone()
         } else {
-            existing_grouping.clone()
+            crate::ticket_cache::resolve_effective_grouping(
+                existing_grouping.as_deref(),
+                existing_kendala.as_deref(),
+            )
         }
     } else {
-        existing_grouping.clone()
+        crate::ticket_cache::resolve_effective_grouping(
+            existing_grouping.as_deref(),
+            existing_kendala.as_deref(),
+        )
     };
 
     let next_kendala: Option<String> = if let Some(ref k_raw) = body.kendala {

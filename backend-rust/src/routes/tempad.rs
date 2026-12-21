@@ -152,8 +152,27 @@ fn sort_tempad_tickets(tickets: &mut [TempadTicketDto], is_toko: bool) {
         });
     } else {
         tickets.sort_by(|a, b| {
-            b.tanggal
-                .cmp(&a.tanggal)
+            let a_toko_req = if crate::ticket_cache::ticket_is_toko_req_batal(
+                a.updated_by.as_deref(),
+                a.grouping.as_deref(),
+                a.kendala.as_deref(),
+            ) {
+                0
+            } else {
+                1
+            };
+            let b_toko_req = if crate::ticket_cache::ticket_is_toko_req_batal(
+                b.updated_by.as_deref(),
+                b.grouping.as_deref(),
+                b.kendala.as_deref(),
+            ) {
+                0
+            } else {
+                1
+            };
+            a_toko_req
+                .cmp(&b_toko_req)
+                .then_with(|| b.tanggal.cmp(&a.tanggal))
                 .then_with(|| {
                     parse_jam_to_minutes(&b.last_jam).cmp(&parse_jam_to_minutes(&a.last_jam))
                 })

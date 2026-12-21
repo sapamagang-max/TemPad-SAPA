@@ -265,6 +265,9 @@ fn derive_tempad_choice(
     current_status: &str,
 ) -> &'static str {
     let u = kendala.map(|s| s.trim().to_uppercase()).unwrap_or_default();
+    if u.starts_with("[REQ BATAL TOKO]") {
+        return "REQ BATAL TOKO";
+    }
     if u.starts_with("[REQ BATAL]") {
         return "REQ BATAL";
     }
@@ -310,6 +313,7 @@ fn clean_kendala_text(raw: Option<&str>) -> String {
     }
     let mut rest = t;
     for prefix in [
+        "[REQ BATAL TOKO]",
         "[REQ BATAL]",
         "[BARANG SUDAH DITERIMA TIDAK BISA POD]",
         "[AKAN DIKIRIM]",
@@ -801,7 +805,14 @@ pub fn build_rolling_2day_workbook(
             safe_sheet_cell(t.pic.as_deref().unwrap_or("Belum Dipetakan")),
             safe_sheet_cell(t.sla.as_deref().unwrap_or("")),
             safe_sheet_cell(t.status_order_pusat.as_deref().unwrap_or("")),
-            safe_sheet_cell(t.grouping.as_deref().unwrap_or("")),
+            safe_sheet_cell(
+                crate::ticket_cache::resolve_effective_grouping(
+                    t.grouping.as_deref(),
+                    t.kendala.as_deref(),
+                )
+                .as_deref()
+                .unwrap_or(""),
+            ),
             safe_sheet_cell(&r.clean_kendala),
             safe_sheet_cell(t.kondisi_motor.as_deref().unwrap_or("")),
             t.jumlah_personil.map(|n| n.to_string()).unwrap_or_default(),
@@ -874,7 +885,14 @@ pub fn build_rolling_2day_workbook(
             safe_sheet_cell(t.pic.as_deref().unwrap_or("Belum Dipetakan")),
             safe_sheet_cell(t.sla.as_deref().unwrap_or("")),
             safe_sheet_cell(t.status_order_pusat.as_deref().unwrap_or("")),
-            safe_sheet_cell(t.grouping.as_deref().unwrap_or("")),
+            safe_sheet_cell(
+                crate::ticket_cache::resolve_effective_grouping(
+                    t.grouping.as_deref(),
+                    t.kendala.as_deref(),
+                )
+                .as_deref()
+                .unwrap_or(""),
+            ),
             safe_sheet_cell(&r.clean_kendala),
             safe_sheet_cell(t.kondisi_motor.as_deref().unwrap_or("")),
             t.jumlah_personil.map(|n| n.to_string()).unwrap_or_default(),
@@ -971,7 +989,17 @@ pub fn build_rolling_2day_workbook(
             },
             item.tanggal.clone(),
             kind_label.into(),
-            safe_sheet_cell(item.ac_sub_category.as_deref().unwrap_or("")),
+            safe_sheet_cell(
+                item.ac_sub_category
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        item.grouping
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty() && !crate::ticket_cache::is_generic_pembatalan_grouping(s))
+                    })
+                    .unwrap_or(""),
+            ),
             safe_sheet_cell(&item.clean_kendala),
             safe_sheet_cell(&item.status),
             item.tipe.clone(),
@@ -1136,7 +1164,14 @@ pub fn build_rolling_2day_workbook(
             safe_sheet_cell(pic),
             safe_sheet_cell(&l.shipment),
             safe_sheet_cell(&l.submitted_status),
-            safe_sheet_cell(l.submitted_grouping.as_deref().unwrap_or("")),
+            safe_sheet_cell(
+                crate::ticket_cache::resolve_effective_grouping(
+                    l.submitted_grouping.as_deref(),
+                    l.submitted_kendala.as_deref(),
+                )
+                .as_deref()
+                .unwrap_or(""),
+            ),
             safe_sheet_cell(l.submitted_kendala.as_deref().unwrap_or("")),
             safe_sheet_cell(l.submitted_kondisi_motor.as_deref().unwrap_or("")),
             l.submitted_jumlah_personil
@@ -1556,6 +1591,7 @@ async fn ensure_tabs_and_formatting(
             let badge_rules: &[(&str, (f64, f64, f64), (f64, f64, f64))] = &[
                 ("PENDING", (0.996, 0.886, 0.886), (0.600, 0.106, 0.106)),
                 ("REQ BATAL", (0.996, 0.886, 0.886), (0.600, 0.106, 0.106)),
+                ("REQ BATAL TOKO", (0.996, 0.953, 0.780), (0.573, 0.251, 0.055)),
                 ("TIDAK BISA POD", (0.996, 0.953, 0.780), (0.573, 0.251, 0.055)),
                 ("SELESAI", (0.820, 0.980, 0.898), (0.024, 0.373, 0.275)),
                 ("HARI INI", (0.859, 0.918, 0.996), (0.118, 0.251, 0.686)),

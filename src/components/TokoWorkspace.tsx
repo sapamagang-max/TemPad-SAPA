@@ -305,7 +305,7 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
   );
 
   const reqBatalSubOptions = useMemo(() => {
-    const labels = options.alasan_req_batal
+    const labels = (options.alasan_req_batal ?? [])
       .map((o) => o.label.trim())
       .filter((l) => Boolean(l) && !isGenericPembatalanGrouping(l));
     return labels.length > 0 ? labels : DEFAULT_REQ_BATAL_CATEGORIES;
