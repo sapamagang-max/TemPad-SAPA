@@ -48,6 +48,12 @@ pub struct AppConfig {
     pub google_drive_folder_id: Option<String>,
     pub google_service_account_json: Option<String>,
     pub google_workspace_impersonate_email: Option<String>,
+    // Google Sheets Live Auto-Sync (opsional — memakai Service Account & Drive Folder yang sama)
+    pub google_sheets_spreadsheet_id: Option<String>,
+    pub google_sheets_spreadsheet_name: String,
+    pub google_sheets_auto_sync: bool,
+    pub google_sheets_debounce_seconds: u64,
+    pub tempad_public_url: String,
     /// Direktori disk persisten (Railway Volume, mis. /data) untuk warm cache data historis
     pub cache_dir: Option<String>,
 }
@@ -291,6 +297,35 @@ impl AppConfig {
             from_b64.or(from_raw).or(from_file)
         };
 
+        let google_sheets_spreadsheet_id = env::var("GOOGLE_SHEETS_SPREADSHEET_ID")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let google_sheets_spreadsheet_name = env::var("GOOGLE_SHEETS_SPREADSHEET_NAME")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "SAPA_Live_Monitoring_2Hari".to_string());
+
+        let google_sheets_auto_sync = match env::var("GOOGLE_SHEETS_AUTO_SYNC") {
+            Ok(v) => !matches!(v.trim().to_lowercase().as_str(), "0" | "false" | "no" | "off"),
+            Err(_) => true,
+        };
+
+        let google_sheets_debounce_seconds = env::var("GOOGLE_SHEETS_DEBOUNCE_SECONDS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(15)
+            .clamp(5, 120);
+
+        let tempad_public_url = env::var("NEXT_PUBLIC_TEMPAD_URL")
+            .or_else(|_| env::var("TEMPAD_PUBLIC_URL"))
+            .ok()
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "https://tempad-sapa-production.up.railway.app".to_string());
+
         let cache_dir = env::var("RAILWAY_CACHE_DIR")
             .or_else(|_| env::var("SAPA_DATA_DIR"))
             .ok()
@@ -320,6 +355,11 @@ impl AppConfig {
             google_drive_folder_id,
             google_service_account_json,
             google_workspace_impersonate_email,
+            google_sheets_spreadsheet_id,
+            google_sheets_spreadsheet_name,
+            google_sheets_auto_sync,
+            google_sheets_debounce_seconds,
+            tempad_public_url,
             cache_dir,
         })
     }

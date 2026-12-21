@@ -6,6 +6,7 @@ mod config;
 mod db;
 mod error;
 mod gdrive;
+mod gsheets;
 mod models;
 mod routes;
 mod ticket_cache;
@@ -184,6 +185,7 @@ async fn main() {
     let proofs = ProofCache::new();
     let schedule_cache = ScheduleCache::new();
     let gdrive_client = gdrive::GoogleDriveClient::from_config(&config);
+    let sheets = gsheets::SheetsSyncManager::from_config(&config, gdrive_client.is_some());
 
     let is_tempad_only = config.mode == AppMode::Tempad;
 
@@ -458,12 +460,18 @@ async fn main() {
         proofs,
         schedule_cache,
         gdrive: gdrive_client,
+        sheets,
         config: config.clone(),
     };
 
     // Background task 3: Auto-Backup Google Drive (`Pusat_Data_Monitoring`) & Rolling 14-Day Verified Purge
     if config.mode != AppMode::Tempad && state.gdrive.is_some() {
         archive_worker::spawn_archive_scheduler(state.clone());
+    }
+
+    // Background task 4: Auto-Push Google Sheets Live (Rolling 2 Hari: Hari Ini & Kemarin)
+    if config.mode != AppMode::Tempad && state.gdrive.is_some() && config.google_sheets_auto_sync {
+        gsheets::spawn_sheets_sync_worker(state.clone());
     }
 
     match config.mode {

@@ -2886,3 +2886,48 @@ pub async fn list_tempad_responses(
         "items": rows,
     })))
 }
+
+// ============================================================================
+// Integrasi Google Sheets Live (Auto-Push Rolling 2 Hari)
+// ============================================================================
+
+/// GET /api/integrations/sheets/status — status & tautan langsung Google Spreadsheet Live 2 Hari
+pub async fn get_sheets_status(
+    State(state): State<AppState>,
+    jar: CookieJar,
+) -> Result<Json<Value>, HoError> {
+    let _session = require_ho_session(&jar, &state.config.ho_auth_secret)?;
+    let snap = state.sheets.status_snapshot().await;
+    Ok(Json(json!({
+        "ok": true,
+        "sheets": snap,
+    })))
+}
+
+/// POST /api/integrations/sheets/sync-now — paksa sinkronisasi instan ke Google Sheets (6 tab, rolling 2 hari)
+pub async fn post_sheets_sync_now(
+    State(state): State<AppState>,
+    jar: CookieJar,
+) -> Result<Json<Value>, HoError> {
+    let session = require_ho_session(&jar, &state.config.ho_auth_secret)?;
+    if state.gdrive.is_none() {
+        return Err(HoError::bad_request(
+            "Google Workspace Belum Terhubung",
+            "Variabel Google Drive/Workspace (GOOGLE_DRIVE_FOLDER_ID & GOOGLE_SERVICE_ACCOUNT_JSON_BASE64) belum aktif di server.",
+            "Pasang kredensial Service Account Google Workspace di Railway Variables terlebih dahulu.",
+        ));
+    }
+
+    tracing::info!(pic = %session.nama, "Sync manual Google Sheets Live dipicu oleh PIC");
+    match crate::gsheets::run_sheets_sync_once(&state, true).await {
+        Ok(snap) => Ok(Json(json!({
+            "ok": true,
+            "sheets": snap,
+        }))),
+        Err(err) => Err(HoError::bad_request(
+            "Gagal Sinkronisasi Google Sheets",
+            err,
+            "Pastikan Google Sheets API sudah diaktifkan di Google Cloud Console & Service Account punya akses Editor.",
+        )),
+    }
+}

@@ -31,6 +31,7 @@ use crate::{
     config::AppConfig,
     db::DbPool,
     gdrive::{GoogleDriveClient, ProofCache},
+    gsheets::SheetsSyncManager,
     routes::ho_schedule::ScheduleCache,
     ticket_cache::TicketDayCache,
 };
@@ -43,6 +44,7 @@ pub struct AppState {
     pub proofs: ProofCache,
     pub schedule_cache: ScheduleCache,
     pub gdrive: Option<GoogleDriveClient>,
+    pub sheets: SheetsSyncManager,
     pub config: Arc<AppConfig>,
 }
 
@@ -212,6 +214,15 @@ pub fn ho_router(state: AppState) -> Router {
         .route(
             "/monitoring/tempad-responses",
             get(ho_monitoring::list_tempad_responses),
+        )
+        // Integrasi Live Google Sheets (Auto-Push Rolling 2 Hari)
+        .route(
+            "/integrations/sheets/status",
+            get(ho_monitoring::get_sheets_status),
+        )
+        .route(
+            "/integrations/sheets/sync-now",
+            post(ho_monitoring::post_sheets_sync_now),
         )
         // Pembaruan Nomor Kontak (AC / AM / Toko) oleh semua PIC
         .route("/contacts/update", post(ho_monitoring::update_contact_phone))

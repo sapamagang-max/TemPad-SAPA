@@ -18,6 +18,7 @@ use crate::{config::AppConfig, db::DbPool, models::today_date_wib};
 const DRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive";
 const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
 const SHORTCUT_MIME: &str = "application/vnd.google-apps.shortcut";
+const SPREADSHEET_MIME: &str = "application/vnd.google-apps.spreadsheet";
 const MAX_IMAGE_CACHE_BYTES: usize = 24 * 1024 * 1024;
 const IMAGE_CACHE_TTL_SECS: u64 = 1800;
 const MAX_PROOF_CACHED_DAYS: usize = 14;
@@ -208,6 +209,105 @@ impl GoogleDriveClient {
             folder_locks: Arc::new(Mutex::new(HashMap::new())),
             image_cache: Arc::new(Mutex::new(BoundedImageCache::default())),
         })
+    }
+
+    pub(crate) fn http_client(&self) -> &reqwest::Client {
+        &self.http
+    }
+
+    pub(crate) async fn access_token(&self) -> Result<String, String> {
+        self.get_access_token().await
+    }
+
+    /// Cari Google Spreadsheet bernama `name` di root folder Drive; jika belum ada, buat baru otomatis.
+    /// Mengembalikan `(spreadsheet_id, newly_created)`.
+    pub async fn find_or_create_spreadsheet(&self, name: &str) -> Result<(String, bool), String> {
+        let token = self.get_access_token().await?;
+        let clean_name = name.trim();
+        let target_name = if clean_name.is_empty() {
+            "SAPA_Live_Monitoring_2Hari"
+        } else {
+            clean_name
+        };
+        let escaped = target_name.replace('\\', "\\\\").replace('\'', "\\'");
+        let query = format!(
+            "name = '{escaped}' and mimeType = '{SPREADSHEET_MIME}' and '{}' in parents and trashed = false",
+            self.root_folder_id
+        );
+
+        let list_res = self
+            .http
+            .get("https://www.googleapis.com/drive/v3/files")
+            .bearer_auth(&token)
+            .query(&[
+                ("q", query.as_str()),
+                ("fields", "files(id,name)"),
+                ("pageSize", "1"),
+                ("supportsAllDrives", "true"),
+                ("includeItemsFromAllDrives", "true"),
+            ])
+            .send()
+            .await
+            .map_err(|e| format!("Gagal mencari Google Sheets '{target_name}' di Drive: {e}"))?;
+
+        if !list_res.status().is_success() {
+            let status = list_res.status();
+            let text = list_res.text().await.unwrap_or_default();
+            return Err(format!("Drive list spreadsheet gagal ({status}): {text}"));
+        }
+
+        #[derive(Deserialize)]
+        struct SheetItem {
+            id: String,
+        }
+        #[derive(Deserialize)]
+        struct SheetListResp {
+            #[serde(default)]
+            files: Vec<SheetItem>,
+        }
+
+        let parsed: SheetListResp = list_res
+            .json()
+            .await
+            .map_err(|e| format!("Gagal parse pencarian Google Sheets: {e}"))?;
+
+        if let Some(existing) = parsed.files.into_iter().next() {
+            return Ok((existing.id, false));
+        }
+
+        let create_body = json!({
+            "name": target_name,
+            "mimeType": SPREADSHEET_MIME,
+            "parents": [self.root_folder_id],
+        });
+
+        let create_res = self
+            .http
+            .post("https://www.googleapis.com/drive/v3/files")
+            .bearer_auth(&token)
+            .query(&[("supportsAllDrives", "true"), ("fields", "id")])
+            .json(&create_body)
+            .send()
+            .await
+            .map_err(|e| format!("Gagal membuat Google Sheets '{target_name}': {e}"))?;
+
+        if !create_res.status().is_success() {
+            let status = create_res.status();
+            let text = create_res.text().await.unwrap_or_default();
+            return Err(format!("Drive create spreadsheet gagal ({status}): {text}"));
+        }
+
+        let created: SheetItem = create_res
+            .json()
+            .await
+            .map_err(|e| format!("Gagal parse spreadsheet baru: {e}"))?;
+
+        tracing::info!(
+            spreadsheet_id = %created.id,
+            name = %target_name,
+            "Google Spreadsheet live baru berhasil dibuat di folder Drive"
+        );
+        Ok((created.id, true))
     }
 
     async fn get_access_token(&self) -> Result<String, String> {

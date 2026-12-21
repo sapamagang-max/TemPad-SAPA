@@ -1887,6 +1887,7 @@ pub async fn patch_ticket(
 
     // Write-through langsung ke RAM TicketDayCache (tanpa menghapus cache 1 hari penuh!) + emit SSE live
     state.tickets.upsert_ticket_in_ram(snapshot).await;
+    state.sheets.notify_data_changed();
 
     Ok(Json(json!({ "ok": true, "ticket": updated })))
 }
@@ -1962,6 +1963,7 @@ pub async fn batch_update_tickets(
 
     // Write-through batch langsung ke RAM TicketDayCache (0 full-day refetch!) + emit SSE live terkelompok
     state.tickets.upsert_tickets_in_ram(updated_snapshots).await;
+    state.sheets.notify_data_changed();
 
     Ok(Json(json!({
         "ok": true,
@@ -2865,6 +2867,7 @@ pub async fn save_ticket_proof(
     };
 
     state.proofs.upsert_proof_in_ram(saved.clone()).await;
+    state.sheets.notify_data_changed();
 
     Ok(Json(json!({
         "ok": true,
