@@ -20,8 +20,10 @@ import {
 import {
   AC_ORDER_STATUS_OPTIONS,
   buildSistemSapaPayloadFromAcSheet,
+  extractTokoReqBatalInfo,
   filterAcDeliveryGroupingOptions,
   getAcStatusMeta,
+  isTokoReqBatalPendingAc,
   parseTicketToAcSpreadsheet,
   REQ_BATAL_INFO_TEXT,
   requiresCategoryForStatus,
@@ -420,6 +422,8 @@ export function AcAmMobileCards({
           const isWaitingPic = !isDirty && picProgress?.state === "WAITING";
           const needsAcAction =
             hasOverlaidPic && Boolean(picProgress?.needsAcAction);
+          const tokoReqInfo = extractTokoReqBatalInfo(ticket);
+          const isTokoReq = tokoReqInfo.isTokoReqBatal;
 
           return (
             <article
@@ -427,23 +431,27 @@ export function AcAmMobileCards({
               className={`overflow-hidden rounded-2xl border bg-white shadow-2xs transition-shadow ${
                 isDirty
                   ? "border-[#107C41] ring-2 ring-[#107C41]/20"
-                  : needsAcAction
-                    ? "border-orange-400 ring-1 ring-orange-300/60"
-                    : isYesterday
-                      ? "border-amber-300"
-                      : isCompletedSection
-                        ? "border-emerald-200"
-                        : "border-slate-200"
+                  : isTokoReq
+                    ? "border-rose-400 ring-1 ring-rose-300/70"
+                    : needsAcAction
+                      ? "border-orange-400 ring-1 ring-orange-300/60"
+                      : isYesterday
+                        ? "border-amber-300"
+                        : isCompletedSection
+                          ? "border-emerald-200"
+                          : "border-slate-200"
               }`}
             >
               {/* Header Kartu Ringkas (2 Baris Padat) */}
               <div
                 className={`border-b px-3 py-2 ${
-                  isYesterday
-                    ? "border-amber-200 bg-amber-50/75"
-                    : isCompletedSection
-                      ? "border-emerald-100 bg-emerald-50/50"
-                      : "border-slate-100 bg-slate-50/85"
+                  isTokoReq
+                    ? "border-rose-200 bg-rose-50/80"
+                    : isYesterday
+                      ? "border-amber-200 bg-amber-50/75"
+                      : isCompletedSection
+                        ? "border-emerald-100 bg-emerald-50/50"
+                        : "border-slate-100 bg-slate-50/85"
                 }`}
               >
                 {/* Baris 1: Index + Kode + Nama Toko + SLA */}
@@ -513,11 +521,28 @@ export function AcAmMobileCards({
                       status={ticket.status}
                     />
                   )}
+
+                  {isTokoReq && (
+                    <span className="inline-flex items-center rounded border border-rose-300 bg-rose-100 px-1.5 py-0.25 text-[10px] font-extrabold text-rose-800">
+                      REQ Order dari Anak Toko
+                    </span>
+                  )}
                 </div>
               </div>
 
               {/* Body Form Ringkas (Dropdown-First — Tidak Panjang ke Bawah!) */}
               <div className="space-y-2.5 p-3">
+                {isTokoReq && (
+                  <div className="rounded-xl border border-rose-200 bg-rose-50/80 px-2.5 py-2 text-[11px] text-rose-950">
+                    <p className="font-extrabold">
+                      REQ Order dari Anak Toko ({tokoReqInfo.pelapor})
+                      {tokoReqInfo.alasan ? ` • ${tokoReqInfo.alasan}` : ""}
+                    </p>
+                    <p className="mt-0.5 text-[10.5px] font-medium leading-snug text-rose-900/90">
+                      Lampirkan Bukti / Otorisasi AC/AM agar pembatalan langsung masuk ke antrean HO. Jika dibiarkan tanpa validasi, pesanan tetap berstatus Selesai.
+                    </p>
+                  </div>
+                )}
                 {/* 1. Status Pesanan (Mode Status Timpa dari PIC HO jika sudah diproses) */}
                 <div>
                   <div className="mb-1 flex items-center justify-between gap-2">
@@ -857,9 +882,11 @@ export function AcAmMobileCards({
                       <>
                         <Save className="h-4 w-4" aria-hidden="true" />
                         <span>
-                          {row.statusPesanan
-                            ? "Simpan Perubahan"
-                            : "Pilih Status Pesanan Dahulu"}
+                          {isTokoReq
+                            ? "Validasi & Kirim REQ BATAL ke HO"
+                            : row.statusPesanan
+                              ? "Simpan Perubahan"
+                              : "Pilih Status Pesanan Dahulu"}
                         </span>
                       </>
                     )}
@@ -896,7 +923,10 @@ export function AcAmMobileCards({
           const savedMeta = await onSaveProof(drawerTicket, payload);
           setValidationBanner(null);
           setDrawerTicketId(null);
-          if (saveRowImmediately) {
+          const shouldAutoPromoteTokoReq =
+            isTokoReqBatalPendingAc(drawerTicket) &&
+            hasValidProofAuthorization(savedMeta);
+          if (saveRowImmediately || shouldAutoPromoteTokoReq) {
             await saveSingleTicket(drawerTicket, savedMeta);
           }
         }}

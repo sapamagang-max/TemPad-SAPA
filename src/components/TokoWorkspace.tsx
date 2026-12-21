@@ -24,7 +24,14 @@ import type {
   PublicWorkflowNode,
   TokoSession,
 } from "@/types/database";
-import { resolvePicProgressForAc } from "@/lib/ac-am-status";
+import {
+  DEFAULT_REQ_BATAL_CATEGORIES,
+  TAG_REQ_BATAL_TOKO,
+  extractTokoReqBatalInfo,
+  isGenericPembatalanGrouping,
+  isTokoReqBatalPendingAc,
+  resolvePicProgressForAc,
+} from "@/lib/ac-am-status";
 import { formatWibLongDate, shiftWibDate } from "@/lib/date";
 import { readDeviceCache, writeDeviceCache } from "@/lib/device-cache";
 import { isTicketDone } from "@/lib/utils";
@@ -54,6 +61,7 @@ function getTokoCacheKey(
 
 interface OrderEditDraft {
   category: string;
+  cancelSubCategory: string;
   note: string;
 }
 
@@ -81,17 +89,38 @@ function cleanNotePrefix(raw: string | null | undefined): string {
   const trimmed = (raw ?? "").trim();
   if (!trimmed) return "";
   const prefixes = [
+    "[REQ BATAL TOKO]",
     "[REQ BATAL]",
     "[AKAN DIKIRIM]",
+    "[SELESAI KIRIM]",
+    "[SELESAI DIKIRIM]",
     "[BARANG DARI DC BELUM DIKIRIM]",
     "[BARANG SUDAH DITERIMA TIDAK BISA POD]",
   ];
   for (const p of prefixes) {
     if (trimmed.toUpperCase().startsWith(p)) {
-      return trimmed.slice(p.length).trim();
+      const rest = trimmed.slice(p.length).trim();
+      const parenMatch = rest.match(/^\(([^)]+)\)\s*(.*)$/);
+      return parenMatch ? parenMatch[2].trim() : rest;
     }
   }
   return trimmed;
+}
+
+function extractTokoSavedDraft(ticket: MonitoringTicket): OrderEditDraft {
+  const tokoReqInfo = extractTokoReqBatalInfo(ticket);
+  if (tokoReqInfo.isTokoReqBatal) {
+    return {
+      category: "Pembatalan Order",
+      cancelSubCategory: tokoReqInfo.alasan,
+      note: tokoReqInfo.catatan,
+    };
+  }
+  return {
+    category: ticket.grouping?.trim() ?? "",
+    cancelSubCategory: "",
+    note: cleanNotePrefix(ticket.kendala),
+  };
 }
 
 function formatJamColon(jam: string | null | undefined): string {
@@ -274,6 +303,13 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
     () => options.grouping.map((o) => o.label),
     [options.grouping]
   );
+
+  const reqBatalSubOptions = useMemo(() => {
+    const labels = options.alasan_req_batal
+      .map((o) => o.label.trim())
+      .filter((l) => Boolean(l) && !isGenericPembatalanGrouping(l));
+    return labels.length > 0 ? labels : DEFAULT_REQ_BATAL_CATEGORIES;
+  }, [options.alasan_req_batal]);
 
   const fetchTicketsData = useCallback(
     async (
@@ -544,11 +580,14 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
     patch: Partial<OrderEditDraft>
   ) {
     setDrafts((prev) => {
-      const current = prev[ticket.id] ?? {
-        category: ticket.grouping?.trim() ?? "",
-        note: cleanNotePrefix(ticket.kendala),
-      };
+      const current = prev[ticket.id] ?? extractTokoSavedDraft(ticket);
       const next: OrderEditDraft = { ...current, ...patch };
+      if (
+        patch.category !== undefined &&
+        !isGenericPembatalanGrouping(patch.category)
+      ) {
+        next.cancelSubCategory = "";
+      }
       if (!next.category.trim()) {
         const copy = { ...prev };
         delete copy[ticket.id];
@@ -600,6 +639,22 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
       return;
     }
 
+    // Validasi: jika Anak Toko memilih "Pembatalan Order", sub-alasan pembatalan WAJIB diisi
+    const missingCancelSub = readyToSendTickets.find((t) => {
+      const d = drafts[t.id];
+      return (
+        d &&
+        isGenericPembatalanGrouping(d.category) &&
+        !d.cancelSubCategory.trim()
+      );
+    });
+    if (missingCancelSub) {
+      setErrorMsg(
+        `Shipment ${missingCancelSub.shipment}: untuk alasan Pembatalan Order, wajib memilih Detail Alasan Pembatalan terlebih dahulu.`
+      );
+      return;
+    }
+
     const kondisiMotorValue =
       motorMode === "BAIK"
         ? "Motor Ready"
@@ -623,18 +678,33 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
     for (const ticket of readyToSendTickets) {
       const d = drafts[ticket.id];
       const cleanCategory = d.category.trim();
+      const cleanCancelSub = d.cancelSubCategory.trim();
       const cleanNote = d.note.trim();
+      const isCancelOrder = isGenericPembatalanGrouping(cleanCategory);
 
-      // Setiap alasan keterlambatan yang dipilih Anak Toko otomatis terkoneksi
-      // ke kolom GRUPING / ALASAN dan menandai STATUS PENANGANAN menjadi "Selesai".
-      const report = {
-        status: "Selesai",
-        kondisi_motor: kondisiMotorValue,
-        jumlah_personil: parsedPersonil,
-        nama_pejabat: cleanNama,
-        grouping: cleanCategory,
-        kendala: cleanNote || null,
-      };
+      // Jika Anak Toko memilih "Pembatalan Order":
+      // - `grouping` langsung diisi sub-alasan spesifik (bukan "Pembatalan Order") agar Pareto & Google Sheets jelas.
+      // - `kendala` diberi tag [REQ BATAL TOKO] (sub-alasan) agar muncul di paling atas menu AC/AM untuk validasi Bukti/Otorisasi.
+      // - `status` tetap "Selesai" (jika AC/AM tidak memvalidasi Bukti/Otorisasi, data tetap selesai & tidak masuk /pengajuan HO).
+      const report = isCancelOrder
+        ? {
+            status: "Selesai",
+            kondisi_motor: kondisiMotorValue,
+            jumlah_personil: parsedPersonil,
+            nama_pejabat: cleanNama,
+            grouping: cleanCancelSub,
+            kendala: cleanNote
+              ? `${TAG_REQ_BATAL_TOKO} (${cleanCancelSub}) ${cleanNote}`
+              : `${TAG_REQ_BATAL_TOKO} (${cleanCancelSub})`,
+          }
+        : {
+            status: "Selesai",
+            kondisi_motor: kondisiMotorValue,
+            jumlah_personil: parsedPersonil,
+            nama_pejabat: cleanNama,
+            grouping: cleanCategory,
+            kendala: cleanNote || null,
+          };
 
       const key = JSON.stringify(report);
       const existing = groups.get(key);
@@ -1251,22 +1321,50 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
               const needsPicFollowup = Boolean(picProgress?.needsAcAction);
               const hasLocalFill = Boolean(localDraft?.category.trim());
 
-              const activeCategory =
-                localDraft?.category ?? ticket.grouping?.trim() ?? "";
+              const savedDraft = extractTokoSavedDraft(ticket);
+              const activeCategory = localDraft?.category ?? savedDraft.category;
+              const activeCancelSub =
+                localDraft?.cancelSubCategory ?? savedDraft.cancelSubCategory;
               const activeNote =
-                localDraft !== undefined
-                  ? localDraft.note
-                  : cleanNotePrefix(ticket.kendala);
+                localDraft !== undefined ? localDraft.note : savedDraft.note;
+              const isCancelOrderSelected =
+                isGenericPembatalanGrouping(activeCategory);
+              const missingCancelSub =
+                isCancelOrderSelected && !activeCancelSub.trim();
+              const isSavedTokoReqBatal =
+                !hasLocalFill && isTokoReqBatalPendingAc(ticket);
 
               const statusPill = hasLocalFill
-                ? { label: "Siap Kirim", cls: "bg-blue-100 text-[#00529B]" }
-                : hasOverlaidPic && picProgress
-                  ? { label: picProgress.label, cls: `border ${picProgress.pillClass}` }
-                  : done
-                    ? { label: "Selesai", cls: "bg-emerald-100 text-emerald-800" }
-                    : sent
-                      ? { label: "Terkirim", cls: "bg-emerald-50 text-emerald-700" }
-                      : { label: "Belum", cls: "bg-amber-100 text-amber-800" };
+                ? missingCancelSub
+                  ? {
+                      label: "Pilih Detail Batal",
+                      cls: "bg-red-100 text-red-700",
+                    }
+                  : { label: "Siap Kirim", cls: "bg-blue-100 text-[#00529B]" }
+                : isSavedTokoReqBatal
+                  ? {
+                      label: "Req Batal (Menunggu Validasi AC)",
+                      cls: "border border-amber-300 bg-amber-100 text-amber-900",
+                    }
+                  : hasOverlaidPic && picProgress
+                    ? {
+                        label: picProgress.label,
+                        cls: `border ${picProgress.pillClass}`,
+                      }
+                    : done
+                      ? {
+                          label: "Selesai",
+                          cls: "bg-emerald-100 text-emerald-800",
+                        }
+                      : sent
+                        ? {
+                            label: "Terkirim",
+                            cls: "bg-emerald-50 text-emerald-700",
+                          }
+                        : {
+                            label: "Belum",
+                            cls: "bg-amber-100 text-amber-800",
+                          };
 
               const compactSla = formatCompactSla(ticket.sla);
               const displayJam = formatJamColon(ticket.last_jam ?? ticket.jam);
@@ -1452,6 +1550,7 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
                               onClick={() => {
                                 updateOrderDraft(ticket, {
                                   category: "",
+                                  cancelSubCategory: "",
                                   note: "",
                                 });
                                 setOpenPickerId(null);
@@ -1466,6 +1565,76 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
                     )}
                   </div>
 
+                  {/* Mandatory Sub-Dropdown saat Anak Toko memilih "Pembatalan Order" */}
+                  {isCancelOrderSelected && (
+                    <div
+                      className={`space-y-1.5 rounded-xl border p-2.5 ${
+                        missingCancelSub
+                          ? "border-red-300 bg-red-50/70"
+                          : "border-amber-300 bg-amber-50/60"
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <label
+                          htmlFor={`toko-cancel-sub-${ticket.id}`}
+                          className="text-[11px] font-extrabold uppercase tracking-wide text-slate-800"
+                        >
+                          Detail Alasan Pembatalan Order
+                        </label>
+                        <span
+                          className={`rounded px-1.5 py-0.5 text-[9.5px] font-extrabold ${
+                            missingCancelSub
+                              ? "bg-red-600 text-white"
+                              : "bg-amber-200 text-amber-950"
+                          }`}
+                        >
+                          WAJIB DIISI
+                        </span>
+                      </div>
+
+                      <div className="relative">
+                        <select
+                          id={`toko-cancel-sub-${ticket.id}`}
+                          value={activeCancelSub}
+                          onChange={(e) => {
+                            updateOrderDraft(ticket, {
+                              category: activeCategory,
+                              cancelSubCategory: e.target.value,
+                            });
+                          }}
+                          className={`min-h-[44px] w-full appearance-none rounded-xl border bg-white pl-3 pr-9 text-xs font-bold focus:outline-none focus:ring-2 ${
+                            missingCancelSub
+                              ? "border-red-400 text-red-700 focus:border-red-500 focus:ring-red-200"
+                              : "border-amber-400 text-slate-900 focus:border-[#00529B] focus:ring-[#00529B]/20"
+                          }`}
+                        >
+                          <option value="">
+                            -- Pilih kategori / alasan pembatalan... --
+                          </option>
+                          {activeCancelSub &&
+                            !reqBatalSubOptions.includes(activeCancelSub) && (
+                              <option value={activeCancelSub}>
+                                {activeCancelSub}
+                              </option>
+                            )}
+                          {reqBatalSubOptions.map((sub) => (
+                            <option key={sub} value={sub}>
+                              {sub}
+                            </option>
+                          ))}
+                        </select>
+                        <ChevronDown
+                          className="pointer-events-none absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-500"
+                          aria-hidden="true"
+                        />
+                      </div>
+
+                      <p className="text-[11px] font-semibold leading-snug text-amber-950/90">
+                        Pesanan ini akan langsung muncul di posisi teratas menu AC/AM untuk validasi Bukti / Otorisasi pembatalan.
+                      </p>
+                    </div>
+                  )}
+
                   {/* Optional Note */}
                   {(activeCategory || activeNote) && (
                     <input
@@ -1474,6 +1643,7 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
                       onChange={(e) =>
                         updateOrderDraft(ticket, {
                           category: activeCategory,
+                          cancelSubCategory: activeCancelSub,
                           note: e.target.value,
                         })
                       }

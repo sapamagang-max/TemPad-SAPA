@@ -22,8 +22,10 @@ import {
 import {
   AC_ORDER_STATUS_OPTIONS,
   buildSistemSapaPayloadFromAcSheet,
+  extractTokoReqBatalInfo,
   filterAcDeliveryGroupingOptions,
   getAcStatusMeta,
+  isTokoReqBatalPendingAc,
   parseTicketToAcSpreadsheet,
   REQ_BATAL_INFO_TEXT,
   requiresCategoryForStatus,
@@ -267,7 +269,13 @@ export function AcAmSpreadsheet({
   }
 
   const sortedTickets = useMemo(() => {
-    if (!sortState) return tickets;
+    if (!sortState) {
+      return [...tickets].sort((a, b) => {
+        const aToko = isTokoReqBatalPendingAc(a) ? 0 : 1;
+        const bToko = isTokoReqBatalPendingAc(b) ? 0 : 1;
+        return aToko - bToko;
+      });
+    }
     const factor = sortState.direction === "ascending" ? 1 : -1;
     const copy = [...tickets];
     copy.sort((a, b) => {
@@ -745,22 +753,33 @@ export function AcAmSpreadsheet({
           </div>
         );
 
-      case "shipment":
+      case "shipment": {
+        const tokoReq = extractTokoReqBatalInfo(ticket);
         return (
           <div className={`${cellPaddingClass} flex items-center justify-between gap-1`}>
-            <div className="flex min-w-0 items-center gap-1">
-              <span
-                className={`min-w-0 font-mono font-semibold text-slate-900 ${textWrapClass}`}
-                title={ticket.shipment}
-              >
-                {ticket.shipment}
-              </span>
-              {showYesterdayOnShipment && (
+            <div className="flex min-w-0 flex-col items-start gap-0.5">
+              <div className="flex min-w-0 items-center gap-1">
                 <span
-                  title={`Data hari sebelumnya (${ticket.tanggal})`}
-                  className="inline-flex shrink-0 items-center rounded border border-amber-400 bg-amber-100 px-1.5 py-0.25 text-[10px] font-extrabold text-amber-900"
+                  className={`min-w-0 font-mono font-semibold text-slate-900 ${textWrapClass}`}
+                  title={ticket.shipment}
                 >
-                  Kemarin
+                  {ticket.shipment}
+                </span>
+                {showYesterdayOnShipment && (
+                  <span
+                    title={`Data hari sebelumnya (${ticket.tanggal})`}
+                    className="inline-flex shrink-0 items-center rounded border border-amber-400 bg-amber-100 px-1.5 py-0.25 text-[10px] font-extrabold text-amber-900"
+                  >
+                    Kemarin
+                  </span>
+                )}
+              </div>
+              {tokoReq.isTokoReqBatal && (
+                <span
+                  title={`Permintaan pembatalan dari ${tokoReq.pelapor}${tokoReq.alasan ? ` • Alasan: ${tokoReq.alasan}` : ""}. Lampirkan Bukti / Otorisasi agar langsung diproses HO.`}
+                  className="inline-flex max-w-full items-center gap-1 truncate rounded border border-rose-300 bg-rose-100 px-1.5 py-0.25 text-[9.5px] font-extrabold leading-tight text-rose-800"
+                >
+                  <span className="truncate">REQ Order dari Anak Toko</span>
                 </span>
               )}
             </div>
@@ -782,6 +801,7 @@ export function AcAmSpreadsheet({
             </button>
           </div>
         );
+      }
 
       case "nama_konsumen":
         return (
@@ -852,6 +872,7 @@ export function AcAmSpreadsheet({
 
       case "status_pesanan": {
         const picProgress = resolvePicProgressForAc(ticket, workflowNodes);
+        const isTokoReq = isTokoReqBatalPendingAc(ticket);
         const hasOverlaidPic =
           !isDirty && Boolean(picProgress && picProgress.state !== "WAITING");
         const isWaitingPic = !isDirty && picProgress?.state === "WAITING";
@@ -906,6 +927,11 @@ export function AcAmSpreadsheet({
                     >
                       <span className="truncate">{statusMeta.label}</span>
                     </span>
+                    {isTokoReq && !isDirty && (
+                      <span className="max-w-full truncate text-[10px] font-bold leading-tight text-rose-700">
+                        Butuh Bukti / Otorisasi AC
+                      </span>
+                    )}
                     {isWaitingPic && (
                       <span className="max-w-full truncate text-[10px] font-semibold leading-tight text-amber-700">
                         Menunggu proses PIC
@@ -1020,7 +1046,11 @@ export function AcAmSpreadsheet({
                 {missingRequired ? (
                   <>
                     <Upload className="h-3.5 w-3.5 shrink-0 text-red-600" aria-hidden="true" />
-                    <span className="truncate">Wajib Upload / Acc</span>
+                    <span className="truncate">
+                      {isTokoReqBatalPendingAc(ticket)
+                        ? "Validasi Bukti / Acc"
+                        : "Wajib Upload / Acc"}
+                    </span>
                   </>
                 ) : hasImage ? (
                   <>
@@ -1436,20 +1466,25 @@ export function AcAmSpreadsheet({
               const isSaving = Boolean(savingIds[ticket.id]);
               const isSaved = Boolean(savedIds[ticket.id]);
               const isYesterday = isTicketFromYesterday(ticket);
+              const isTokoReq = isTokoReqBatalPendingAc(ticket);
               const rowBg = isDirty
                 ? "bg-amber-50/70"
-                : isYesterday
-                  ? "bg-amber-50/35"
-                  : rowIdx % 2 === 1
-                    ? "bg-slate-50/45"
-                    : "bg-white";
+                : isTokoReq
+                  ? "bg-rose-50/55"
+                  : isYesterday
+                    ? "bg-amber-50/35"
+                    : rowIdx % 2 === 1
+                      ? "bg-slate-50/45"
+                      : "bg-white";
               const stickyBg = isDirty
                 ? "bg-[#FFFBEB]"
-                : isYesterday
-                  ? "bg-[#FFFDF2]"
-                  : rowIdx % 2 === 1
-                    ? "bg-[#F8FAFC]"
-                    : "bg-white";
+                : isTokoReq
+                  ? "bg-[#FFF1F2]"
+                  : isYesterday
+                    ? "bg-[#FFFDF2]"
+                    : rowIdx % 2 === 1
+                      ? "bg-[#F8FAFC]"
+                      : "bg-white";
 
               return (
                 <tr
@@ -1752,7 +1787,10 @@ export function AcAmSpreadsheet({
               const savedMeta = await onSaveProof(drawerTicket, payload);
               setValidationBanner(null);
               setDrawerTicketId(null);
-              if (saveRowImmediately) {
+              const shouldAutoPromoteTokoReq =
+                isTokoReqBatalPendingAc(drawerTicket) &&
+                hasValidProofAuthorization(savedMeta);
+              if (saveRowImmediately || shouldAutoPromoteTokoReq) {
                 await saveSingleRow(drawerTicket, savedMeta);
               }
             }}

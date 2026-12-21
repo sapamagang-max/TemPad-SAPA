@@ -103,18 +103,71 @@ export const DEFAULT_PEMBATALAN_CATEGORIES = [
   "Kendala Pengiriman",
 ];
 
+export const TAG_REQ_BATAL_TOKO = "[REQ BATAL TOKO]";
 const TAG_REQ_BATAL = "[REQ BATAL]";
 const TAG_AKAN_DIKIRIM = "[AKAN DIKIRIM]";
 const TAG_SELESAI_KIRIM = "[SELESAI KIRIM]";
 const TAG_DC_BELUM = "[BARANG DARI DC BELUM DIKIRIM]";
 const TAG_TIDAK_POD = "[BARANG SUDAH DITERIMA TIDAK BISA POD]";
 
+export function isGenericPembatalanGrouping(raw?: string | null): boolean {
+  return (raw ?? "").trim().toLowerCase() === "pembatalan order";
+}
+
+/**
+ * Mengembalikan `true` jika pesanan ini diajukan "Pembatalan Order" oleh Anak Toko
+ * dan BELUM divalidasi/diproses ulang oleh AC/AM dengan Bukti / Otorisasi.
+ * Jika AC/AM tidak memvalidasi, status tiket di database tetap "Selesai" (tidak masuk /pengajuan HO).
+ */
+export function isTokoReqBatalPendingAc(ticket: MonitoringTicket): boolean {
+  const upd = (ticket.updated_by ?? "").trim().toUpperCase();
+  if (!upd.startsWith("TOKO:")) return false;
+  const kendalaUpper = (ticket.kendala ?? "").trim().toUpperCase();
+  if (kendalaUpper.startsWith(TAG_REQ_BATAL_TOKO)) {
+    return true;
+  }
+  return isGenericPembatalanGrouping(ticket.grouping);
+}
+
+/**
+ * Mengekstrak informasi permintaan pembatalan dari Anak Toko untuk ditampilkan sebagai badge & prefill AC/AM.
+ */
+export function extractTokoReqBatalInfo(ticket: MonitoringTicket): {
+  isTokoReqBatal: boolean;
+  alasan: string;
+  catatan: string;
+  pelapor: string;
+} {
+  const isTokoReq = isTokoReqBatalPendingAc(ticket);
+  if (!isTokoReq) {
+    return { isTokoReqBatal: false, alasan: "", catatan: "", pelapor: "" };
+  }
+  const rawKendala = ticket.kendala?.trim() ?? "";
+  const rawGrouping = ticket.grouping?.trim() ?? "";
+  const safeGrouping = isGenericPembatalanGrouping(rawGrouping) ? "" : rawGrouping;
+  const extracted = rawKendala.toUpperCase().startsWith(TAG_REQ_BATAL_TOKO)
+    ? extractTagCategoryAndDesc(rawKendala, TAG_REQ_BATAL_TOKO, safeGrouping)
+    : { kategoriAlasan: safeGrouping, deskripsi: rawKendala };
+
+  const pelapor =
+    ticket.nama_pejabat?.trim() ||
+    (ticket.updated_by ?? "").replace(/^TOKO:\s*/i, "").trim() ||
+    "Anak Toko";
+
+  return {
+    isTokoReqBatal: true,
+    alasan: extracted.kategoriAlasan || safeGrouping,
+    catatan: extracted.deskripsi,
+    pelapor,
+  };
+}
+
 function extractTagCategoryAndDesc(
   rawKendala: string,
   tag: string,
   fallbackGrouping: string
 ): { kategoriAlasan: string; deskripsi: string } {
-  const rest = rawKendala.startsWith(tag)
+  const rest = rawKendala.toUpperCase().startsWith(tag.toUpperCase())
     ? rawKendala.slice(tag.length).trim()
     : rawKendala.trim();
   const parenMatch = rest.match(/^\(([^)]+)\)\s*(.*)$/);
@@ -235,6 +288,17 @@ export function parseTicketToAcSpreadsheet(ticket: MonitoringTicket): {
       statusPesanan: "SELESAI KIRIM",
       kategoriAlasan: extracted.kategoriAlasan,
       deskripsi: extracted.deskripsi,
+    };
+  }
+
+  // Jika Anak Toko mengajukan Pembatalan Order (belum divalidasi Bukti/Otorisasi oleh AC/AM),
+  // prefill sebagai REQ BATAL + alasan spesifik dari Anak Toko agar AC/AM tinggal validasi Bukti/Otorisasi.
+  if (isTokoReqBatalPendingAc(ticket)) {
+    const info = extractTokoReqBatalInfo(ticket);
+    return {
+      statusPesanan: "REQ BATAL",
+      kategoriAlasan: info.alasan,
+      deskripsi: info.catatan,
     };
   }
 
@@ -374,6 +438,7 @@ function getTonePillClass(tone?: string | null): string {
 }
 
 export function isTrackableAcPengajuan(ticket: MonitoringTicket): boolean {
+  if (isTokoReqBatalPendingAc(ticket)) return false;
   const parsed = parseTicketToAcSpreadsheet(ticket);
   return (
     parsed.statusPesanan === "REQ BATAL" ||
@@ -390,6 +455,9 @@ export function resolvePicProgressForAc(
   ticket: MonitoringTicket,
   workflowNodes: PublicWorkflowNode[] = []
 ): PicProgressBadgeInfo | null {
+  if (isTokoReqBatalPendingAc(ticket)) {
+    return null;
+  }
   const parsed = parseTicketToAcSpreadsheet(ticket);
   const triggerKey: PicProgressBadgeInfo["triggerKey"] | null =
     parsed.statusPesanan === "REQ BATAL"
@@ -519,24 +587,25 @@ export function buildSistemSapaPayloadFromAcSheet(input: {
 
   // Semua pengisian AC/AM tetap berstatus "Belum" di Monitoring HO agar diproses/divalidasi
   // terlebih dahulu oleh PIC di menu Pengajuan & Validasi AC/AM (bukan otomatis "Selesai").
-  // GRUPING / ALASAN juga dibiarkan null agar tetap murni memisahkan Pilihan AC vs Validasi PIC HO.
+  // GRUPING / ALASAN langsung diisi murni dengan Kategori / Grouping yang dipilih AC/AM
+  // agar Pareto Analytics & Google Sheets mencatat alasan nyatanya (bukan disatukan menjadi "Pembatalan Order").
   switch (input.statusPesanan) {
     case "REQ BATAL":
       return {
         status: "Belum",
-        grouping: null,
+        grouping: cat || null,
         kendala: detailText ? `${TAG_REQ_BATAL} ${detailText}` : TAG_REQ_BATAL,
       };
     case "AKAN DIKIRIM":
       return {
         status: "Belum",
-        grouping: null,
+        grouping: cat || null,
         kendala: detailText ? `${TAG_AKAN_DIKIRIM} ${detailText}` : TAG_AKAN_DIKIRIM,
       };
     case "SELESAI KIRIM":
       return {
         status: "Belum",
-        grouping: null,
+        grouping: cat || null,
         kendala: detailText ? `${TAG_SELESAI_KIRIM} ${detailText}` : TAG_SELESAI_KIRIM,
       };
     case "BARANG DARI DC BELUM DIKIRIM":
@@ -554,7 +623,7 @@ export function buildSistemSapaPayloadFromAcSheet(input: {
     case "SUDAH BATAL":
       return {
         status: "Sudah Batal",
-        grouping: null,
+        grouping: cat || null,
         kendala: detailText ? `${TAG_REQ_BATAL} ${detailText}` : TAG_REQ_BATAL,
       };
     case "SUDAH DIKIRIM":
@@ -566,7 +635,7 @@ export function buildSistemSapaPayloadFromAcSheet(input: {
     default:
       return {
         status: "Belum",
-        grouping: null,
+        grouping: cat || null,
         kendala: desc || null,
       };
   }

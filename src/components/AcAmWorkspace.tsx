@@ -41,6 +41,7 @@ import {
 import { AcStoreSummaryList } from "@/components/AcStoreSummaryList";
 import { PicContactDirectory } from "@/components/PicContactDirectory";
 import {
+  isTokoReqBatalPendingAc,
   isTrackableAcPengajuan,
   parseTicketToAcSpreadsheet,
   REQ_BATAL_INFO_TEXT,
@@ -106,6 +107,7 @@ const EMPTY_AC_OPTIONS: AcOptionsState = {
 
 type QuickStatusFilter =
   | "ALL"
+  | "REQ_TOKO"
   | "BELUM"
   | "BUTUH_TINDAKAN"
   | "PENGAJUAN"
@@ -626,6 +628,7 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
 
   const counts = useMemo(() => {
     let belum = 0;
+    let reqToko = 0;
     let butuhTindakan = 0;
     let selesaiPic = 0;
     let pengajuan = 0;
@@ -634,6 +637,7 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
     let kemarin = 0;
     for (const t of tickets) {
       if (t.tanggal && t.tanggal < tanggal) kemarin += 1;
+      if (isTokoReqBatalPendingAc(t)) reqToko += 1;
       if (isTrackableAcPengajuan(t)) pengajuan += 1;
       const picProgress = resolvePicProgressForAc(t, options.workflowNodes);
       if (picProgress?.needsAcAction) butuhTindakan += 1;
@@ -651,6 +655,7 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
     }
     return {
       total: tickets.length,
+      reqToko,
       belum,
       butuhTindakan,
       selesaiPic,
@@ -668,7 +673,7 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
 
   const filteredTickets = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return tickets.filter((t) => {
+    const list = tickets.filter((t) => {
       if (
         selectedStoreCode &&
         (t.kode_toko ?? "").toUpperCase() !== selectedStoreCode
@@ -676,6 +681,9 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
         return false;
       }
 
+      if (quickFilter === "REQ_TOKO" && !isTokoReqBatalPendingAc(t)) {
+        return false;
+      }
       if (quickFilter === "KEMARIN" && !(t.tanggal && t.tanggal < tanggal)) {
         return false;
       }
@@ -706,10 +714,17 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
 
       if (q) {
         const hay =
-          `${t.kode_toko ?? ""} ${t.nama_toko ?? ""} ${t.shipment} ${t.nama_konsumen ?? ""} ${t.kendala ?? ""}`.toLowerCase();
+          `${t.kode_toko ?? ""} ${t.nama_toko ?? ""} ${t.shipment} ${t.nama_konsumen ?? ""} ${t.kendala ?? ""} ${t.grouping ?? ""}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
+    });
+
+    // Taruh pesanan yang Anak Toko isi alasan "Pembatalan Order" di posisi PALING ATAS
+    return [...list].sort((a, b) => {
+      const aToko = isTokoReqBatalPendingAc(a) ? 0 : 1;
+      const bToko = isTokoReqBatalPendingAc(b) ? 0 : 1;
+      return aToko - bToko;
     });
   }, [tickets, selectedStoreCode, quickFilter, searchQuery, tanggal, options.workflowNodes]);
 
@@ -727,6 +742,9 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
 
   const isTicketCompletedForAc = useCallback(
     (t: MonitoringTicket) => {
+      // Permintaan pembatalan dari Anak Toko selalu tampil di posisi atas daftar aktif AC/AM
+      // agar AC/AM bisa langsung validasi Bukti / Otorisasi (jika tidak divalidasi, di DB tetap Selesai).
+      if (isTokoReqBatalPendingAc(t)) return false;
       const picProgress = resolvePicProgressForAc(t, options.workflowNodes);
       // Pesanan yang masih butuh tindak lanjut AC/Toko (POD terkunci, ditolak, eskalasi)
       // tidak boleh disembunyikan di lipatan selesai.
@@ -738,9 +756,10 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
   );
 
   const activeFilteredTickets = useMemo(() => {
-    // Jika AC mengklik tab filter spesifik (Butuh Tindakan / Pengajuan / Batal / Kirim / Selesai PIC),
+    // Jika AC mengklik tab filter spesifik (REQ Toko / Butuh Tindakan / Pengajuan / Batal / Kirim / Selesai PIC),
     // tampilkan langsung tanpa melipat ke bagian selesai.
     if (
+      quickFilter === "REQ_TOKO" ||
       quickFilter === "BUTUH_TINDAKAN" ||
       quickFilter === "SELESAI_PIC" ||
       quickFilter === "PENGAJUAN" ||
@@ -754,6 +773,7 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
 
   const completedFilteredTickets = useMemo(() => {
     if (
+      quickFilter === "REQ_TOKO" ||
       quickFilter === "BUTUH_TINDAKAN" ||
       quickFilter === "SELESAI_PIC" ||
       quickFilter === "PENGAJUAN" ||
@@ -1002,6 +1022,15 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
                   {(
                     [
                       { id: "ALL", label: `Semua ${counts.total}`, alert: false },
+                      ...(counts.reqToko > 0
+                        ? [
+                            {
+                              id: "REQ_TOKO" as const,
+                              label: `REQ Toko ${counts.reqToko}`,
+                              alert: true,
+                            },
+                          ]
+                        : []),
                       { id: "BELUM", label: `Belum ${counts.belum}`, alert: false },
                       ...(counts.butuhTindakan > 0
                         ? [
