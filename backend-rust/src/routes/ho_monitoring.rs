@@ -816,6 +816,7 @@ pub async fn patch_ticket(
     .ok_or_else(|| HoError::internal("menyimpan perubahan tiket", "Baris snapshot tidak ditemukan"))?;
 
     state.tickets.upsert_ticket_in_ram(target_row.clone()).await;
+    state.sheets.notify_data_changed();
 
     let latest_pull = state
         .tickets
@@ -2111,6 +2112,7 @@ pub async fn process_special_request(
     })?;
 
     state.tickets.upsert_ticket_in_ram(target_row.clone()).await;
+    state.sheets.notify_data_changed();
 
     Ok(Json(json!({
         "ok": true,

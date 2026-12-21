@@ -5,6 +5,7 @@ use std::task::{Context, Poll};
 use futures_core::future::BoxFuture;
 use futures_core::stream::BoxStream;
 use futures_core::Stream;
+use tokio_stream::StreamExt;
 use sqlx::{
     error::BoxDynError,
     postgres::{PgArguments, PgPool, PgQueryResult, PgRow, PgStatement, PgTypeInfo},
@@ -112,22 +113,26 @@ impl<'c> Executor<'c> for &'c DbPool {
                 let fut: Pin<Box<dyn Future<Output = Result<Vec<Either<PgQueryResult, PgRow>>, Error>> + Send + 'e>> =
                     Box::pin(async move {
                         let mut tx = pool.begin().await?;
-                        let res = (&mut *tx)
-                            .fetch_all(ExtractedQuery {
-                                sql,
-                                args: Some(args),
-                            })
-                            .await;
-                        match res {
-                            Ok(rows) => {
-                                tx.commit().await?;
-                                Ok(rows.into_iter().map(Either::Right).collect())
-                            }
-                            Err(err) => {
-                                let _ = tx.rollback().await;
-                                Err(err)
+                        // WAJIB pakai `fetch_many` (bukan `fetch_all`) agar `Either::Left(PgQueryResult)`
+                        // termasuk `rows_affected()` dari UPDATE/INSERT/DELETE tidak pernah terbuang!
+                        let mut stream = (&mut *tx).fetch_many(ExtractedQuery {
+                            sql,
+                            args: Some(args),
+                        });
+                        let mut collected = Vec::new();
+                        while let Some(step) = stream.next().await {
+                            match step {
+                                Ok(item) => collected.push(item),
+                                Err(err) => {
+                                    drop(stream);
+                                    let _ = tx.rollback().await;
+                                    return Err(err);
+                                }
                             }
                         }
+                        drop(stream);
+                        tx.commit().await?;
+                        Ok(collected)
                     });
                 Box::pin(FutureVecStream {
                     fut: Some(fut),

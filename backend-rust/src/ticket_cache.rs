@@ -249,6 +249,30 @@ pub fn ticket_is_toko_req_batal(
         .unwrap_or(false)
 }
 
+fn contains_pod_word(raw: Option<&str>) -> bool {
+    raw.map(|s| {
+        s.split(|c: char| !c.is_alphanumeric())
+            .any(|w| w.eq_ignore_ascii_case("pod"))
+    })
+    .unwrap_or(false)
+}
+
+/// Mengembalikan `true` jika Anak Toko melaporkan kendala POD (mis. "Tidak Bisa POD", "Kendala POD", dll.)
+/// dan belum diambil alih/divalidasi oleh AC/AM.
+pub fn ticket_is_toko_req_pod(
+    updated_by: Option<&str>,
+    grouping: Option<&str>,
+    kendala: Option<&str>,
+) -> bool {
+    if ticket_update_source(updated_by) != "TOKO" {
+        return false;
+    }
+    if ticket_is_toko_req_batal(updated_by, grouping, kendala) {
+        return false;
+    }
+    contains_pod_word(grouping) || contains_pod_word(kendala)
+}
+
 pub fn is_generic_pembatalan_grouping(raw: &str) -> bool {
     raw.trim().eq_ignore_ascii_case("pembatalan order")
 }
@@ -367,6 +391,10 @@ pub struct SpecialRequestSummary {
     pub other_ac_total: i64,
     pub total_pending: i64,
     pub total_all: i64,
+    /// Jumlah pesanan yang dilaporkan Anak Toko sebagai Pembatalan Order / kendala POD
+    /// (belum divalidasi AC/AM, TIDAK dihitung ke `total_pending` / "Menunggu Proses PIC").
+    pub toko_req_batal_count: i64,
+    pub toko_req_pod_count: i64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -606,6 +634,23 @@ pub fn compute_special_requests(
                     continue;
                 }
             }
+
+            // Hitung laporan Anak Toko untuk Pembatalan Order & POD secara terpisah
+            // (tidak masuk "Menunggu Proses PIC" sebelum divalidasi oleh AC/AM).
+            if ticket_is_toko_req_batal(
+                t.updated_by.as_deref(),
+                t.grouping.as_deref(),
+                t.kendala.as_deref(),
+            ) {
+                summary.toko_req_batal_count += 1;
+            } else if ticket_is_toko_req_pod(
+                t.updated_by.as_deref(),
+                t.grouping.as_deref(),
+                t.kendala.as_deref(),
+            ) {
+                summary.toko_req_pod_count += 1;
+            }
+
             let Some((kind, is_processed, ac_sub_category, clean_kendala)) =
                 classify_special_request(t, workflow_nodes)
             else {
@@ -3542,5 +3587,58 @@ mod tests {
         assert_eq!(req_items[0].id, 20);
         assert!(!req_items[0].is_yesterday);
         assert_eq!(req_items[0].sla.as_deref(), Some("7. > 12 Jam"));
+    }
+
+    #[test]
+    fn toko_req_batal_and_pod_counted_separately_from_menunggu_proses_pic() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
+        let mut t_batal = make_ticket(
+            101,
+            Some("ANA"),
+            Some("AC SATU"),
+            Some("T001"),
+            "S-TOKO-BATAL",
+            "Reg 1",
+            "JAKARTA",
+        );
+        t_batal.status = "Selesai".to_string();
+        t_batal.grouping = Some("Item Kosong".to_string());
+        t_batal.kendala = Some("[REQ BATAL TOKO] (Item Kosong) Stok habis".to_string());
+        t_batal.updated_by = Some("TOKO: T001 • BUDI".to_string());
+
+        let mut t_pod = make_ticket(
+            102,
+            Some("ANA"),
+            Some("AC SATU"),
+            Some("T001"),
+            "S-TOKO-POD",
+            "Reg 1",
+            "JAKARTA",
+        );
+        t_pod.status = "Selesai".to_string();
+        t_pod.grouping = Some("Tidak Bisa POD".to_string());
+        t_pod.kendala = Some("Titik koordinat meleset".to_string());
+        t_pod.updated_by = Some("TOKO: T001 • BUDI".to_string());
+
+        let mut t_normal = make_ticket(
+            103,
+            Some("ANA"),
+            Some("AC SATU"),
+            Some("T001"),
+            "S-TOKO-NORMAL",
+            "Reg 1",
+            "JAKARTA",
+        );
+        t_normal.status = "Selesai".to_string();
+        t_normal.grouping = Some("Kendala Driver / Armada".to_string());
+        t_normal.updated_by = Some("TOKO: T001 • BUDI".to_string());
+
+        let day = build_cached_day(today, vec![t_batal, t_pod, t_normal]);
+        let (summary, items) = compute_special_requests(&[(&day, false)], &[]);
+        assert_eq!(summary.toko_req_batal_count, 1);
+        assert_eq!(summary.toko_req_pod_count, 1);
+        assert_eq!(summary.total_pending, 0);
+        assert_eq!(summary.total_all, 0);
+        assert!(items.is_empty());
     }
 }
