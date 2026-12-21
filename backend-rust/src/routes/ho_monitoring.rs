@@ -35,8 +35,8 @@ use crate::{
     ticket_cache::{
         compute_group_detail, compute_monitoring_facets, compute_multi_day_ac_recap,
         compute_multi_day_pic_recap, compute_multi_day_store_recap, compute_multi_day_tickets_page,
-        compute_special_requests, infer_tempad_actor_kind, ticket_update_source,
-        SpecialRequestKind, TicketFilter,
+        compute_special_requests, compute_toko_pending_reports, infer_tempad_actor_kind,
+        ticket_update_source, SpecialRequestKind, TicketFilter, TokoReportKind,
     },
 };
 
@@ -1554,6 +1554,221 @@ pub async fn list_special_requests(
         "activePics": active_pics,
         "workflowNodes": workflow_nodes,
         "dropdowns": dropdowns,
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TokoPendingReportsQuery {
+    pub tanggal: Option<String>,
+    pub include_yesterday: Option<String>,
+    pub kind: Option<String>,
+    pub pic: Option<String>,
+    pub q: Option<String>,
+    pub fresh: Option<String>,
+}
+
+/// GET /api/toko-pending-reports — daftar laporan Anak Toko (Pembatalan Order & kendala POD)
+/// yang BELUM divalidasi oleh AC/AM, siap dikelompokkan per AC / Toko untuk konfirmasi WA.
+pub async fn list_toko_pending_reports(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Query(q): Query<TokoPendingReportsQuery>,
+) -> Result<Json<Value>, HoError> {
+    let _session = require_ho_session(&jar, &state.config.ho_auth_secret)?;
+    let tanggal = parse_date_or_today(q.tanggal.as_deref());
+    let yesterday = shift_date(tanggal, -1);
+    let include_yesterday = q.include_yesterday.as_deref() != Some("0");
+    let fresh = q.fresh.as_deref() == Some("1");
+
+    let today_day = state
+        .tickets
+        .get_day(&state.pool, tanggal, fresh)
+        .await
+        .map_err(|e| HoError::internal("memuat laporan anak toko hari ini", e))?;
+
+    let yesterday_day = if include_yesterday {
+        state
+            .tickets
+            .get_day(&state.pool, yesterday, fresh)
+            .await
+            .ok()
+    } else {
+        None
+    };
+
+    let (summary, all_items) = match yesterday_day.as_deref() {
+        Some(yday) => compute_toko_pending_reports(&[(&today_day, false), (yday, true)]),
+        None => compute_toko_pending_reports(&[(&today_day, false)]),
+    };
+
+    let kind_filter = q
+        .kind
+        .as_deref()
+        .map(|s| s.trim().to_uppercase())
+        .unwrap_or_else(|| "ALL".to_string());
+    let pic_filter = opt_filter(q.pic.as_deref());
+    let search_lower = q
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_lowercase());
+
+    let filtered: Vec<_> = all_items
+        .into_iter()
+        .filter(|item| {
+            match kind_filter.as_str() {
+                "BATAL" => {
+                    if item.report_kind != TokoReportKind::Batal {
+                        return false;
+                    }
+                }
+                "POD" => {
+                    if item.report_kind != TokoReportKind::Pod {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+
+            if let Some(ref pf) = pic_filter {
+                let item_pic = item.pic.as_deref().map(str::trim).unwrap_or("");
+                if pf == "Belum Dipetakan" {
+                    if !item_pic.is_empty() {
+                        return false;
+                    }
+                } else if !item_pic.eq_ignore_ascii_case(pf) {
+                    return false;
+                }
+            }
+
+            if let Some(ref needle) = search_lower {
+                let hit = item.shipment.to_lowercase().contains(needle)
+                    || item
+                        .kode_toko
+                        .as_deref()
+                        .map(|s| s.to_lowercase().contains(needle))
+                        .unwrap_or(false)
+                    || item
+                        .nama_toko
+                        .as_deref()
+                        .map(|s| s.to_lowercase().contains(needle))
+                        .unwrap_or(false)
+                    || item
+                        .cabang
+                        .as_deref()
+                        .map(|s| s.to_lowercase().contains(needle))
+                        .unwrap_or(false)
+                    || item
+                        .nama_konsumen
+                        .as_deref()
+                        .map(|s| s.to_lowercase().contains(needle))
+                        .unwrap_or(false)
+                    || item
+                        .nama_ac
+                        .as_deref()
+                        .map(|s| s.to_lowercase().contains(needle))
+                        .unwrap_or(false)
+                    || item
+                        .nama_am
+                        .as_deref()
+                        .map(|s| s.to_lowercase().contains(needle))
+                        .unwrap_or(false)
+                    || item
+                        .toko_sub_category
+                        .as_deref()
+                        .map(|s| s.to_lowercase().contains(needle))
+                        .unwrap_or(false)
+                    || item
+                        .nama_pejabat
+                        .as_deref()
+                        .map(|s| s.to_lowercase().contains(needle))
+                        .unwrap_or(false)
+                    || item.clean_kendala.to_lowercase().contains(needle);
+                if !hit {
+                    return false;
+                }
+            }
+
+            true
+        })
+        .collect();
+
+    let (active_pics, enriched_items) = {
+        let cache = state.cache.read().await;
+        let pics: Vec<String> = cache
+            .users
+            .iter()
+            .filter(|u| u.is_active)
+            .map(|u| u.nama.clone())
+            .collect();
+        let (ac_by_cab, ac_by_unique) = cache.build_phone_lookup("ac");
+        let (am_by_cab, am_by_unique) = cache.build_phone_lookup("am");
+
+        let out = filtered
+            .into_iter()
+            .map(|mut item| {
+                let kt_opt = item.kode_toko.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                if let Some(kt) = kt_opt {
+                    if let Some(st) = cache.get_store(kt) {
+                        if item.cabang.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                            item.cabang = st.cabang.clone();
+                        }
+                        if item.nama_ac.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                            item.nama_ac = st.nama_ac.clone();
+                        }
+                        if item.nama_am.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                            item.nama_am = st.nama_am.clone();
+                        }
+                        item.no_toko = st.no_toko.clone();
+                    }
+                }
+                if let Some(ac_name) = item
+                    .nama_ac
+                    .as_deref()
+                    .map(normalize_entity_key)
+                    .filter(|s| !s.is_empty())
+                {
+                    let cab_key = normalize_override_cabang_key(item.cabang.as_deref());
+                    if let Some(found_phone) = ac_by_cab
+                        .get(&(cab_key, ac_name.clone()))
+                        .or_else(|| ac_by_cab.get(&(String::new(), ac_name.clone())))
+                        .or_else(|| ac_by_unique.get(&ac_name).and_then(|v| v.as_ref()))
+                    {
+                        item.no_ac = Some(found_phone.clone());
+                    }
+                }
+                if let Some(am_name) = item
+                    .nama_am
+                    .as_deref()
+                    .map(normalize_entity_key)
+                    .filter(|s| !s.is_empty())
+                {
+                    let cab_key = normalize_override_cabang_key(item.cabang.as_deref());
+                    if let Some(found_phone) = am_by_cab
+                        .get(&(cab_key, am_name.clone()))
+                        .or_else(|| am_by_cab.get(&(String::new(), am_name.clone())))
+                        .or_else(|| am_by_unique.get(&am_name).and_then(|v| v.as_ref()))
+                    {
+                        item.no_am = Some(found_phone.clone());
+                    }
+                }
+                item
+            })
+            .collect::<Vec<_>>();
+
+        (pics, out)
+    };
+
+    Ok(Json(json!({
+        "ok": true,
+        "tanggal": tanggal.format("%Y-%m-%d").to_string(),
+        "yesterdayTanggal": yesterday.format("%Y-%m-%d").to_string(),
+        "includeYesterday": include_yesterday,
+        "summary": summary,
+        "items": enriched_items,
+        "activePics": active_pics,
     })))
 }
 

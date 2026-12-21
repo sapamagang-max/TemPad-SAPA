@@ -742,6 +742,201 @@ pub fn compute_special_requests(
     (summary, dto_list)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum TokoReportKind {
+    Batal,
+    Pod,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TokoPendingReportSummary {
+    pub batal_count: i64,
+    pub pod_count: i64,
+    pub total_count: i64,
+    pub unique_ac_count: i64,
+    pub unique_toko_count: i64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct TokoPendingReportItemDto {
+    pub id: i64,
+    pub tanggal: String,
+    pub is_yesterday: bool,
+    pub jam: String,
+    pub tipe: String,
+    pub shipment: String,
+    pub kode_toko: Option<String>,
+    pub nama_toko: Option<String>,
+    pub cabang: Option<String>,
+    pub nama_konsumen: Option<String>,
+    pub status_order_pusat: Option<String>,
+    pub sla: Option<String>,
+    pub nama_ac: Option<String>,
+    pub no_ac: Option<String>,
+    pub nama_am: Option<String>,
+    pub no_am: Option<String>,
+    pub no_toko: Option<String>,
+    pub pic: Option<String>,
+    pub status: String,
+    pub grouping: Option<String>,
+    pub kendala: Option<String>,
+    pub clean_kendala: String,
+    pub toko_sub_category: Option<String>,
+    pub nama_pejabat: Option<String>,
+    pub kondisi_motor: Option<String>,
+    pub jumlah_personil: Option<i32>,
+    pub updated_by: Option<String>,
+    pub updated_at: String,
+    pub report_kind: TokoReportKind,
+}
+
+fn classify_toko_pending_report(
+    t: &SnapshotTicketRow,
+) -> Option<(TokoReportKind, Option<String>, String)> {
+    let kind = if ticket_is_toko_req_batal(
+        t.updated_by.as_deref(),
+        t.grouping.as_deref(),
+        t.kendala.as_deref(),
+    ) {
+        TokoReportKind::Batal
+    } else if ticket_is_toko_req_pod(
+        t.updated_by.as_deref(),
+        t.grouping.as_deref(),
+        t.kendala.as_deref(),
+    ) {
+        TokoReportKind::Pod
+    } else {
+        return None;
+    };
+
+    let raw_kendala = t.kendala.as_deref().map(str::trim).unwrap_or("");
+    let upper = raw_kendala.to_uppercase();
+    let mut after = raw_kendala;
+    for tag in ["[REQ BATAL TOKO]", "[REQ BATAL]"] {
+        if upper.starts_with(tag) {
+            after = raw_kendala[tag.len()..].trim();
+            break;
+        }
+    }
+    let (paren_sub, clean_kendala) = split_sub_category_and_desc(after);
+    let sub_cat = paren_sub
+        .filter(|s| !is_generic_pembatalan_grouping(s))
+        .or_else(|| resolve_effective_grouping(t.grouping.as_deref(), t.kendala.as_deref()));
+
+    Some((kind, sub_cat, clean_kendala))
+}
+
+/// Mengumpulkan daftar laporan Anak Toko ("Pembatalan Order" & kendala "POD") yang BELUM divalidasi oleh AC/AM.
+/// Begitu AC/AM memvalidasi dengan Bukti/Otorisasi, `updated_by` berubah ke `AC:` / `AM:` sehingga otomatis pindah ke Pengajuan AC/AM.
+pub fn compute_toko_pending_reports(
+    days: &[(&CachedDay, bool)],
+) -> (TokoPendingReportSummary, Vec<TokoPendingReportItemDto>) {
+    let mut summary = TokoPendingReportSummary::default();
+    let mut items: Vec<(DateTime<Utc>, TokoPendingReportItemDto)> = Vec::new();
+    let mut ac_keys: HashSet<String> = HashSet::new();
+    let mut toko_keys: HashSet<String> = HashSet::new();
+
+    let mut sorted_days: Vec<(&CachedDay, bool)> = days.to_vec();
+    sorted_days.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.tanggal.cmp(&a.0.tanggal)));
+    let multi_day = sorted_days.len() > 1;
+    let mut seen_shipments: HashSet<String> = HashSet::new();
+
+    for &(day, is_yesterday) in &sorted_days {
+        for t in &day.tickets {
+            if multi_day {
+                let ship_key = t.shipment.trim().to_uppercase();
+                if !ship_key.is_empty() && !seen_shipments.insert(ship_key) {
+                    continue;
+                }
+            }
+            let Some((kind, toko_sub_category, clean_kendala)) = classify_toko_pending_report(t)
+            else {
+                continue;
+            };
+
+            match kind {
+                TokoReportKind::Batal => summary.batal_count += 1,
+                TokoReportKind::Pod => summary.pod_count += 1,
+            }
+            summary.total_count += 1;
+
+            let ac_key = t
+                .nama_ac
+                .as_deref()
+                .map(|s| s.trim().to_uppercase())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "TANPA_AC".to_string());
+            ac_keys.insert(ac_key);
+
+            let toko_key = t
+                .kode_toko
+                .as_deref()
+                .map(|s| s.trim().to_uppercase())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    t.nama_toko
+                        .as_deref()
+                        .map(|s| s.trim().to_uppercase())
+                        .unwrap_or_else(|| format!("ROW_{}", t.id))
+                });
+            toko_keys.insert(toko_key);
+
+            let effective_grouping =
+                resolve_effective_grouping(t.grouping.as_deref(), t.kendala.as_deref())
+                    .or_else(|| toko_sub_category.clone());
+
+            items.push((
+                t.updated_at,
+                TokoPendingReportItemDto {
+                    id: t.id,
+                    tanggal: t.tanggal.format("%Y-%m-%d").to_string(),
+                    is_yesterday,
+                    jam: t.last_jam.clone().unwrap_or_else(|| t.jam.clone()),
+                    tipe: t.tipe.clone(),
+                    shipment: t.shipment.clone(),
+                    kode_toko: t.kode_toko.clone(),
+                    nama_toko: t.nama_toko.clone(),
+                    cabang: t.cabang.clone(),
+                    nama_konsumen: t.nama_konsumen.clone(),
+                    status_order_pusat: t.status_order_pusat.clone(),
+                    sla: t.sla.clone(),
+                    nama_ac: t.nama_ac.clone(),
+                    no_ac: t.no_ac.clone(),
+                    nama_am: t.nama_am.clone(),
+                    no_am: t.no_am.clone(),
+                    no_toko: None,
+                    pic: t.pic.clone(),
+                    status: t.status.clone(),
+                    grouping: effective_grouping,
+                    kendala: t.kendala.clone(),
+                    clean_kendala,
+                    toko_sub_category,
+                    nama_pejabat: t.nama_pejabat.clone(),
+                    kondisi_motor: t.kondisi_motor.clone(),
+                    jumlah_personil: t.jumlah_personil,
+                    updated_by: t.updated_by.clone(),
+                    updated_at: t.updated_at.to_rfc3339(),
+                    report_kind: kind,
+                },
+            ));
+        }
+    }
+
+    summary.unique_ac_count = ac_keys.len() as i64;
+    summary.unique_toko_count = toko_keys.len() as i64;
+
+    items.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.tanggal.cmp(&a.1.tanggal))
+            .then_with(|| b.1.id.cmp(&a.1.id))
+    });
+
+    let dto_list = items.into_iter().map(|(_, dto)| dto).collect();
+    (summary, dto_list)
+}
+
 fn compute_latest_pull_jam(tickets: &[SnapshotTicketRow]) -> Option<String> {
     let mut best: Option<(String, String)> = None;
     for t in tickets {
@@ -3640,5 +3835,19 @@ mod tests {
         assert_eq!(summary.total_pending, 0);
         assert_eq!(summary.total_all, 0);
         assert!(items.is_empty());
+
+        let (toko_summary, toko_items) = compute_toko_pending_reports(&[(&day, false)]);
+        assert_eq!(toko_summary.batal_count, 1);
+        assert_eq!(toko_summary.pod_count, 1);
+        assert_eq!(toko_summary.total_count, 2);
+        assert_eq!(toko_summary.unique_ac_count, 1);
+        assert_eq!(toko_summary.unique_toko_count, 1);
+        assert_eq!(toko_items.len(), 2);
+        let batal_item = toko_items
+            .iter()
+            .find(|i| i.report_kind == TokoReportKind::Batal)
+            .unwrap();
+        assert_eq!(batal_item.toko_sub_category.as_deref(), Some("Item Kosong"));
+        assert_eq!(batal_item.clean_kendala, "Stok habis");
     }
 }

@@ -208,6 +208,11 @@ pub fn ho_router(state: AppState) -> Router {
             "/pengajuan/workflow-nodes",
             get(ho_monitoring::list_workflow_nodes),
         )
+        // Menu Khusus Laporan Anak Toko (Belum Validasi AC/AM)
+        .route(
+            "/toko-pending-reports",
+            get(ho_monitoring::list_toko_pending_reports),
+        )
         // Menu Khusus Fokus Toko / AC (dari Notifikasi Live)
         .route("/monitoring/focus", get(ho_monitoring::focus_detail))
         // Cek Cepat Respon Anak Toko & AC/AM
