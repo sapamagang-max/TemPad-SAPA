@@ -78,6 +78,27 @@ impl HoError {
     pub fn internal(context: &str, err: impl std::fmt::Display) -> Self {
         let raw = err.to_string();
         let lower = raw.to_lowercase();
+        let is_transient_pool = lower.contains("pool timed out")
+            || lower.contains("too many clients")
+            || lower.contains("remaining connection slots")
+            || lower.contains("connection closed")
+            || lower.contains("connection reset")
+            || lower.contains("broken pipe")
+            || lower.contains("connection refused");
+
+        tracing::error!(context = context, error = %raw, "HO API internal error");
+
+        if is_transient_pool {
+            return Self {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                error: FriendlyError::new(
+                    "Koneksi Database Sedang Padat",
+                    "Server database sedang sibuk atau koneksi sementara padat sehingga permintaan tertunda.",
+                    "Tunggu 3–5 detik lalu klik tombol Muat Ulang / coba kembali.",
+                ),
+            };
+        }
+
         let (title, reason, action) = if lower.contains("duplicate key")
             || lower.contains("unique constraint")
             || lower.contains("23505")
@@ -158,9 +179,25 @@ impl TempadError {
     }
 
     pub fn internal(msg: impl Into<String>) -> Self {
+        let raw = msg.into();
+        let lower = raw.to_lowercase();
+        tracing::error!(error = %raw, "TemPad API internal error");
+        if lower.contains("pool timed out")
+            || lower.contains("too many clients")
+            || lower.contains("remaining connection slots")
+            || lower.contains("connection closed")
+            || lower.contains("connection reset")
+            || lower.contains("broken pipe")
+            || lower.contains("connection refused")
+        {
+            return Self {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                message: "Koneksi database sedang padat sementara. Tunggu beberapa detik lalu ketuk tombol Muat Ulang.".to_string(),
+            };
+        }
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: msg.into(),
+            message: raw,
         }
     }
 }
@@ -175,5 +212,21 @@ impl IntoResponse for TempadError {
             })),
         )
             .into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pool_timeout_maps_to_503_friendly_message() {
+        let te = TempadError::internal("pool timed out while waiting for an open connection");
+        assert_eq!(te.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!te.message.contains("pool timed out"));
+
+        let he = HoError::internal("memuat data", "pool timed out while waiting for an open connection");
+        assert_eq!(he.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!he.error.reason.contains("pool timed out"));
     }
 }

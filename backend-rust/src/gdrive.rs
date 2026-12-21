@@ -1184,6 +1184,17 @@ impl ProofAuthRow {
 
 /// Membuat tabel `public.ticket_proof_authorizations` secara idempoten saat startup/saat dibutuhkan.
 pub async fn ensure_proof_table(pool: &DbPool) -> Result<(), String> {
+    // Fast-path tanpa DDL lock bila tabel sudah ada
+    let exists: bool = sqlx::query_scalar(
+        "SELECT to_regclass('public.ticket_proof_authorizations') IS NOT NULL",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap_or(false);
+    if exists {
+        return Ok(());
+    }
+
     let ddl = r#"
         CREATE TABLE IF NOT EXISTS public.ticket_proof_authorizations (
           id BIGSERIAL PRIMARY KEY,

@@ -13,12 +13,12 @@ use sqlx::FromRow;
 use tokio::sync::{broadcast, Mutex, RwLock};
 
 use crate::{
-    cache::MasterCacheData,
+    cache::{normalize_override_cabang_key, MasterCacheData},
     db::DbPool,
     models::{
-        get_sla_priority_score, is_sampai_tujuan, is_ticket_done, normalize_jam_sort_key,
-        shift_date, today_date_wib, MonitoringTicketDto, PicRecapItem, SnapshotTicketRow,
-        WorkflowNodeRow, SLA_OPTIONS,
+        get_sla_priority_score, is_sampai_tujuan, is_ticket_done, normalize_entity_key,
+        normalize_jam_sort_key, shift_date, today_date_wib, MonitoringTicketDto, PicRecapItem,
+        SnapshotTicketRow, WorkflowNodeRow, SLA_OPTIONS,
     },
 };
 
@@ -811,6 +811,19 @@ pub struct TempadActivityInput {
     pub updated_at: DateTime<Utc>,
 }
 
+fn is_transient_db_error(err: &str) -> bool {
+    let lower = err.to_lowercase();
+    lower.contains("pool timed out")
+        || lower.contains("connection closed")
+        || lower.contains("connection reset")
+        || lower.contains("broken pipe")
+        || lower.contains("timed out")
+        || lower.contains("too many clients")
+        || lower.contains("remaining connection slots")
+        || lower.contains("server closed the connection")
+        || lower.contains("unexpected eof")
+}
+
 impl TicketDayCache {
     #[allow(dead_code)]
     pub fn new() -> Self {
@@ -1202,6 +1215,8 @@ impl TicketDayCache {
 
     /// Tarik penuh 1 hari dari DB lalu perbarui RAM cache (+ disk snapshot bila historis).
     /// HARUS dipanggil saat memegang per-date singleflight lock.
+    /// Dilengkapi batas waktu per percobaan, 1x retry otomatis pada error koneksi/pool sementara,
+    /// dan fallback ke disk snapshot (Railway Volume) bila DB sedang padat sementara.
     async fn reload_day_from_db_locked(
         &self,
         pool: &DbPool,
@@ -1209,7 +1224,62 @@ impl TicketDayCache {
     ) -> Result<Arc<CachedDay>, String> {
         let today = today_date_wib();
         let is_historical = tanggal < today - chrono::Duration::days(1);
-        let rows = fetch_day_rows(pool, tanggal).await?;
+
+        let mut last_err: Option<String> = None;
+        let mut fetched_rows: Option<Vec<SnapshotTicketRow>> = None;
+
+        for attempt in 1..=2 {
+            let attempt_res = match tokio::time::timeout(
+                Duration::from_secs(25),
+                fetch_day_rows(pool, tanggal),
+            )
+            .await
+            {
+                Ok(Ok(rows)) => Ok(rows),
+                Ok(Err(e)) => Err(e),
+                Err(_) => Err("pool timed out while waiting for an open connection".to_string()),
+            };
+
+            match attempt_res {
+                Ok(rows) => {
+                    fetched_rows = Some(rows);
+                    break;
+                }
+                Err(err) => {
+                    let retryable = attempt == 1 && is_transient_db_error(&err);
+                    tracing::warn!(
+                        tanggal = %tanggal,
+                        attempt,
+                        retryable,
+                        error = %err,
+                        "Gagal memuat TicketDayCache dari DB"
+                    );
+                    last_err = Some(err);
+                    if retryable {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let rows = match fetched_rows {
+            Some(r) => r,
+            None => {
+                if let Some(disk_rows) = self.read_disk_snapshot(tanggal).await {
+                    tracing::warn!(
+                        tanggal = %tanggal,
+                        rows = disk_rows.len(),
+                        "Memulihkan TicketDayCache dari disk snapshot karena koneksi DB sementara padat"
+                    );
+                    disk_rows
+                } else {
+                    return Err(last_err.unwrap_or_else(|| "Gagal memuat data tiket dari DB".to_string()));
+                }
+            }
+        };
+
         self.full_fetches.fetch_add(1, Ordering::Relaxed);
         if is_historical && !rows.is_empty() {
             self.write_disk_snapshot_bg(tanggal, rows.clone());
@@ -1254,6 +1324,36 @@ impl TicketDayCache {
         for &d in dates {
             let day = self.get_day(pool, d, force_refresh).await?;
             out.push(day);
+        }
+        Ok(out)
+    }
+
+    /// Varian tahan-gangguan untuk portal lapangan (TemPad-SAPA): jika tanggal utama (hari ini)
+    /// berhasil dimuat namun tanggal tambahan (kemarin) mengalami timeout koneksi sementara,
+    /// tetap kembalikan hari yang berhasil alih-alih menggagalkan seluruh halaman.
+    pub async fn get_days_resilient(
+        &self,
+        pool: &DbPool,
+        dates: &[NaiveDate],
+        force_refresh: bool,
+    ) -> Result<Vec<Arc<CachedDay>>, String> {
+        let mut out = Vec::with_capacity(dates.len());
+        let mut first_err: Option<String> = None;
+        for &d in dates {
+            match self.get_day(pool, d, force_refresh).await {
+                Ok(day) => out.push(day),
+                Err(err) => {
+                    tracing::warn!(tanggal = %d, error = %err, "Gagal memuat 1 tanggal di get_days_resilient");
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+        if out.is_empty() {
+            if let Some(err) = first_err {
+                return Err(err);
+            }
         }
         Ok(out)
     }
@@ -1570,12 +1670,13 @@ impl TicketDayCache {
         if scope != "ac" && scope != "am" {
             return 0;
         }
-        let cab_clean = cabang.map(str::trim).filter(|s| !s.is_empty() && *s != "-");
-        let ac_clean = nama_ac.map(str::trim).filter(|s| !s.is_empty());
-        let am_clean = nama_am.map(str::trim).filter(|s| !s.is_empty());
-        let kt_clean = kode_toko.map(str::trim).filter(|s| !s.is_empty());
+        let cab_key = normalize_override_cabang_key(cabang);
+        let ac_key = nama_ac.map(normalize_entity_key).filter(|s| !s.is_empty());
+        let am_key = nama_am.map(normalize_entity_key).filter(|s| !s.is_empty());
+        let kt_key = kode_toko.map(normalize_entity_key).filter(|s| !s.is_empty());
         let today = today_date_wib();
         let phone_opt = phone.map(str::to_string);
+        let now_utc = Utc::now();
 
         let mut total_updated = 0usize;
         let mut disk_writes: Vec<(NaiveDate, Vec<SnapshotTicketRow>)> = Vec::new();
@@ -1583,6 +1684,53 @@ impl TicketDayCache {
 
         {
             let mut g = self.inner.write().await;
+            let target_name_key = if scope == "ac" {
+                ac_key.as_deref()
+            } else {
+                am_key.as_deref()
+            };
+
+            let allow_relaxed_cabang = if !cab_key.is_empty() {
+                if let Some(tkey) = target_name_key {
+                    let exact_hit = g.days.values().any(|day| {
+                        day.tickets.iter().any(|t| {
+                            let tn = if scope == "ac" {
+                                t.nama_ac.as_deref()
+                            } else {
+                                t.nama_am.as_deref()
+                            };
+                            tn.map(normalize_entity_key).as_deref() == Some(tkey)
+                                && normalize_override_cabang_key(t.cabang.as_deref()) == cab_key
+                        })
+                    });
+                    if exact_hit {
+                        false
+                    } else {
+                        let mut distinct_cabs = HashSet::new();
+                        for day in g.days.values() {
+                            for t in &day.tickets {
+                                let tn = if scope == "ac" {
+                                    t.nama_ac.as_deref()
+                                } else {
+                                    t.nama_am.as_deref()
+                                };
+                                if tn.map(normalize_entity_key).as_deref() == Some(tkey) {
+                                    let tc = normalize_override_cabang_key(t.cabang.as_deref());
+                                    if !tc.is_empty() {
+                                        distinct_cabs.insert(tc);
+                                    }
+                                }
+                            }
+                        }
+                        distinct_cabs.len() <= 1
+                    }
+                } else {
+                    false
+                }
+            } else {
+                true
+            };
+
             let keys: Vec<NaiveDate> = g.days.keys().copied().collect();
             for tanggal in keys {
                 let Some(cur) = g.days.get(&tanggal).cloned() else {
@@ -1591,62 +1739,33 @@ impl TicketDayCache {
                 let mut rows = cur.tickets.clone();
                 let mut changed = false;
                 for t in &mut rows {
-                    let cab_ok = cab_clean
-                        .map(|c| {
-                            t.cabang
-                                .as_deref()
-                                .map(|tc| tc.trim().eq_ignore_ascii_case(c))
-                                .unwrap_or(false)
-                        })
-                        .unwrap_or(true);
+                    let tc_key = normalize_override_cabang_key(t.cabang.as_deref());
+                    let cab_ok = cab_key.is_empty() || tc_key == cab_key || allow_relaxed_cabang;
+                    let tk_key = t.kode_toko.as_deref().map(normalize_entity_key);
+                    let kt_match = kt_key.is_some() && tk_key.as_deref() == kt_key.as_deref();
+
                     let matched = if scope == "ac" {
-                        if let Some(ac) = ac_clean {
+                        if let Some(ref ac) = ac_key {
                             let ac_match = t
                                 .nama_ac
                                 .as_deref()
-                                .map(|ta| ta.trim().eq_ignore_ascii_case(ac))
-                                .unwrap_or(false);
-                            (ac_match && cab_ok)
-                                || (!ac_match
-                                    && kt_clean
-                                        .and_then(|k| {
-                                            t.kode_toko
-                                                .as_deref()
-                                                .map(|tk| tk.trim().eq_ignore_ascii_case(k))
-                                        })
-                                        .unwrap_or(false))
+                                .map(normalize_entity_key)
+                                .as_deref()
+                                == Some(ac.as_str());
+                            (ac_match && cab_ok) || (!ac_match && kt_match)
                         } else {
-                            kt_clean
-                                .and_then(|k| {
-                                    t.kode_toko
-                                        .as_deref()
-                                        .map(|tk| tk.trim().eq_ignore_ascii_case(k))
-                                })
-                                .unwrap_or(false)
+                            kt_match
                         }
-                    } else if let Some(am) = am_clean {
+                    } else if let Some(ref am) = am_key {
                         let am_match = t
                             .nama_am
                             .as_deref()
-                            .map(|tm| tm.trim().eq_ignore_ascii_case(am))
-                            .unwrap_or(false);
-                        (am_match && cab_ok)
-                            || (!am_match
-                                && kt_clean
-                                    .and_then(|k| {
-                                        t.kode_toko
-                                            .as_deref()
-                                            .map(|tk| tk.trim().eq_ignore_ascii_case(k))
-                                    })
-                                    .unwrap_or(false))
+                            .map(normalize_entity_key)
+                            .as_deref()
+                            == Some(am.as_str());
+                        (am_match && cab_ok) || (!am_match && kt_match)
                     } else {
-                        kt_clean
-                            .and_then(|k| {
-                                t.kode_toko
-                                    .as_deref()
-                                    .map(|tk| tk.trim().eq_ignore_ascii_case(k))
-                            })
-                            .unwrap_or(false)
+                        kt_match
                     };
 
                     if matched {
@@ -1655,6 +1774,7 @@ impl TicketDayCache {
                         } else {
                             t.no_am = phone_opt.clone();
                         }
+                        t.updated_at = now_utc;
                         changed = true;
                         total_updated += 1;
                     }
@@ -1664,13 +1784,14 @@ impl TicketDayCache {
                     if tanggal < today - chrono::Duration::days(1) {
                         disk_writes.push((tanggal, rows.clone()));
                     }
+                    let next_max_upd = compute_max_updated_at(&rows).or(cur.max_updated_at);
                     g.days.insert(
                         tanggal,
                         Arc::new(CachedDay {
                             tanggal,
                             tickets: rows,
                             latest_pull_jam: cur.latest_pull_jam.clone(),
-                            max_updated_at: cur.max_updated_at,
+                            max_updated_at: next_max_upd,
                             max_id: cur.max_id,
                             total_jam_hits: cur.total_jam_hits,
                             loaded_at: Instant::now(),
@@ -2971,6 +3092,19 @@ pub fn compute_group_detail(
         };
         let done = is_ticket_done(&t.status);
 
+        let eff_cab = live
+            .and_then(|s| s.cabang.as_deref())
+            .or(t.cabang.as_deref());
+        let eff_ac = live
+            .and_then(|s| s.nama_ac.clone())
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| t.nama_ac.clone());
+        let eff_am = live
+            .and_then(|s| s.nama_am.clone())
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| t.nama_am.clone());
+        let code_opt = if code != "-" { Some(code.as_str()) } else { None };
+
         let group = grouped_stores.entry(code.clone()).or_insert_with(|| StoreGroupDetail {
             kode_toko: code.clone(),
             nama_toko: t
@@ -2980,18 +3114,14 @@ pub fn compute_group_detail(
                 .filter(|s| !s.is_empty())
                 .unwrap_or("-")
                 .to_string(),
-            no_toko: live.and_then(|s| s.no_toko.clone()),
-            nama_ac: live
-                .and_then(|s| s.nama_ac.clone())
-                .or_else(|| t.nama_ac.clone()),
-            no_ac: live
-                .and_then(|s| s.no_ac.clone())
+            no_toko: master.resolve_contact_phone("toko", eff_cab, None, code_opt),
+            nama_ac: eff_ac.clone(),
+            no_ac: master
+                .resolve_contact_phone("ac", eff_cab, eff_ac.as_deref(), code_opt)
                 .or_else(|| t.no_ac.clone()),
-            nama_am: live
-                .and_then(|s| s.nama_am.clone())
-                .or_else(|| t.nama_am.clone()),
-            no_am: live
-                .and_then(|s| s.no_am.clone())
+            nama_am: eff_am.clone(),
+            no_am: master
+                .resolve_contact_phone("am", eff_cab, eff_am.as_deref(), code_opt)
                 .or_else(|| t.no_am.clone()),
             total_shipment: 0,
             pending_shipment: 0,

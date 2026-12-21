@@ -18,10 +18,11 @@ use crate::{
         build_tempad_cookie, build_tempad_logout_cookie, create_tempad_token, get_tempad_session,
         require_tempad_session, TempadSession,
     },
+    cache::{normalize_override_cabang_key, MasterCacheData},
     error::TempadError,
     models::{
         clean_opt_str, current_hour_wib, get_sla_priority_score, is_sampai_tujuan, is_ticket_done,
-        parse_date_or_today, parse_jam_to_minutes, shift_date,
+        normalize_entity_key, parse_date_or_today, parse_jam_to_minutes, shift_date,
         today_string_wib, MasterTokoRow, SnapshotTicketRow, DEFAULT_PEMBATALAN_CATEGORIES,
         DEFAULT_REQ_BATAL_CATEGORIES,
     },
@@ -1230,66 +1231,110 @@ pub struct TempadTicketsQuery {
     #[serde(rename = "showSampaiTujuan")]
     pub show_sampai_tujuan: Option<String>,
     pub kode_toko: Option<String>,
+    pub fresh: Option<String>,
 }
 
-fn matches_tempad_scope(
-    r: &SnapshotTicketRow,
+/// Helper tunggal untuk mencocokkan kepemilikan & visibilitas tiket dengan sesi TemPad-SAPA.
+/// Mengutamakan data live `master_toko` (sama seperti MONITORING-SAPA-Evo) serta menormalisasi spasi
+/// agar mutasi AC/AM atau beda ejaan/spasi cabang tidak membuat pesanan hilang di TemPad-SAPA.
+fn ticket_matches_session(
+    r_kode_toko: Option<&str>,
+    r_cabang: Option<&str>,
+    r_nama_ac: Option<&str>,
+    r_nama_am: Option<&str>,
     session: &TempadSession,
+    master: &MasterCacheData,
     filter_kode_toko: Option<&str>,
 ) -> bool {
+    let kt_key = r_kode_toko
+        .map(normalize_entity_key)
+        .filter(|s| !s.is_empty());
+    let live_store = kt_key.as_deref().and_then(|k| master.get_store(k));
+
+    let kt_filter_ok = match filter_kode_toko {
+        Some(kt) => kt_key.as_deref() == Some(normalize_entity_key(kt).as_str()),
+        None => true,
+    };
+    if !kt_filter_ok {
+        return false;
+    }
+
     match session {
-        TempadSession::Toko { kode_toko, .. } => r
-            .kode_toko
-            .as_deref()
-            .map(|k| k.trim().eq_ignore_ascii_case(kode_toko.trim()))
-            .unwrap_or(false),
+        TempadSession::Toko { kode_toko, .. } => {
+            kt_key.as_deref() == Some(normalize_entity_key(kode_toko).as_str())
+        }
         TempadSession::Ac {
             cabang,
             supervisor_name,
         } => {
-            let cab_ok = cabang == "-"
-                || r.cabang
-                    .as_deref()
-                    .map(|c| c.trim().eq_ignore_ascii_case(cabang.trim()))
-                    .unwrap_or(false);
-            let ac_ok = r
-                .nama_ac
-                .as_deref()
-                .map(|n| n.trim().eq_ignore_ascii_case(supervisor_name.trim()))
-                .unwrap_or(false);
-            let kt_ok = match filter_kode_toko {
-                Some(kt) => r
-                    .kode_toko
-                    .as_deref()
-                    .map(|k| k.trim().eq_ignore_ascii_case(kt))
-                    .unwrap_or(false),
-                None => true,
-            };
-            cab_ok && ac_ok && kt_ok
+            let eff_ac = live_store
+                .and_then(|s| s.nama_ac.as_deref())
+                .map(normalize_entity_key)
+                .filter(|s| !s.is_empty())
+                .or_else(|| r_nama_ac.map(normalize_entity_key).filter(|s| !s.is_empty()));
+            if eff_ac.as_deref() != Some(normalize_entity_key(supervisor_name).as_str()) {
+                return false;
+            }
+            let sess_cab = normalize_override_cabang_key(Some(cabang));
+            if sess_cab.is_empty() {
+                return true;
+            }
+            let live_cab = live_store
+                .map(|s| normalize_override_cabang_key(s.cabang.as_deref()))
+                .unwrap_or_default();
+            let row_cab = normalize_override_cabang_key(r_cabang);
+            if !live_cab.is_empty() {
+                live_cab == sess_cab || row_cab == sess_cab
+            } else if !row_cab.is_empty() {
+                row_cab == sess_cab
+            } else {
+                true
+            }
         }
         TempadSession::Am {
             cabang,
             supervisor_name,
         } => {
-            let cab_ok = cabang == "-"
-                || r.cabang
-                    .as_deref()
-                    .map(|c| c.trim().eq_ignore_ascii_case(cabang.trim()))
-                    .unwrap_or(false);
-            let am_ok = r
-                .nama_am
-                .as_deref()
-                .map(|n| n.trim().eq_ignore_ascii_case(supervisor_name.trim()))
-                .unwrap_or(false);
-            let kt_ok = match filter_kode_toko {
-                Some(kt) => r
-                    .kode_toko
-                    .as_deref()
-                    .map(|k| k.trim().eq_ignore_ascii_case(kt))
-                    .unwrap_or(false),
-                None => true,
-            };
-            cab_ok && am_ok && kt_ok
+            let eff_am = live_store
+                .and_then(|s| s.nama_am.as_deref())
+                .map(normalize_entity_key)
+                .filter(|s| !s.is_empty())
+                .or_else(|| r_nama_am.map(normalize_entity_key).filter(|s| !s.is_empty()));
+            if eff_am.as_deref() != Some(normalize_entity_key(supervisor_name).as_str()) {
+                return false;
+            }
+            let sess_cab = normalize_override_cabang_key(Some(cabang));
+            if sess_cab.is_empty() {
+                return true;
+            }
+            let live_cab = live_store
+                .map(|s| normalize_override_cabang_key(s.cabang.as_deref()))
+                .unwrap_or_default();
+            let row_cab = normalize_override_cabang_key(r_cabang);
+            if !live_cab.is_empty() {
+                live_cab == sess_cab || row_cab == sess_cab
+            } else if !row_cab.is_empty() {
+                row_cab == sess_cab
+            } else {
+                true
+            }
+        }
+    }
+}
+
+fn enrich_snapshot_from_master(row: &mut SnapshotTicketRow, master: &MasterCacheData) {
+    let Some(code) = row.kode_toko.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    if let Some(st) = master.get_store(code) {
+        if st.cabang.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+            row.cabang = st.cabang.clone();
+        }
+        if st.nama_ac.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+            row.nama_ac = st.nama_ac.clone();
+        }
+        if st.nama_am.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+            row.nama_am = st.nama_am.clone();
         }
     }
 }
@@ -1299,10 +1344,11 @@ async fn fetch_scoped_snapshot_tickets(
     session: &TempadSession,
     dates: &[NaiveDate],
     filter_kode_toko: Option<&str>,
+    force_refresh: bool,
 ) -> Result<Vec<SnapshotTicketRow>, TempadError> {
     let mut days = state
         .tickets
-        .get_days(&state.pool, dates, false)
+        .get_days_resilient(&state.pool, dates, force_refresh)
         .await
         .map_err(TempadError::internal)?;
 
@@ -1311,17 +1357,28 @@ async fn fetch_scoped_snapshot_tickets(
     let multi_day = days.len() > 1;
     let mut seen_shipments: HashSet<String> = HashSet::new();
 
+    let master = state.cache.read().await;
     let mut out = Vec::new();
     for day in &days {
         for r in &day.tickets {
-            if matches_tempad_scope(r, session, filter_kode_toko) {
+            if ticket_matches_session(
+                r.kode_toko.as_deref(),
+                r.cabang.as_deref(),
+                r.nama_ac.as_deref(),
+                r.nama_am.as_deref(),
+                session,
+                &master,
+                filter_kode_toko,
+            ) {
                 if multi_day {
                     let ship_key = r.shipment.trim().to_uppercase();
                     if !ship_key.is_empty() && !seen_shipments.insert(ship_key) {
                         continue;
                     }
                 }
-                out.push(r.clone());
+                let mut cloned = r.clone();
+                enrich_snapshot_from_master(&mut cloned, &master);
+                out.push(cloned);
             }
         }
     }
@@ -1330,43 +1387,95 @@ async fn fetch_scoped_snapshot_tickets(
 
 async fn fetch_scoped_latest_date(state: &AppState, session: &TempadSession) -> Option<String> {
     let date_opt: Option<NaiveDate> = match session {
-        TempadSession::Toko { kode_toko, .. } => sqlx::query_scalar(
-            "SELECT tanggal FROM public.monitoring_shipment_latest WHERE kode_toko = $1 ORDER BY tanggal DESC LIMIT 1",
-        )
-        .bind(kode_toko)
-        .fetch_optional(&state.pool)
-        .await
-        .ok()
-        .flatten(),
+        TempadSession::Toko { kode_toko, .. } => {
+            let indexed = sqlx::query_scalar::<_, NaiveDate>(
+                "SELECT tanggal FROM public.monitoring_shipment_latest WHERE kode_toko = $1 ORDER BY tanggal DESC LIMIT 1",
+            )
+            .bind(kode_toko.trim())
+            .fetch_optional(&state.pool)
+            .await
+            .ok()
+            .flatten();
+            if indexed.is_some() {
+                indexed
+            } else {
+                sqlx::query_scalar::<_, NaiveDate>(
+                    "SELECT tanggal FROM public.monitoring_shipment_latest WHERE tanggal >= CURRENT_DATE - 30 AND UPPER(BTRIM(kode_toko)) = UPPER(BTRIM($1)) ORDER BY tanggal DESC LIMIT 1",
+                )
+                .bind(kode_toko)
+                .fetch_optional(&state.pool)
+                .await
+                .ok()
+                .flatten()
+            }
+        }
         TempadSession::Ac {
             cabang,
             supervisor_name,
         } => {
-            let cab_opt = if cabang == "-" { None } else { Some(cabang.as_str()) };
-            sqlx::query_scalar(
+            let cab_key = normalize_override_cabang_key(Some(cabang));
+            let ac_key = normalize_entity_key(supervisor_name);
+            let cab_opt = if cab_key.is_empty() {
+                None
+            } else {
+                Some(cabang.trim())
+            };
+            // Prioritas 1: gunakan indeks B-tree `idx_msl_date_ac_lower` (<1ms)
+            let indexed = sqlx::query_scalar::<_, NaiveDate>(
                 "SELECT tanggal FROM public.monitoring_shipment_latest WHERE ($1::TEXT IS NULL OR cabang = $1) AND LOWER(nama_ac) = LOWER($2) ORDER BY tanggal DESC LIMIT 1",
             )
             .bind(cab_opt)
-            .bind(supervisor_name)
+            .bind(supervisor_name.trim())
             .fetch_optional(&state.pool)
             .await
             .ok()
-            .flatten()
+            .flatten();
+            if indexed.is_some() {
+                indexed
+            } else {
+                // Fallback normalisasi spasi dibatasi 30 hari agar tidak full-table scan seluruh histori
+                sqlx::query_scalar::<_, NaiveDate>(
+                    "SELECT tanggal FROM public.monitoring_shipment_latest WHERE tanggal >= CURRENT_DATE - 30 AND REGEXP_REPLACE(UPPER(BTRIM(COALESCE(nama_ac, ''))), '\\s+', ' ', 'g') = $1 ORDER BY tanggal DESC LIMIT 1",
+                )
+                .bind(&ac_key)
+                .fetch_optional(&state.pool)
+                .await
+                .ok()
+                .flatten()
+            }
         }
         TempadSession::Am {
             cabang,
             supervisor_name,
         } => {
-            let cab_opt = if cabang == "-" { None } else { Some(cabang.as_str()) };
-            sqlx::query_scalar(
+            let cab_key = normalize_override_cabang_key(Some(cabang));
+            let am_key = normalize_entity_key(supervisor_name);
+            let cab_opt = if cab_key.is_empty() {
+                None
+            } else {
+                Some(cabang.trim())
+            };
+            let indexed = sqlx::query_scalar::<_, NaiveDate>(
                 "SELECT tanggal FROM public.monitoring_shipment_latest WHERE ($1::TEXT IS NULL OR cabang = $1) AND LOWER(nama_am) = LOWER($2) ORDER BY tanggal DESC LIMIT 1",
             )
             .bind(cab_opt)
-            .bind(supervisor_name)
+            .bind(supervisor_name.trim())
             .fetch_optional(&state.pool)
             .await
             .ok()
-            .flatten()
+            .flatten();
+            if indexed.is_some() {
+                indexed
+            } else {
+                sqlx::query_scalar::<_, NaiveDate>(
+                    "SELECT tanggal FROM public.monitoring_shipment_latest WHERE tanggal >= CURRENT_DATE - 30 AND REGEXP_REPLACE(UPPER(BTRIM(COALESCE(nama_am, ''))), '\\s+', ' ', 'g') = $1 ORDER BY tanggal DESC LIMIT 1",
+                )
+                .bind(&am_key)
+                .fetch_optional(&state.pool)
+                .await
+                .ok()
+                .flatten()
+            }
         }
     };
     date_opt.map(|d| d.format("%Y-%m-%d").to_string())
@@ -1383,6 +1492,7 @@ pub async fn get_tickets(
     let yesterday = shift_date(tanggal, -1);
     let include_yesterday = q.include_yesterday.as_deref() == Some("1");
     let show_sampai = q.show_sampai_tujuan.as_deref() != Some("0");
+    let fresh = q.fresh.as_deref() == Some("1");
     let filter_kode = q
         .kode_toko
         .as_deref()
@@ -1396,7 +1506,7 @@ pub async fn get_tickets(
         vec![tanggal]
     };
 
-    let rows = fetch_scoped_snapshot_tickets(&state, &session, &dates, filter_kode.as_deref()).await?;
+    let rows = fetch_scoped_snapshot_tickets(&state, &session, &dates, filter_kode.as_deref(), fresh).await?;
 
     let mut today_tickets = Vec::new();
     let mut yesterday_tickets = Vec::new();
@@ -1465,48 +1575,20 @@ struct OwnershipRow {
     kendala: Option<String>,
 }
 
-fn verify_ownership(ticket: &OwnershipRow, session: &TempadSession) -> bool {
-    match session {
-        TempadSession::Toko { kode_toko, .. } => ticket
-            .kode_toko
-            .as_deref()
-            .map(|k| k.trim().eq_ignore_ascii_case(kode_toko.trim()))
-            .unwrap_or(false),
-        TempadSession::Ac {
-            cabang,
-            supervisor_name,
-        } => {
-            let branch_ok = cabang == "-"
-                || ticket
-                    .cabang
-                    .as_deref()
-                    .map(|c| c.trim().eq_ignore_ascii_case(cabang.trim()))
-                    .unwrap_or(false);
-            let name_ok = ticket
-                .nama_ac
-                .as_deref()
-                .map(|n| n.trim().eq_ignore_ascii_case(supervisor_name.trim()))
-                .unwrap_or(false);
-            branch_ok && name_ok
-        }
-        TempadSession::Am {
-            cabang,
-            supervisor_name,
-        } => {
-            let branch_ok = cabang == "-"
-                || ticket
-                    .cabang
-                    .as_deref()
-                    .map(|c| c.trim().eq_ignore_ascii_case(cabang.trim()))
-                    .unwrap_or(false);
-            let name_ok = ticket
-                .nama_am
-                .as_deref()
-                .map(|n| n.trim().eq_ignore_ascii_case(supervisor_name.trim()))
-                .unwrap_or(false);
-            branch_ok && name_ok
-        }
-    }
+fn verify_ownership(
+    ticket: &OwnershipRow,
+    session: &TempadSession,
+    master: &MasterCacheData,
+) -> bool {
+    ticket_matches_session(
+        ticket.kode_toko.as_deref(),
+        ticket.cabang.as_deref(),
+        ticket.nama_ac.as_deref(),
+        ticket.nama_am.as_deref(),
+        session,
+        master,
+        None,
+    )
 }
 
 /// Membedakan field absen (`None`) vs `Some(None)` (null eksplisit) vs `Some(Some(val))`
@@ -1782,10 +1864,13 @@ pub async fn patch_ticket(
     .map_err(|e| TempadError::internal(e.to_string()))?
     .ok_or_else(|| TempadError::not_found("Data shipment tidak ditemukan."))?;
 
-    if !verify_ownership(&ticket, &session) {
-        return Err(TempadError::forbidden(
-            "Anda tidak memiliki akses untuk mengubah shipment milik toko lain.",
-        ));
+    {
+        let master = state.cache.read().await;
+        if !verify_ownership(&ticket, &session, &master) {
+            return Err(TempadError::forbidden(
+                "Anda tidak memiliki akses untuk mengubah shipment milik toko lain.",
+            ));
+        }
     }
 
     let mut tx = state
@@ -1846,11 +1931,14 @@ pub async fn batch_update_tickets(
         ));
     }
 
-    for t in &tickets {
-        if !verify_ownership(t, &session) {
-            return Err(TempadError::forbidden(
-                "Terdapat shipment di luar wilayah toko/supervisi Anda. Perubahan dibatalkan.",
-            ));
+    {
+        let master = state.cache.read().await;
+        for t in &tickets {
+            if !verify_ownership(t, &session, &master) {
+                return Err(TempadError::forbidden(
+                    "Terdapat shipment di luar wilayah toko/supervisi Anda. Perubahan dibatalkan.",
+                ));
+            }
         }
     }
 
@@ -1893,6 +1981,7 @@ pub struct AcAmSummaryQuery {
     pub show_sampai_tujuan: Option<String>,
     #[serde(rename = "includeYesterday")]
     pub include_yesterday: Option<String>,
+    pub fresh: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1937,6 +2026,7 @@ pub async fn ac_am_summary(
     let yesterday = shift_date(tanggal, -1);
     let include_yesterday = q.include_yesterday.as_deref() != Some("0");
     let show_sampai = q.show_sampai_tujuan.as_deref() != Some("0");
+    let fresh = q.fresh.as_deref() == Some("1");
 
     let target_dates = if include_yesterday {
         vec![tanggal, yesterday]
@@ -1944,7 +2034,7 @@ pub async fn ac_am_summary(
         vec![tanggal]
     };
 
-    let rows = fetch_scoped_snapshot_tickets(&state, &session, &target_dates, None).await?;
+    let rows = fetch_scoped_snapshot_tickets(&state, &session, &target_dates, None, fresh).await?;
 
     let mut hidden_count = 0usize;
     let mut tickets = Vec::with_capacity(rows.len());
@@ -2531,10 +2621,13 @@ pub async fn save_ticket_proof(
         grouping: meta.grouping.clone(),
         kendala: meta.kendala.clone(),
     };
-    if !verify_ownership(&owner_check, &session) {
-        return Err(TempadError::forbidden(
-            "Anda tidak memiliki akses untuk mengunggah bukti shipment milik toko/wilayah lain.",
-        ));
+    {
+        let master = state.cache.read().await;
+        if !verify_ownership(&owner_check, &session, &master) {
+            return Err(TempadError::forbidden(
+                "Anda tidak memiliki akses untuk mengunggah bukti shipment milik toko/wilayah lain.",
+            ));
+        }
     }
 
     // Lengkapi cabang / nama toko / AC / AM dari MasterCache bila kosong di tiket
@@ -2805,4 +2898,75 @@ pub async fn get_proof_image(
         axum::http::HeaderValue::from_static("private, max-age=86400"),
     );
     Ok(res)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ticket_matches_session_follows_live_master_toko_and_normalizes_spaces() {
+        let mut master = MasterCacheData::default();
+        master.stores.push(MasterTokoRow {
+            kode_toko: "2S77".to_string(),
+            nama_toko: "ALFAMART TEST".to_string(),
+            no_toko: None,
+            cabang: Some("DC  CIKOKOL".to_string()),
+            tipe_toko: Some("REG".to_string()),
+            nama_ac: Some("AC  BARU".to_string()),
+            no_ac: None,
+            nama_am: Some("AM BARU".to_string()),
+            no_am: None,
+            updated_at: None,
+        });
+        master.stores_by_code.insert("2S77".to_string(), 0);
+
+        let ac_baru = TempadSession::Ac {
+            cabang: "DC CIKOKOL".to_string(),
+            supervisor_name: "AC BARU".to_string(),
+        };
+        let ac_lama = TempadSession::Ac {
+            cabang: "DC CIKOKOL".to_string(),
+            supervisor_name: "AC LAMA".to_string(),
+        };
+        let toko = TempadSession::Toko {
+            kode_toko: "2s77".to_string(),
+            nama_toko: "ALFAMART TEST".to_string(),
+            cabang: "DC CIKOKOL".to_string(),
+            tipe_toko: Some("REG".to_string()),
+            nama_ac: None,
+            nama_am: None,
+            actor_name: String::new(),
+            actor_position: String::new(),
+        };
+
+        // Tiket masih menyimpan nama AC lama & cabang sedikit beda ejaan, tapi toko sudah mutasi di master_toko
+        assert!(ticket_matches_session(
+            Some(" 2s77 "),
+            Some("CIKOKOL"),
+            Some("AC LAMA"),
+            Some("AM LAMA"),
+            &ac_baru,
+            &master,
+            None,
+        ));
+        assert!(!ticket_matches_session(
+            Some("2S77"),
+            Some("DC CIKOKOL"),
+            Some("AC LAMA"),
+            Some("AM LAMA"),
+            &ac_lama,
+            &master,
+            None,
+        ));
+        assert!(ticket_matches_session(
+            Some(" 2S77 "),
+            None,
+            None,
+            None,
+            &toko,
+            &master,
+            None,
+        ));
+    }
 }

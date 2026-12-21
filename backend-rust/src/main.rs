@@ -134,9 +134,12 @@ async fn main() {
         }
     };
 
+    let app_name = format!("sapa-{}", config.mode.as_str());
     let connect_options = match PgConnectOptions::from_str(&config.database_url) {
         Ok(mut opts) => {
-            opts = opts.statement_cache_capacity(config.pg_statement_cache_capacity);
+            opts = opts
+                .statement_cache_capacity(config.pg_statement_cache_capacity)
+                .application_name(&app_name);
             let lower_url = config.database_url.to_lowercase();
             if !lower_url.contains("sslmode=")
                 && !lower_url.contains("localhost")
@@ -157,18 +160,22 @@ async fn main() {
         cookie_secure = config.cookie_secure,
         max_connections = config.pg_max_connections,
         min_connections = config.pg_min_connections,
+        acquire_timeout_secs = config.pg_acquire_timeout_seconds,
+        idle_timeout_secs = config.pg_idle_timeout_seconds,
+        max_lifetime_secs = config.pg_max_lifetime_seconds,
         statement_cache = config.pg_statement_cache_capacity,
         "Menghubungkan ke PostgreSQL (Supabase)..."
     );
 
-    // test_before_acquire(false): hilangkan 1 full network RTT ping pada SETIAP query!
+    // idle_timeout pendek (default 90s) mencegah koneksi zombie half-open di balik Supavisor/NAT
+    // sekaligus segera melepaskan slot koneksi Supabase Free Tier saat trafik sepi.
     let raw_pool = PgPoolOptions::new()
         .max_connections(config.pg_max_connections)
         .min_connections(config.pg_min_connections)
         .test_before_acquire(false)
-        .acquire_timeout(Duration::from_secs(12))
-        .idle_timeout(Duration::from_secs(600))
-        .max_lifetime(Duration::from_secs(1800))
+        .acquire_timeout(Duration::from_secs(config.pg_acquire_timeout_seconds))
+        .idle_timeout(Duration::from_secs(config.pg_idle_timeout_seconds))
+        .max_lifetime(Duration::from_secs(config.pg_max_lifetime_seconds))
         .connect_lazy_with(connect_options);
 
     let pool = DbPool::new(raw_pool);
@@ -178,9 +185,12 @@ async fn main() {
     let schedule_cache = ScheduleCache::new();
     let gdrive_client = gdrive::GoogleDriveClient::from_config(&config);
 
-    // Pastikan tabel bukti otorisasi & workflow node siap di background tanpa memblokir startup
-    // serta sinkronkan carry-forward lintas hari (Kemarin -> Hari Ini) agar data rollout tetap utuh
-    {
+    let is_tempad_only = config.mode == AppMode::Tempad;
+
+    // Pastikan tabel bukti otorisasi, workflow node, jadwal piket, dan carry-forward lintas hari
+    // HANYA dijalankan pada mode yang melayani HO (bukan AppMode::Tempad), agar service TemPad-SAPA
+    // tidak pernah berebut lock DDL atau menahan koneksi pool saat cold start / redeploy paralel!
+    if !is_tempad_only {
         let pool_ddl = pool.clone();
         let cache_ddl = cache.clone();
         let proofs_ddl = proofs.clone();
@@ -209,25 +219,29 @@ async fn main() {
         });
     }
 
-    // Warmup cepat tabel inti (maks 12s; non-blocking jika jaringan sedang lambat)
-    let core_ready =
-        match tokio::time::timeout(Duration::from_secs(12), cache.refresh_core(&pool)).await {
-            Ok(Ok(())) => {
-                tickets.mark_db_healthy(true, None).await;
-                true
-            }
-            Ok(Err(err)) => {
-                tracing::warn!("Warmup core cache awal belum sempurna: {err}");
-                tickets.mark_db_healthy(false, Some(err)).await;
-                false
-            }
-            Err(_) => {
-                tracing::warn!(
-                    "Warmup core cache awal melebihi 12s; lanjutkan startup & coba ulang di background."
-                );
-                false
-            }
-        };
+    // Warmup cepat tabel inti secara berurutan di 1 koneksi (tanpa DDL di mode TemPad-only)
+    let core_ready = match tokio::time::timeout(
+        Duration::from_secs(20),
+        cache.refresh_core_for_mode(&pool, is_tempad_only),
+    )
+    .await
+    {
+        Ok(Ok(())) => {
+            tickets.mark_db_healthy(true, None).await;
+            true
+        }
+        Ok(Err(err)) => {
+            tracing::warn!("Warmup core cache awal belum sempurna: {err}");
+            tickets.mark_db_healthy(false, Some(err)).await;
+            false
+        }
+        Err(_) => {
+            tracing::warn!(
+                "Warmup core cache awal melebihi 20s; lanjutkan startup & coba ulang di background."
+            );
+            false
+        }
+    };
 
     // Background task 1: Muat master_toko (21k+) 1x saat startup lalu refresh hemat Egress:
     // - Tabel master kecil (users/branches/dropdowns/workflow_nodes): per `cache_refresh_seconds` (30 mnt saat idle)
@@ -246,7 +260,6 @@ async fn main() {
             for attempt in 1..=6 {
                 let init_res = if core_ready {
                     if disk_stores > 0 {
-                        // Disk snapshot tersedia -> cukup cek header 32-byte! 0 baris ditarik bila tak berubah!
                         tokio::time::timeout(
                             Duration::from_secs(90),
                             cache_bg.refresh_stores_if_changed(&pool_bg),
@@ -262,14 +275,22 @@ async fn main() {
                     }
                 } else if disk_stores > 0 {
                     tokio::time::timeout(Duration::from_secs(90), async {
-                        cache_bg.refresh_core(&pool_bg).await?;
+                        cache_bg
+                            .refresh_core_for_mode(&pool_bg, is_tempad_only)
+                            .await?;
                         cache_bg.refresh_stores_if_changed(&pool_bg).await?;
                         Ok::<(), String>(())
                     })
                     .await
                 } else {
-                    tokio::time::timeout(Duration::from_secs(90), cache_bg.refresh_all(&pool_bg))
-                        .await
+                    tokio::time::timeout(Duration::from_secs(90), async {
+                        cache_bg
+                            .refresh_core_for_mode(&pool_bg, is_tempad_only)
+                            .await?;
+                        cache_bg.refresh_stores(&pool_bg).await?;
+                        Ok::<(), String>(())
+                    })
+                    .await
                 };
 
                 match init_res {
@@ -303,6 +324,24 @@ async fn main() {
                 tokio::time::sleep(Duration::from_secs(5)).await;
             }
 
+            // Di mode TemPad-only, hangatkan 1x snapshot hari ini secara berurutan setelah MasterCache siap
+            // (tanpa loop polling background) agar user pertama langsung mendapat respons RAM <5ms!
+            if is_tempad_only {
+                let today = today_date_wib();
+                if let Ok(Ok(day)) = tokio::time::timeout(
+                    Duration::from_secs(25),
+                    tickets_bg.get_day(&pool_bg, today, false),
+                )
+                .await
+                {
+                    tracing::info!(
+                        tanggal = %today,
+                        tickets = day.tickets.len(),
+                        "Warmup awal TicketDayCache TemPad siap"
+                    );
+                }
+            }
+
             let mut last_core = Instant::now();
             let mut last_store_check = Instant::now();
             let mut ticker = tokio::time::interval(Duration::from_secs(60));
@@ -322,7 +361,10 @@ async fn main() {
                 };
 
                 if last_core.elapsed() >= effective_core {
-                    if let Err(err) = cache_bg.refresh_core(&pool_bg).await {
+                    if let Err(err) = cache_bg
+                        .refresh_core_for_mode(&pool_bg, is_tempad_only)
+                        .await
+                    {
                         tracing::warn!("Gagal refresh periodik RAM core cache: {err}");
                     }
                     last_core = Instant::now();

@@ -29,6 +29,9 @@ pub struct AppConfig {
     pub database_url: String,
     pub pg_max_connections: u32,
     pub pg_min_connections: u32,
+    pub pg_acquire_timeout_seconds: u64,
+    pub pg_idle_timeout_seconds: u64,
+    pub pg_max_lifetime_seconds: u64,
     pub pg_statement_cache_capacity: usize,
     pub ho_auth_secret: String,
     pub tempad_auth_secret: String,
@@ -53,8 +56,15 @@ impl AppConfig {
     pub fn from_env() -> Result<Self, String> {
         let database_url = env::var("DATABASE_URL")
             .map_err(|_| "DATABASE_URL wajib diisi di environment / .env".to_string())?;
-        if database_url.trim().is_empty() {
+        let trimmed_db = database_url.trim();
+        if trimmed_db.is_empty() {
             return Err("DATABASE_URL tidak boleh kosong".to_string());
+        }
+        if !trimmed_db.starts_with("postgres://") && !trimmed_db.starts_with("postgresql://") {
+            return Err(
+                "DATABASE_URL harus berupa PostgreSQL URI (postgres://... port 6543 Transaction Pooler), bukan URL https:// Supabase."
+                    .to_string(),
+            );
         }
 
         let ho_static_dir = env::var("HO_STATIC_DIR").unwrap_or_else(|_| "../out".to_string());
@@ -130,17 +140,44 @@ impl AppConfig {
             return Err("TEMPAD_AUTH_SECRET minimal 16 karakter".to_string());
         }
 
+        // Default hemat koneksi untuk Supabase Free Tier / Supavisor Transaction Pooler:
+        // HO + TemPad adalah 2 service terpisah berbagi 1 DB Supabase yang sama (pooler default ~15 slot).
+        let default_max_conn: u32 = match mode {
+            AppMode::Tempad => 6,
+            AppMode::Ho => 8,
+            AppMode::Dual | AppMode::Host => 10,
+        };
         let pg_max_connections = env::var("PG_MAX_CONNECTIONS")
             .ok()
             .and_then(|v| v.parse::<u32>().ok())
-            .unwrap_or(15)
-            .clamp(2, 50);
+            .unwrap_or(default_max_conn)
+            .clamp(2, 25);
 
+        // Default 0 agar koneksi idle segera dilepas dan tidak menahan slot Supavisor saat sepi
         let pg_min_connections = env::var("PG_MIN_CONNECTIONS")
             .ok()
             .and_then(|v| v.parse::<u32>().ok())
-            .unwrap_or(2)
-            .min(pg_max_connections);
+            .unwrap_or(0)
+            .min(pg_max_connections.min(4));
+
+        let pg_acquire_timeout_seconds = env::var("PG_ACQUIRE_TIMEOUT_SECONDS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(20)
+            .clamp(5, 60);
+
+        // Tutup koneksi idle sebelum NAT/Supavisor memutus TCP half-open secara diam-diam (~3-5 mnt)
+        let pg_idle_timeout_seconds = env::var("PG_IDLE_TIMEOUT_SECONDS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(90)
+            .clamp(30, 300);
+
+        let pg_max_lifetime_seconds = env::var("PG_MAX_LIFETIME_SECONDS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(600)
+            .clamp(120, 1800);
 
         // Default 0 agar aman untuk Supabase Transaction Pooler (PgBouncer port 6543)
         let pg_statement_cache_capacity = env::var("PG_STATEMENT_CACHE_CAPACITY")
@@ -265,6 +302,9 @@ impl AppConfig {
             database_url,
             pg_max_connections,
             pg_min_connections,
+            pg_acquire_timeout_seconds,
+            pg_idle_timeout_seconds,
+            pg_max_lifetime_seconds,
             pg_statement_cache_capacity,
             ho_auth_secret,
             tempad_auth_secret,

@@ -13,12 +13,15 @@ use uuid::Uuid;
 
 use crate::{
     auth::{hash_pin, is_valid_pin, require_ho_super_admin},
-    cache::{default_workflow_nodes, ensure_workflow_nodes_table, insert_workflow_nodes_tx},
+    cache::{
+        default_workflow_nodes, delete_contact_override_sql, ensure_workflow_nodes_table,
+        insert_workflow_nodes_tx, normalize_override_cabang_key, upsert_contact_override_sql,
+    },
     error::HoError,
     models::{
-        clean_opt_str, is_sampai_tujuan, is_ticket_done, parse_date_or_today, shift_date,
-        today_date_wib, DropdownOptionRow, MasterCabangPicRow, MasterTokoRow, MonitoringTicketDto,
-        SnapshotTicketRow, WorkflowNodeRow,
+        clean_opt_str, is_sampai_tujuan, is_ticket_done, normalize_entity_key, normalize_phone,
+        parse_date_or_today, shift_date, today_date_wib, DropdownOptionRow, MasterCabangPicRow,
+        MasterTokoRow, MonitoringTicketDto, SnapshotTicketRow, WorkflowNodeRow,
     },
     routes::AppState,
     ticket_cache::compute_branch_store_stats,
@@ -646,7 +649,7 @@ pub async fn upsert_store(
     jar: CookieJar,
     Json(body): Json<StoreUpsertBody>,
 ) -> Result<Json<Value>, HoError> {
-    let _admin = require_ho_super_admin(&jar, &state.config.ho_auth_secret)?;
+    let admin = require_ho_super_admin(&jar, &state.config.ho_auth_secret)?;
     let kode = body.kode_toko.trim().to_uppercase();
     let nama = body.nama_toko.trim().to_string();
     if kode.len() < 2 || nama.len() < 2 {
@@ -657,11 +660,23 @@ pub async fn upsert_store(
         ));
     }
 
+    let prev_store = {
+        let cache = state.cache.read().await;
+        cache.get_store(&kode).cloned()
+    };
+
     let tipe = match body.tipe_toko.as_deref() {
         Some("DS") => Some("DS".to_string()),
         Some("REG") => Some("REG".to_string()),
         _ => None,
     };
+
+    let clean_no_toko = clean_opt_str(body.no_toko);
+    let clean_cabang = clean_opt_str(body.cabang).map(|s| s.to_uppercase());
+    let clean_nama_ac = clean_opt_str(body.nama_ac);
+    let clean_no_ac = clean_opt_str(body.no_ac);
+    let clean_nama_am = clean_opt_str(body.nama_am);
+    let clean_no_am = clean_opt_str(body.no_am);
 
     let store = sqlx::query_as::<_, MasterTokoRow>(
         r#"
@@ -683,16 +698,52 @@ pub async fn upsert_store(
     )
     .bind(&kode)
     .bind(&nama)
-    .bind(clean_opt_str(body.no_toko))
-    .bind(clean_opt_str(body.cabang).map(|s| s.to_uppercase()))
+    .bind(&clean_no_toko)
+    .bind(&clean_cabang)
     .bind(&tipe)
-    .bind(clean_opt_str(body.nama_ac))
-    .bind(clean_opt_str(body.no_ac))
-    .bind(clean_opt_str(body.nama_am))
-    .bind(clean_opt_str(body.no_am))
+    .bind(&clean_nama_ac)
+    .bind(&clean_no_ac)
+    .bind(&clean_nama_am)
+    .bind(&clean_no_am)
     .fetch_one(&state.pool)
     .await
     .map_err(|e| HoError::internal("menyimpan data master toko", e))?;
+
+    let kt_key = normalize_entity_key(&kode);
+    let cab_key = normalize_override_cabang_key(store.cabang.as_deref());
+    let prev_toko = prev_store.as_ref().and_then(|s| s.no_toko.as_deref());
+    if clean_no_toko.as_deref() != prev_toko {
+        match clean_no_toko.as_deref().and_then(|p| normalize_phone(Some(p))) {
+            Some(norm_p) => {
+                let _ = upsert_contact_override_sql(&state.pool, "toko", "", &kt_key, &norm_p, Some(&admin.nama)).await;
+                state.cache.set_contact_override_in_ram("toko", "", &kt_key, Some(&norm_p)).await;
+            }
+            None => {
+                let _ = delete_contact_override_sql(&state.pool, "toko", "", &kt_key).await;
+                state.cache.set_contact_override_in_ram("toko", "", &kt_key, None).await;
+            }
+        }
+    }
+    let prev_ac_no = prev_store.as_ref().and_then(|s| s.no_ac.as_deref());
+    if clean_no_ac.as_deref() != prev_ac_no {
+        if let (Some(ac_name), Some(norm_p)) = (
+            store.nama_ac.as_deref().map(normalize_entity_key).filter(|s| !s.is_empty()),
+            clean_no_ac.as_deref().and_then(|p| normalize_phone(Some(p))),
+        ) {
+            let _ = upsert_contact_override_sql(&state.pool, "ac", &cab_key, &ac_name, &norm_p, Some(&admin.nama)).await;
+            state.cache.set_contact_override_in_ram("ac", &cab_key, &ac_name, Some(&norm_p)).await;
+        }
+    }
+    let prev_am_no = prev_store.as_ref().and_then(|s| s.no_am.as_deref());
+    if clean_no_am.as_deref() != prev_am_no {
+        if let (Some(am_name), Some(norm_p)) = (
+            store.nama_am.as_deref().map(normalize_entity_key).filter(|s| !s.is_empty()),
+            clean_no_am.as_deref().and_then(|p| normalize_phone(Some(p))),
+        ) {
+            let _ = upsert_contact_override_sql(&state.pool, "am", &cab_key, &am_name, &norm_p, Some(&admin.nama)).await;
+            state.cache.set_contact_override_in_ram("am", &cab_key, &am_name, Some(&norm_p)).await;
+        }
+    }
 
     state.cache.upsert_store_in_ram(store.clone()).await;
     Ok(Json(json!({ "ok": true, "store": store })))

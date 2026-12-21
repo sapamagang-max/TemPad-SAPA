@@ -10,8 +10,8 @@ use uuid::Uuid;
 
 use crate::db::DbPool;
 use crate::models::{
-    today_date_wib, DropdownOptionRow, MasterCabangPicRow, MasterTokoRow, UserPicRow,
-    WaTemplateRow, WorkflowNodeRow,
+    normalize_entity_key, today_date_wib, ContactPhoneOverrideRow, DropdownOptionRow,
+    MasterCabangPicRow, MasterTokoRow, UserPicRow, WaTemplateRow, WorkflowNodeRow,
 };
 
 #[derive(Clone, Debug, Serialize)]
@@ -60,6 +60,8 @@ pub struct MasterCacheData {
     pub stores: Vec<MasterTokoRow>,
     pub stores_by_code: HashMap<String, usize>,
     pub supervisors: Vec<SupervisorEntry>,
+    pub contact_overrides: HashMap<(String, String, String), String>,
+    pub contact_overrides_by_target: HashMap<(String, String), Vec<(String, String)>>,
     pub stores_max_updated_at: Option<DateTime<Utc>>,
     pub stores_header_skips: u64,
     pub stores_full_fetches: u64,
@@ -134,8 +136,16 @@ impl MasterCache {
         }
         let count = stores.len();
         let stores_max_updated_at = stores.iter().filter_map(|s| s.updated_at).max();
-        let (stores_by_code, supervisors) = index_stores(&stores);
+        let mut stores = stores;
         let mut guard = self.inner.write().await;
+        if !guard.contact_overrides.is_empty() {
+            apply_overrides_to_stores(
+                &mut stores,
+                &guard.contact_overrides,
+                &guard.contact_overrides_by_target,
+            );
+        }
+        let (stores_by_code, supervisors) = index_stores(&stores);
         guard.stores = stores;
         guard.stores_by_code = stores_by_code;
         guard.supervisors = supervisors;
@@ -153,14 +163,31 @@ impl MasterCache {
         self.inner.read().await
     }
 
-    /// Warmup cepat tabel inti (users, branches, dropdowns, wa_templates) secara berurutan di 1 koneksi
-    /// agar port HTTP siap melayani dalam < 1-2 detik tanpa badai koneksi paralel.
+    /// Warmup cepat tabel inti secara berurutan di 1 koneksi agar port HTTP siap dalam < 1-2 detik
+    /// tanpa badai koneksi paralel. Mode `is_tempad_only = true` melewatkan tabel khusus HO
+    /// (`wa_templates`, `contact_phone_overrides`) sehingga tidak menjalankan DDL maupun menarik data tak terpakai.
     pub async fn refresh_core(&self, pool: &DbPool) -> Result<(), String> {
+        self.refresh_core_for_mode(pool, false).await
+    }
+
+    pub async fn refresh_core_for_mode(
+        &self,
+        pool: &DbPool,
+        is_tempad_only: bool,
+    ) -> Result<(), String> {
         let (users, profile_missing) = fetch_users(pool).await?;
         let branches = fetch_branches(pool).await?;
         let dropdowns = fetch_dropdowns(pool).await?;
-        let (wa_templates, wa_missing) = fetch_wa_templates(pool).await?;
         let workflow_nodes = fetch_workflow_nodes(pool).await;
+        let (wa_templates, wa_missing, override_rows) = if is_tempad_only {
+            (Vec::new(), false, Vec::new())
+        } else {
+            let (wa, missing) = fetch_wa_templates(pool).await?;
+            let ov = fetch_contact_overrides(pool).await;
+            (wa, missing, ov)
+        };
+        let (contact_overrides, contact_overrides_by_target) =
+            build_override_indices(&override_rows);
 
         let (users_by_id, users_by_name) = index_users(&users);
         let branches_by_name = index_branches(&branches);
@@ -173,14 +200,24 @@ impl MasterCache {
         guard.branches = branches;
         guard.branches_by_name = branches_by_name;
         guard.dropdowns = dropdowns;
-        guard.wa_templates = wa_templates;
-        guard.wa_table_missing = wa_missing;
         guard.workflow_nodes = workflow_nodes;
+        if !is_tempad_only {
+            guard.wa_templates = wa_templates;
+            guard.wa_table_missing = wa_missing;
+            guard.contact_overrides = contact_overrides;
+            guard.contact_overrides_by_target = contact_overrides_by_target;
+            if !guard.stores.is_empty() && !guard.contact_overrides.is_empty() {
+                let overrides_snapshot = guard.contact_overrides.clone();
+                let by_target_snapshot = guard.contact_overrides_by_target.clone();
+                apply_overrides_to_stores(&mut guard.stores, &overrides_snapshot, &by_target_snapshot);
+            }
+        }
 
         tracing::info!(
             users = guard.users.len(),
             branches = guard.branches.len(),
             dropdowns = guard.dropdowns.len(),
+            tempad_only = is_tempad_only,
             "RAM core cache loaded"
         );
         Ok(())
@@ -260,7 +297,13 @@ impl MasterCache {
     }
 
     pub async fn refresh_stores(&self, pool: &DbPool) -> Result<(), String> {
-        let stores = fetch_stores(pool).await?;
+        let mut stores = fetch_stores(pool).await?;
+        let override_rows = fetch_contact_overrides(pool).await;
+        let (contact_overrides, contact_overrides_by_target) =
+            build_override_indices(&override_rows);
+        if !contact_overrides.is_empty() {
+            apply_overrides_to_stores(&mut stores, &contact_overrides, &contact_overrides_by_target);
+        }
         let stores_max_updated_at = stores.iter().filter_map(|s| s.updated_at).max();
         let (stores_by_code, supervisors) = index_stores(&stores);
         let for_disk = stores.clone();
@@ -269,11 +312,54 @@ impl MasterCache {
             guard.stores = stores;
             guard.stores_by_code = stores_by_code;
             guard.supervisors = supervisors;
+            guard.contact_overrides = contact_overrides;
+            guard.contact_overrides_by_target = contact_overrides_by_target;
             guard.stores_max_updated_at = stores_max_updated_at;
             guard.stores_full_fetches = guard.stores_full_fetches.saturating_add(1);
         }
         self.write_stores_disk_bg(for_disk);
         Ok(())
+    }
+
+    pub async fn set_contact_override_in_ram(
+        &self,
+        scope: &str,
+        cabang_key: &str,
+        target_key: &str,
+        phone: Option<&str>,
+    ) {
+        let sc = scope.trim().to_lowercase();
+        let ck = cabang_key.trim().to_uppercase();
+        let tk = normalize_entity_key(target_key);
+        if tk.is_empty() {
+            return;
+        }
+        let mut guard = self.inner.write().await;
+        match phone.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(p) => {
+                guard
+                    .contact_overrides
+                    .insert((sc.clone(), ck.clone(), tk.clone()), p.to_string());
+                let entry = guard
+                    .contact_overrides_by_target
+                    .entry((sc, tk))
+                    .or_default();
+                if let Some(slot) = entry.iter_mut().find(|(c, _)| c == &ck) {
+                    slot.1 = p.to_string();
+                } else {
+                    entry.push((ck, p.to_string()));
+                }
+            }
+            None => {
+                guard.contact_overrides.remove(&(sc.clone(), ck.clone(), tk.clone()));
+                if let Some(entry) = guard.contact_overrides_by_target.get_mut(&(sc.clone(), tk.clone())) {
+                    entry.retain(|(c, _)| c != &ck);
+                    if entry.is_empty() {
+                        guard.contact_overrides_by_target.remove(&(sc, tk));
+                    }
+                }
+            }
+        }
     }
 
     /// Update/insert 1 toko langsung di RAM + disk cache tanpa menarik ulang 21.000+ baris dari Supabase!
@@ -337,67 +423,99 @@ impl MasterCache {
         kode_toko: Option<&str>,
         phone: Option<&str>,
     ) -> usize {
-        let cab_clean = cabang.map(str::trim).filter(|s| !s.is_empty() && *s != "-");
-        let ac_clean = nama_ac.map(str::trim).filter(|s| !s.is_empty());
-        let am_clean = nama_am.map(str::trim).filter(|s| !s.is_empty());
-        let kt_clean = kode_toko.map(str::trim).filter(|s| !s.is_empty());
+        let cab_key = normalize_override_cabang_key(cabang);
+        let ac_key = nama_ac.map(normalize_entity_key).filter(|s| !s.is_empty());
+        let am_key = nama_am.map(normalize_entity_key).filter(|s| !s.is_empty());
+        let kt_key = kode_toko.map(normalize_entity_key).filter(|s| !s.is_empty());
         let now = Utc::now();
         let phone_opt = phone.map(str::to_string);
 
         let (updated_count, for_disk) = {
             let mut guard = self.inner.write().await;
+            let target_name_key = match scope {
+                "ac" => ac_key.as_deref(),
+                "am" => am_key.as_deref(),
+                _ => None,
+            };
+
+            // Jika cabang diisi namun tidak ada toko yang cocok exact cabang (mis. master_toko.cabang NULL / beda ejaan),
+            // izinkan fallback ke toko dengan nama AC/AM sama apabila cabangnya kosong atau hanya berada di 1 cabang unik.
+            let allow_relaxed_cabang = if !cab_key.is_empty() {
+                if let Some(tkey) = target_name_key {
+                    let exact_cab_hit = guard.stores.iter().any(|st| {
+                        let st_name = if scope == "ac" {
+                            st.nama_ac.as_deref()
+                        } else {
+                            st.nama_am.as_deref()
+                        };
+                        st_name.map(normalize_entity_key).as_deref() == Some(tkey)
+                            && normalize_override_cabang_key(st.cabang.as_deref()) == cab_key
+                    });
+                    if exact_cab_hit {
+                        false
+                    } else {
+                        let mut distinct_cabs = std::collections::HashSet::new();
+                        for st in &guard.stores {
+                            let st_name = if scope == "ac" {
+                                st.nama_ac.as_deref()
+                            } else {
+                                st.nama_am.as_deref()
+                            };
+                            if st_name.map(normalize_entity_key).as_deref() == Some(tkey) {
+                                let sc = normalize_override_cabang_key(st.cabang.as_deref());
+                                if !sc.is_empty() {
+                                    distinct_cabs.insert(sc);
+                                }
+                            }
+                        }
+                        distinct_cabs.len() <= 1
+                    }
+                } else {
+                    false
+                }
+            } else {
+                true
+            };
+
             let mut count = 0usize;
 
             for st in &mut guard.stores {
-                let cab_ok = cab_clean
-                    .map(|c| {
-                        st.cabang
-                            .as_deref()
-                            .map(|sc| sc.trim().eq_ignore_ascii_case(c))
-                            .unwrap_or(false)
-                    })
-                    .unwrap_or(true);
+                let st_cab_key = normalize_override_cabang_key(st.cabang.as_deref());
+                let cab_ok = cab_key.is_empty()
+                    || st_cab_key == cab_key
+                    || (allow_relaxed_cabang);
+                let st_kt_key = normalize_entity_key(&st.kode_toko);
 
                 let matched = match scope {
                     "ac" => {
-                        if let Some(ac) = ac_clean {
+                        if let Some(ref ac) = ac_key {
                             let ac_match = st
                                 .nama_ac
                                 .as_deref()
-                                .map(|sa| sa.trim().eq_ignore_ascii_case(ac))
-                                .unwrap_or(false);
+                                .map(normalize_entity_key)
+                                .as_deref()
+                                == Some(ac.as_str());
                             (ac_match && cab_ok)
-                                || (!ac_match
-                                    && kt_clean
-                                        .map(|k| st.kode_toko.trim().eq_ignore_ascii_case(k))
-                                        .unwrap_or(false))
+                                || (!ac_match && kt_key.as_deref() == Some(st_kt_key.as_str()))
                         } else {
-                            kt_clean
-                                .map(|k| st.kode_toko.trim().eq_ignore_ascii_case(k))
-                                .unwrap_or(false)
+                            kt_key.as_deref() == Some(st_kt_key.as_str())
                         }
                     }
                     "am" => {
-                        if let Some(am) = am_clean {
+                        if let Some(ref am) = am_key {
                             let am_match = st
                                 .nama_am
                                 .as_deref()
-                                .map(|sm| sm.trim().eq_ignore_ascii_case(am))
-                                .unwrap_or(false);
+                                .map(normalize_entity_key)
+                                .as_deref()
+                                == Some(am.as_str());
                             (am_match && cab_ok)
-                                || (!am_match
-                                    && kt_clean
-                                        .map(|k| st.kode_toko.trim().eq_ignore_ascii_case(k))
-                                        .unwrap_or(false))
+                                || (!am_match && kt_key.as_deref() == Some(st_kt_key.as_str()))
                         } else {
-                            kt_clean
-                                .map(|k| st.kode_toko.trim().eq_ignore_ascii_case(k))
-                                .unwrap_or(false)
+                            kt_key.as_deref() == Some(st_kt_key.as_str())
                         }
                     }
-                    "toko" => kt_clean
-                        .map(|k| st.kode_toko.trim().eq_ignore_ascii_case(k))
-                        .unwrap_or(false),
+                    "toko" => kt_key.as_deref() == Some(st_kt_key.as_str()),
                     _ => false,
                 };
 
@@ -628,17 +746,198 @@ impl MasterCacheData {
         matches.into_iter().take(limit).collect()
     }
 
+    /// Resolusi nomor WA terbaru dengan urutan prioritas:
+    /// 1) override permanen (`contact_phone_overrides`)
+    /// 2) `master_toko` (toko langsung)
+    /// 3) `master_toko` sesama AC/AM di cabang sama (atau lintas cabang bila nama unik)
+    pub fn resolve_contact_phone(
+        &self,
+        scope: &str,
+        cabang: Option<&str>,
+        name: Option<&str>,
+        kode_toko: Option<&str>,
+    ) -> Option<String> {
+        let sc = scope.trim().to_lowercase();
+        if sc == "toko" {
+            let kt = kode_toko
+                .map(normalize_entity_key)
+                .filter(|s| !s.is_empty())?;
+            if let Some(p) = self
+                .contact_overrides
+                .get(&(sc, String::new(), kt.clone()))
+                .filter(|s| !s.trim().is_empty())
+            {
+                return Some(p.clone());
+            }
+            return self
+                .get_store(&kt)
+                .and_then(|s| s.no_toko.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
+
+        let cab_key = normalize_override_cabang_key(cabang);
+        let name_key = name
+            .map(normalize_entity_key)
+            .filter(|s| !s.is_empty() && s != "-" && s != "TANPA NAMA AC");
+        let kt_key = kode_toko
+            .map(normalize_entity_key)
+            .filter(|s| !s.is_empty() && s != "-");
+
+        // 1. Cek override permanen AC/AM
+        if let Some(ref nk) = name_key {
+            if let Some(p) = lookup_override_value(
+                &self.contact_overrides,
+                &self.contact_overrides_by_target,
+                &sc,
+                &cab_key,
+                nk,
+            ) {
+                return Some(p.to_string());
+            }
+        }
+
+        // 2. Cek override berdasarkan cabang/nama live dari master_toko
+        if let Some(ref kt) = kt_key {
+            if let Some(st) = self.get_store(kt) {
+                let st_name = if sc == "ac" {
+                    st.nama_ac.as_deref()
+                } else {
+                    st.nama_am.as_deref()
+                };
+                let st_cab_key = normalize_override_cabang_key(st.cabang.as_deref());
+                if let Some(sn) = st_name.map(normalize_entity_key).filter(|s| !s.is_empty()) {
+                    if let Some(p) = lookup_override_value(
+                        &self.contact_overrides,
+                        &self.contact_overrides_by_target,
+                        &sc,
+                        &st_cab_key,
+                        &sn,
+                    ) {
+                        return Some(p.to_string());
+                    }
+                }
+                let direct_phone = if sc == "ac" {
+                    st.no_ac.as_deref()
+                } else {
+                    st.no_am.as_deref()
+                };
+                if let Some(p) = direct_phone.map(str::trim).filter(|s| !s.is_empty()) {
+                    return Some(p.to_string());
+                }
+            }
+        }
+
+        // 3. Fallback ke toko lain milik AC/AM yang sama di master_toko
+        if let Some(ref nk) = name_key {
+            let mut unique_fallback: Option<String> = None;
+            let mut ambiguous = false;
+            for st in &self.stores {
+                let st_name = if sc == "ac" {
+                    st.nama_ac.as_deref()
+                } else {
+                    st.nama_am.as_deref()
+                };
+                if st_name.map(normalize_entity_key).as_deref() != Some(nk.as_str()) {
+                    continue;
+                }
+                let direct_phone = if sc == "ac" {
+                    st.no_ac.as_deref()
+                } else {
+                    st.no_am.as_deref()
+                };
+                let Some(p) = direct_phone.map(str::trim).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let st_cab_key = normalize_override_cabang_key(st.cabang.as_deref());
+                if !cab_key.is_empty() && st_cab_key == cab_key {
+                    return Some(p.to_string());
+                }
+                match unique_fallback {
+                    None => unique_fallback = Some(p.to_string()),
+                    Some(ref prev) if prev == p => {}
+                    Some(_) => ambiguous = true,
+                }
+            }
+            if !ambiguous {
+                if let Some(p) = unique_fallback {
+                    return Some(p);
+                }
+            }
+        }
+
+        None
+    }
+
+    pub fn build_phone_lookup(
+        &self,
+        scope: &str,
+    ) -> (HashMap<(String, String), String>, HashMap<String, Option<String>>) {
+        let sc = scope.trim().to_lowercase();
+        let mut by_cab_name: HashMap<(String, String), String> = HashMap::new();
+        let mut by_name_unique: HashMap<String, Option<String>> = HashMap::new();
+
+        for st in &self.stores {
+            let raw_name = if sc == "ac" {
+                st.nama_ac.as_deref()
+            } else {
+                st.nama_am.as_deref()
+            };
+            let raw_phone = if sc == "ac" {
+                st.no_ac.as_deref()
+            } else {
+                st.no_am.as_deref()
+            };
+            let Some(name_key) = raw_name.map(normalize_entity_key).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let Some(phone) = raw_phone.map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let cab_key = normalize_override_cabang_key(st.cabang.as_deref());
+            by_cab_name
+                .entry((cab_key, name_key.clone()))
+                .or_insert_with(|| phone.to_string());
+            match by_name_unique.get(&name_key) {
+                None => {
+                    by_name_unique.insert(name_key, Some(phone.to_string()));
+                }
+                Some(Some(prev)) if prev == phone => {}
+                Some(Some(_)) => {
+                    by_name_unique.insert(name_key, None);
+                }
+                Some(None) => {}
+            }
+        }
+
+        // Override permanen selalu menang di atas master_toko
+        for ((ov_scope, ov_cab, ov_target), ov_phone) in &self.contact_overrides {
+            if ov_scope != &sc || ov_phone.trim().is_empty() {
+                continue;
+            }
+            by_cab_name.insert((ov_cab.clone(), ov_target.clone()), ov_phone.clone());
+            if let Some(entries) = self.contact_overrides_by_target.get(&(sc.clone(), ov_target.clone())) {
+                if entries.len() == 1 {
+                    by_name_unique.insert(ov_target.clone(), Some(entries[0].1.clone()));
+                }
+            }
+        }
+
+        (by_cab_name, by_name_unique)
+    }
+
     /// Daftar toko binaan AC/AM dari RAM (tanpa query DB)
     pub fn supervised_stores(&self, role: &str, cabang: &str, supervisor_name: &str) -> Vec<&MasterTokoRow> {
-        let sup_lower = supervisor_name.trim().to_lowercase();
-        let check_cabang = !cabang.is_empty() && cabang != "-";
+        let sup_key = normalize_entity_key(supervisor_name);
+        let cab_key = normalize_override_cabang_key(Some(cabang));
 
         self.stores
             .iter()
             .filter(|st| {
-                if check_cabang {
-                    let sc = st.cabang.as_deref().unwrap_or("").trim();
-                    if !sc.eq_ignore_ascii_case(cabang) {
+                if !cab_key.is_empty() {
+                    let st_cab_key = normalize_override_cabang_key(st.cabang.as_deref());
+                    if st_cab_key != cab_key {
                         return false;
                     }
                 }
@@ -647,7 +946,7 @@ impl MasterCacheData {
                 } else {
                     st.nama_am.as_deref().unwrap_or("")
                 };
-                target.trim().to_lowercase() == sup_lower
+                normalize_entity_key(target) == sup_key
             })
             .collect()
     }
@@ -994,6 +1293,25 @@ pub async fn insert_workflow_nodes_tx(
 }
 
 pub async fn ensure_workflow_nodes_table(pool: &DbPool) -> Result<(), String> {
+    let exists: bool = sqlx::query_scalar(
+        "SELECT to_regclass('public.pengajuan_workflow_nodes') IS NOT NULL",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap_or(false);
+
+    if exists {
+        let has_rows: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM public.pengajuan_workflow_nodes LIMIT 1)",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap_or(false);
+        if has_rows {
+            return Ok(());
+        }
+    }
+
     sqlx::query(
         r#"
         CREATE TABLE IF NOT EXISTS public.pengajuan_workflow_nodes (
@@ -1054,6 +1372,25 @@ pub async fn ensure_workflow_nodes_table(pool: &DbPool) -> Result<(), String> {
 }
 
 pub async fn ensure_upload_schedule_tables(pool: &DbPool) -> Result<(), String> {
+    let all_exist: bool = sqlx::query_scalar(
+        "SELECT (to_regclass('public.upload_schedule_members') IS NOT NULL AND to_regclass('public.upload_shift_schedules') IS NOT NULL AND to_regclass('public.upload_activity_logs') IS NOT NULL)",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap_or(false);
+
+    if all_exist {
+        let has_members: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM public.upload_schedule_members LIMIT 1)",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap_or(false);
+        if has_members {
+            return Ok(());
+        }
+    }
+
     let ddls = [
         r#"
         CREATE TABLE IF NOT EXISTS public.upload_schedule_members (
@@ -1339,6 +1676,283 @@ async fn fetch_wa_templates(pool: &DbPool) -> Result<(Vec<WaTemplateRow>, bool),
     }
 }
 
+pub fn normalize_override_cabang_key(raw: Option<&str>) -> String {
+    match raw.map(str::trim).filter(|s| !s.is_empty() && *s != "-") {
+        Some(s) => normalize_entity_key(s),
+        None => String::new(),
+    }
+}
+
+fn build_override_indices(
+    rows: &[ContactPhoneOverrideRow],
+) -> (
+    HashMap<(String, String, String), String>,
+    HashMap<(String, String), Vec<(String, String)>>,
+) {
+    let mut exact = HashMap::with_capacity(rows.len());
+    let mut by_target: HashMap<(String, String), Vec<(String, String)>> = HashMap::new();
+    for r in rows {
+        let sc = r.scope.trim().to_lowercase();
+        let ck = normalize_override_cabang_key(Some(&r.cabang_key));
+        let tk = normalize_entity_key(&r.target_key);
+        let phone = r.phone.trim();
+        if sc.is_empty() || tk.is_empty() || phone.is_empty() {
+            continue;
+        }
+        exact.insert((sc.clone(), ck.clone(), tk.clone()), phone.to_string());
+        let list = by_target.entry((sc, tk)).or_default();
+        if let Some(slot) = list.iter_mut().find(|(c, _)| c == &ck) {
+            slot.1 = phone.to_string();
+        } else {
+            list.push((ck, phone.to_string()));
+        }
+    }
+    (exact, by_target)
+}
+
+fn lookup_override_value<'a>(
+    exact: &'a HashMap<(String, String, String), String>,
+    by_target: &'a HashMap<(String, String), Vec<(String, String)>>,
+    scope: &str,
+    cab_key: &str,
+    target_key: &str,
+) -> Option<&'a str> {
+    if let Some(p) = exact.get(&(scope.to_string(), cab_key.to_string(), target_key.to_string())) {
+        return Some(p.as_str());
+    }
+    if !cab_key.is_empty() {
+        if let Some(p) = exact.get(&(scope.to_string(), String::new(), target_key.to_string())) {
+            return Some(p.as_str());
+        }
+    }
+    if let Some(list) = by_target.get(&(scope.to_string(), target_key.to_string())) {
+        if list.len() == 1 {
+            return Some(list[0].1.as_str());
+        }
+    }
+    None
+}
+
+fn apply_overrides_to_stores(
+    stores: &mut [MasterTokoRow],
+    exact: &HashMap<(String, String, String), String>,
+    by_target: &HashMap<(String, String), Vec<(String, String)>>,
+) {
+    for st in stores {
+        let kt_key = normalize_entity_key(&st.kode_toko);
+        if let Some(p) = exact.get(&("toko".to_string(), String::new(), kt_key)) {
+            st.no_toko = Some(p.clone());
+        }
+        let cab_key = normalize_override_cabang_key(st.cabang.as_deref());
+        if let Some(ac_key) = st
+            .nama_ac
+            .as_deref()
+            .map(normalize_entity_key)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(p) = lookup_override_value(exact, by_target, "ac", &cab_key, &ac_key) {
+                st.no_ac = Some(p.to_string());
+            }
+        }
+        if let Some(am_key) = st
+            .nama_am
+            .as_deref()
+            .map(normalize_entity_key)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(p) = lookup_override_value(exact, by_target, "am", &cab_key, &am_key) {
+                st.no_am = Some(p.to_string());
+            }
+        }
+    }
+}
+
+pub async fn ensure_contact_overrides_table(pool: &DbPool) -> Result<(), String> {
+    static ENSURED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+    ENSURED
+        .get_or_try_init(|| async {
+            let exists: bool = sqlx::query_scalar(
+                "SELECT to_regclass('public.contact_phone_overrides') IS NOT NULL",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap_or(false);
+            if exists {
+                return Ok::<(), String>(());
+            }
+
+            sqlx::query(
+                r#"
+                CREATE TABLE IF NOT EXISTS public.contact_phone_overrides (
+                  scope TEXT NOT NULL CHECK (scope IN ('ac', 'am', 'toko')),
+                  cabang_key TEXT NOT NULL DEFAULT '',
+                  target_key TEXT NOT NULL,
+                  phone TEXT NOT NULL,
+                  updated_by TEXT,
+                  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                  PRIMARY KEY (scope, cabang_key, target_key)
+                )
+                "#,
+            )
+            .execute(pool)
+            .await
+            .map_err(|e| format!("create contact_phone_overrides: {e}"))?;
+
+            let _ = sqlx::query(
+                "CREATE INDEX IF NOT EXISTS idx_contact_phone_overrides_scope_target ON public.contact_phone_overrides (scope, target_key)",
+            )
+            .execute(pool)
+            .await;
+
+            let _ = sqlx::query(
+                "ALTER TABLE public.contact_phone_overrides ENABLE ROW LEVEL SECURITY",
+            )
+            .execute(pool)
+            .await;
+
+            Ok::<(), String>(())
+        })
+        .await
+        .map(|_| ())
+}
+
+pub async fn upsert_contact_override_sql(
+    pool: &DbPool,
+    scope: &str,
+    cabang_key: &str,
+    target_key: &str,
+    phone: &str,
+    updated_by: Option<&str>,
+) -> Result<(), String> {
+    ensure_contact_overrides_table(pool).await?;
+    sqlx::query(
+        r#"
+        INSERT INTO public.contact_phone_overrides (scope, cabang_key, target_key, phone, updated_by, updated_at)
+        VALUES ($1, $2, $3, $4, $5, now())
+        ON CONFLICT (scope, cabang_key, target_key) DO UPDATE
+        SET phone = EXCLUDED.phone,
+            updated_by = EXCLUDED.updated_by,
+            updated_at = now()
+        "#,
+    )
+    .bind(scope.trim().to_lowercase())
+    .bind(cabang_key.trim().to_uppercase())
+    .bind(normalize_entity_key(target_key))
+    .bind(phone.trim())
+    .bind(updated_by)
+    .execute(pool)
+    .await
+    .map_err(|e| format!("upsert contact_phone_overrides: {e}"))?;
+    Ok(())
+}
+
+pub async fn delete_contact_override_sql(
+    pool: &DbPool,
+    scope: &str,
+    cabang_key: &str,
+    target_key: &str,
+) -> Result<(), String> {
+    ensure_contact_overrides_table(pool).await?;
+    sqlx::query(
+        r#"
+        DELETE FROM public.contact_phone_overrides
+        WHERE scope = $1 AND cabang_key = $2 AND target_key = $3
+        "#,
+    )
+    .bind(scope.trim().to_lowercase())
+    .bind(cabang_key.trim().to_uppercase())
+    .bind(normalize_entity_key(target_key))
+    .execute(pool)
+    .await
+    .map_err(|e| format!("delete contact_phone_overrides: {e}"))?;
+    Ok(())
+}
+
+/// Terapkan ulang semua nomor override permanen ke `public.master_toko` setelah upload CSV kontak,
+/// agar upload ulang file kontak lama/kosong tidak pernah menimpa nomor yang sudah diperbarui PIC.
+pub async fn apply_contact_overrides_to_master_sql(pool: &DbPool) -> Result<u64, String> {
+    ensure_contact_overrides_table(pool).await?;
+    let mut updated: u64 = 0;
+
+    let toko_res = sqlx::query(
+        r#"
+        UPDATE public.master_toko mt
+        SET no_toko = ov.phone, updated_at = now()
+        FROM public.contact_phone_overrides ov
+        WHERE ov.scope = 'toko'
+          AND ov.target_key = REGEXP_REPLACE(UPPER(BTRIM(mt.kode_toko)), '\s+', ' ', 'g')
+          AND COALESCE(mt.no_toko, '') IS DISTINCT FROM ov.phone
+        "#,
+    )
+    .execute(pool)
+    .await
+    .map_err(|e| format!("reapply toko overrides: {e}"))?;
+    updated += toko_res.rows_affected();
+
+    let ac_res = sqlx::query(
+        r#"
+        UPDATE public.master_toko mt
+        SET no_ac = ov.phone, updated_at = now()
+        FROM public.contact_phone_overrides ov
+        WHERE ov.scope = 'ac'
+          AND ov.target_key = REGEXP_REPLACE(UPPER(BTRIM(COALESCE(mt.nama_ac, ''))), '\s+', ' ', 'g')
+          AND (
+            ov.cabang_key = ''
+            OR ov.cabang_key = REGEXP_REPLACE(UPPER(BTRIM(COALESCE(mt.cabang, ''))), '\s+', ' ', 'g')
+          )
+          AND COALESCE(mt.no_ac, '') IS DISTINCT FROM ov.phone
+        "#,
+    )
+    .execute(pool)
+    .await
+    .map_err(|e| format!("reapply ac overrides: {e}"))?;
+    updated += ac_res.rows_affected();
+
+    let am_res = sqlx::query(
+        r#"
+        UPDATE public.master_toko mt
+        SET no_am = ov.phone, updated_at = now()
+        FROM public.contact_phone_overrides ov
+        WHERE ov.scope = 'am'
+          AND ov.target_key = REGEXP_REPLACE(UPPER(BTRIM(COALESCE(mt.nama_am, ''))), '\s+', ' ', 'g')
+          AND (
+            ov.cabang_key = ''
+            OR ov.cabang_key = REGEXP_REPLACE(UPPER(BTRIM(COALESCE(mt.cabang, ''))), '\s+', ' ', 'g')
+          )
+          AND COALESCE(mt.no_am, '') IS DISTINCT FROM ov.phone
+        "#,
+    )
+    .execute(pool)
+    .await
+    .map_err(|e| format!("reapply am overrides: {e}"))?;
+    updated += am_res.rows_affected();
+
+    Ok(updated)
+}
+
+async fn fetch_contact_overrides(pool: &DbPool) -> Vec<ContactPhoneOverrideRow> {
+    // Jalur baca murni (tanpa DDL/lock): jika tabel belum ada, langsung kembalikan kosong.
+    let exists: bool = sqlx::query_scalar(
+        "SELECT to_regclass('public.contact_phone_overrides') IS NOT NULL",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap_or(false);
+    if !exists {
+        return Vec::new();
+    }
+    sqlx::query_as::<_, ContactPhoneOverrideRow>(
+        r#"
+        SELECT scope, cabang_key, target_key, phone, updated_by, updated_at
+        FROM public.contact_phone_overrides
+        ORDER BY updated_at ASC
+        "#,
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default()
+}
+
 async fn fetch_stores(pool: &DbPool) -> Result<Vec<MasterTokoRow>, String> {
     let full = sqlx::query_as::<_, MasterTokoRow>(
         r#"
@@ -1428,5 +2042,40 @@ mod tests {
             assert!(g.get_store("1A01").is_none());
             assert!(g.supervisors.is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn contact_override_persists_over_master_and_handles_extra_spaces() {
+        let cache = MasterCache::new();
+        let store = MasterTokoRow {
+            kode_toko: "2S77".to_string(),
+            nama_toko: "ALFAMART DEMO".to_string(),
+            no_toko: Some("08111111111".to_string()),
+            cabang: None,
+            tipe_toko: Some("REG".to_string()),
+            nama_ac: Some("BUDI  SANTOSO".to_string()),
+            no_ac: Some("08222222222".to_string()),
+            nama_am: Some("ANDI WIJAYA".to_string()),
+            no_am: None,
+            updated_at: Some(Utc::now()),
+        };
+
+        cache.upsert_store_in_ram(store).await;
+        cache
+            .set_contact_override_in_ram("ac", "JAKARTA TIMUR", "BUDI SANTOSO", Some("08999999999"))
+            .await;
+
+        let g = cache.read().await;
+        assert_eq!(
+            g.resolve_contact_phone("ac", Some("JAKARTA TIMUR"), Some("Budi   Santoso"), Some("2S77"))
+                .as_deref(),
+            Some("08999999999")
+        );
+        // Fallback unik lintas-cabang saat cabang di tiket berbeda / cabang di master_toko NULL
+        assert_eq!(
+            g.resolve_contact_phone("ac", Some("DC CIKOKOL"), Some("BUDI SANTOSO"), Some("2S77"))
+                .as_deref(),
+            Some("08999999999")
+        );
     }
 }

@@ -205,6 +205,15 @@ pub fn clean_opt_str(val: Option<String>) -> Option<String> {
     })
 }
 
+/// Normalisasi nama AC / AM / Cabang / Kode Toko untuk pencocokan lintas tabel:
+/// trim, gabungkan spasi berlebih menjadi 1 spasi, dan uppercase.
+pub fn normalize_entity_key(raw: &str) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_uppercase()
+}
+
 // ============================================================================
 // Database Row & API DTO Structs
 // ============================================================================
@@ -248,6 +257,16 @@ pub struct MasterTokoRow {
     pub nama_am: Option<String>,
     pub no_am: Option<String>,
     pub updated_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, FromRow)]
+pub struct ContactPhoneOverrideRow {
+    pub scope: String,
+    pub cabang_key: String,
+    pub target_key: String,
+    pub phone: String,
+    pub updated_by: Option<String>,
+    pub updated_at: DateTime<Utc>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, FromRow)]

@@ -21,12 +21,15 @@ use uuid::Uuid;
 
 use crate::{
     auth::require_ho_session,
-    cache::{default_workflow_nodes, MasterCacheData},
+    cache::{
+        default_workflow_nodes, normalize_override_cabang_key, upsert_contact_override_sql,
+        MasterCacheData,
+    },
     error::HoError,
     models::{
-        clean_opt_str, is_ticket_done, normalize_phone,
-        parse_date_or_today, shift_date, today_date_wib, today_string_wib, MonitoringTicketDto,
-        SnapshotTicketRow, SubmissionLogRow, WaTemplateRow,
+        clean_opt_str, is_ticket_done, normalize_entity_key, normalize_phone, parse_date_or_today,
+        shift_date, today_date_wib, today_string_wib, MonitoringTicketDto, SnapshotTicketRow,
+        SubmissionLogRow, WaTemplateRow,
     },
     routes::{ho_auth::normalize_preferences_json, AppState},
     ticket_cache::{
@@ -37,48 +40,43 @@ use crate::{
     },
 };
 
-fn build_ac_phone_lookup(master: &MasterCacheData) -> HashMap<(String, String), String> {
-    let mut map = HashMap::new();
-    for st in &master.stores {
-        let Some(ref phone) = st.no_ac.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        let Some(ref ac) = st.nama_ac.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        let cab = st
-            .cabang
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("-")
-            .to_uppercase();
-        map.entry((cab, ac.to_uppercase()))
-            .or_insert_with(|| (*phone).to_string());
-    }
-    map
-}
-
 fn enrich_ticket_dto_from_master(dto: &mut MonitoringTicketDto, master: &MasterCacheData) {
-    let Some(ref code) = dto.kode_toko else {
-        return;
-    };
-    if let Some(st) = master.get_store(code) {
-        if st.no_toko.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
-            dto.no_toko = st.no_toko.clone();
+    let kt_opt = dto
+        .kode_toko
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(code) = kt_opt {
+        if let Some(st) = master.get_store(code) {
+            if st.nama_ac.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+                dto.nama_ac = st.nama_ac.clone();
+            }
+            if st.nama_am.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+                dto.nama_am = st.nama_am.clone();
+            }
         }
-        if st.nama_ac.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
-            dto.nama_ac = st.nama_ac.clone();
-        }
-        if st.no_ac.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
-            dto.no_ac = st.no_ac.clone();
-        }
-        if st.nama_am.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
-            dto.nama_am = st.nama_am.clone();
-        }
-        if st.no_am.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
-            dto.no_am = st.no_am.clone();
-        }
+    }
+
+    if let Some(phone) =
+        master.resolve_contact_phone("toko", dto.cabang.as_deref(), None, kt_opt)
+    {
+        dto.no_toko = Some(phone);
+    }
+    if let Some(phone) = master.resolve_contact_phone(
+        "ac",
+        dto.cabang.as_deref(),
+        dto.nama_ac.as_deref(),
+        kt_opt,
+    ) {
+        dto.no_ac = Some(phone);
+    }
+    if let Some(phone) = master.resolve_contact_phone(
+        "am",
+        dto.cabang.as_deref(),
+        dto.nama_am.as_deref(),
+        kt_opt,
+    ) {
+        dto.no_am = Some(phone);
     }
 }
 
@@ -291,22 +289,43 @@ pub async fn grouped(
         let cache = state.cache.read().await;
         for row in &mut rows {
             if let Some(st) = cache.get_store(&row.kode_toko) {
-                if st.no_ac.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
-                    row.no_ac = st.no_ac.clone();
+                if st.nama_ac.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+                    row.nama_ac = st.nama_ac.clone().unwrap_or_default();
                 }
-                if st.no_am.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
-                    row.no_am = st.no_am.clone();
+                if st.nama_am.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+                    row.nama_am = st.nama_am.clone().unwrap_or_default();
                 }
+            }
+            if let Some(phone) = cache.resolve_contact_phone(
+                "ac",
+                Some(&row.cabang),
+                Some(&row.nama_ac),
+                Some(&row.kode_toko),
+            ) {
+                row.no_ac = Some(phone);
+            }
+            if let Some(phone) = cache.resolve_contact_phone(
+                "am",
+                Some(&row.cabang),
+                Some(&row.nama_am),
+                Some(&row.kode_toko),
+            ) {
+                row.no_am = Some(phone);
             }
         }
         (rows.into_iter().map(|r| json!(r)).collect(), total)
     } else {
         let (mut rows, total) = compute_multi_day_ac_recap(&days, &filter, page, page_size);
         let cache = state.cache.read().await;
-        let ac_lookup = build_ac_phone_lookup(&cache);
+        let (ac_by_cab, ac_by_unique_name) = cache.build_phone_lookup("ac");
         for row in &mut rows {
-            let key = (row.cabang.trim().to_uppercase(), row.nama_ac.trim().to_uppercase());
-            if let Some(live_phone) = ac_lookup.get(&key) {
+            let cab_key = normalize_override_cabang_key(Some(&row.cabang));
+            let name_key = normalize_entity_key(&row.nama_ac);
+            if let Some(live_phone) = ac_by_cab
+                .get(&(cab_key, name_key.clone()))
+                .or_else(|| ac_by_cab.get(&(String::new(), name_key.clone())))
+                .or_else(|| ac_by_unique_name.get(&name_key).and_then(|v| v.as_ref()))
+            {
                 row.no_ac = Some(live_phone.clone());
             }
         }
@@ -1457,7 +1476,7 @@ pub async fn list_special_requests(
     };
     let proofs_map = state.proofs.get_proofs_map(&state.pool, &proof_dates).await;
 
-    let (active_pics, workflow_nodes, dropdowns, ac_phone_map, am_phone_map) = {
+    let (active_pics, workflow_nodes, dropdowns, ac_by_cab, ac_by_unique, am_by_cab, am_by_unique) = {
         let cache = state.cache.read().await;
         let pics: Vec<String> = cache
             .users
@@ -1471,41 +1490,34 @@ pub async fn list_special_requests(
             cache.workflow_nodes.clone()
         };
         let dd = cache.active_grouped_dropdowns();
-        let mut ac_phones: HashMap<String, String> = HashMap::new();
-        let mut am_phones: HashMap<String, String> = HashMap::new();
-        for s in &cache.stores {
-            if let (Some(ac), Some(no)) = (
-                s.nama_ac.as_deref().map(str::trim).filter(|v| !v.is_empty()),
-                s.no_ac.as_deref().map(str::trim).filter(|v| !v.is_empty()),
-            ) {
-                ac_phones.entry(ac.to_uppercase()).or_insert_with(|| no.to_string());
-            }
-            if let (Some(am), Some(no)) = (
-                s.nama_am.as_deref().map(str::trim).filter(|v| !v.is_empty()),
-                s.no_am.as_deref().map(str::trim).filter(|v| !v.is_empty()),
-            ) {
-                am_phones.entry(am.to_uppercase()).or_insert_with(|| no.to_string());
-            }
-        }
-        (pics, nodes, dd, ac_phones, am_phones)
+        let (ac_cab, ac_uniq) = cache.build_phone_lookup("ac");
+        let (am_cab, am_uniq) = cache.build_phone_lookup("am");
+        (pics, nodes, dd, ac_cab, ac_uniq, am_cab, am_uniq)
     };
 
     let yesterday_str = yesterday.format("%Y-%m-%d").to_string();
     let enriched_items: Vec<Value> = filtered
         .into_iter()
         .map(|mut item| {
-            if item.no_ac.as_deref().map(str::trim).unwrap_or("").is_empty() {
-                if let Some(ac_name) = item.nama_ac.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    if let Some(found_phone) = ac_phone_map.get(&ac_name.to_uppercase()) {
-                        item.no_ac = Some(found_phone.clone());
-                    }
+            // Nomor override permanen & master_toko selalu menang atas snapshot tiket lama
+            if let Some(ac_name) = item.nama_ac.as_deref().map(normalize_entity_key).filter(|s| !s.is_empty()) {
+                let cab_key = normalize_override_cabang_key(item.cabang.as_deref());
+                if let Some(found_phone) = ac_by_cab
+                    .get(&(cab_key, ac_name.clone()))
+                    .or_else(|| ac_by_cab.get(&(String::new(), ac_name.clone())))
+                    .or_else(|| ac_by_unique.get(&ac_name).and_then(|v| v.as_ref()))
+                {
+                    item.no_ac = Some(found_phone.clone());
                 }
             }
-            if item.no_am.as_deref().map(str::trim).unwrap_or("").is_empty() {
-                if let Some(am_name) = item.nama_am.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    if let Some(found_phone) = am_phone_map.get(&am_name.to_uppercase()) {
-                        item.no_am = Some(found_phone.clone());
-                    }
+            if let Some(am_name) = item.nama_am.as_deref().map(normalize_entity_key).filter(|s| !s.is_empty()) {
+                let cab_key = normalize_override_cabang_key(item.cabang.as_deref());
+                if let Some(found_phone) = am_by_cab
+                    .get(&(cab_key, am_name.clone()))
+                    .or_else(|| am_by_cab.get(&(String::new(), am_name.clone())))
+                    .or_else(|| am_by_unique.get(&am_name).and_then(|v| v.as_ref()))
+                {
+                    item.no_am = Some(found_phone.clone());
                 }
             }
             let key = format!("{}|{}|{}", item.tanggal, item.tipe.trim(), item.shipment.trim());
@@ -1700,10 +1712,9 @@ pub async fn focus_detail(
         }
 
         let mut dto = MonitoringTicketDto::from_snapshot(row.clone(), lp.as_deref());
-        if let Some(ref st) = store_contact {
-            if dto.kode_toko.as_deref().map(|k| k.eq_ignore_ascii_case(&st.kode_toko)).unwrap_or(false) {
-                dto.no_toko = normalize_phone(st.no_toko.as_deref());
-            }
+        {
+            let cache = state.cache.read().await;
+            enrich_ticket_dto_from_master(&mut dto, &cache);
         }
         let key = format!("{}|{}|{}", row.tanggal, row.tipe.trim(), row.shipment.trim());
         let proof_val = proofs_map
@@ -1773,15 +1784,60 @@ pub async fn focus_detail(
     };
 
     let first_row = matched_rows.first().map(|(r, _, _)| r);
+    let resolved_cab = store_contact
+        .as_ref()
+        .and_then(|s| s.cabang.clone())
+        .or_else(|| first_row.and_then(|r| r.cabang.clone()))
+        .or_else(|| if cabang_q.is_empty() { None } else { Some(cabang_q.to_string()) });
+    let resolved_ac = store_contact
+        .as_ref()
+        .and_then(|s| s.nama_ac.clone())
+        .or_else(|| first_row.and_then(|r| r.nama_ac.clone()))
+        .or_else(|| if nama_ac_q.is_empty() { None } else { Some(nama_ac_q.to_string()) });
+    let resolved_am = store_contact
+        .as_ref()
+        .and_then(|s| s.nama_am.clone())
+        .or_else(|| first_row.and_then(|r| r.nama_am.clone()));
+    let resolved_kt = store_contact
+        .as_ref()
+        .map(|s| s.kode_toko.clone())
+        .or_else(|| first_row.and_then(|r| r.kode_toko.clone()))
+        .or_else(|| if kode_toko_q.is_empty() { None } else { Some(kode_toko_q.clone()) });
+
+    let (live_no_toko, live_no_ac, live_no_am) = {
+        let cache = state.cache.read().await;
+        (
+            cache
+                .resolve_contact_phone("toko", resolved_cab.as_deref(), None, resolved_kt.as_deref())
+                .and_then(|p| normalize_phone(Some(&p))),
+            cache
+                .resolve_contact_phone(
+                    "ac",
+                    resolved_cab.as_deref(),
+                    resolved_ac.as_deref(),
+                    resolved_kt.as_deref(),
+                )
+                .and_then(|p| normalize_phone(Some(&p))),
+            cache
+                .resolve_contact_phone(
+                    "am",
+                    resolved_cab.as_deref(),
+                    resolved_am.as_deref(),
+                    resolved_kt.as_deref(),
+                )
+                .and_then(|p| normalize_phone(Some(&p))),
+        )
+    };
+
     let contacts = json!({
-        "kode_toko": store_contact.as_ref().map(|s| s.kode_toko.clone()).or_else(|| first_row.and_then(|r| r.kode_toko.clone())).or_else(|| if kode_toko_q.is_empty() { None } else { Some(kode_toko_q.clone()) }),
+        "kode_toko": resolved_kt,
         "nama_toko": store_contact.as_ref().map(|s| s.nama_toko.clone()).or_else(|| first_row.and_then(|r| r.nama_toko.clone())),
-        "no_toko": store_contact.as_ref().and_then(|s| normalize_phone(s.no_toko.as_deref())),
-        "cabang": store_contact.as_ref().and_then(|s| s.cabang.clone()).or_else(|| first_row.and_then(|r| r.cabang.clone())).or_else(|| if cabang_q.is_empty() { None } else { Some(cabang_q.to_string()) }),
-        "nama_ac": store_contact.as_ref().and_then(|s| s.nama_ac.clone()).or_else(|| first_row.and_then(|r| r.nama_ac.clone())).or_else(|| if nama_ac_q.is_empty() { None } else { Some(nama_ac_q.to_string()) }),
-        "no_ac": store_contact.as_ref().and_then(|s| normalize_phone(s.no_ac.as_deref())).or_else(|| first_row.and_then(|r| normalize_phone(r.no_ac.as_deref()))),
-        "nama_am": store_contact.as_ref().and_then(|s| s.nama_am.clone()).or_else(|| first_row.and_then(|r| r.nama_am.clone())),
-        "no_am": store_contact.as_ref().and_then(|s| normalize_phone(s.no_am.as_deref())).or_else(|| first_row.and_then(|r| normalize_phone(r.no_am.as_deref()))),
+        "no_toko": live_no_toko,
+        "cabang": resolved_cab,
+        "nama_ac": resolved_ac,
+        "no_ac": live_no_ac.or_else(|| first_row.and_then(|r| normalize_phone(r.no_ac.as_deref()))),
+        "nama_am": resolved_am,
+        "no_am": live_no_am.or_else(|| first_row.and_then(|r| normalize_phone(r.no_am.as_deref()))),
         "pic": first_row.and_then(|r| r.pic.clone()),
     });
 
@@ -2156,56 +2212,135 @@ pub async fn update_contact_phone(
     let recent_cutoff = shift_date(today_date_wib(), -2);
     let mut updated_stores_count: u64 = 0;
     let mut updated_tickets_count: u64 = 0;
+    let mut persisted_override = false;
+
+    let cab_norm_key = normalize_override_cabang_key(cab_clean.as_deref());
+    let cab_opt_norm: Option<&str> = if cab_norm_key.is_empty() {
+        None
+    } else {
+        Some(cab_norm_key.as_str())
+    };
+    let ac_norm_key = ac_clean.as_deref().map(normalize_entity_key);
+    let am_norm_key = am_clean.as_deref().map(normalize_entity_key);
+    let kt_norm_key = kt_clean.as_deref().map(normalize_entity_key);
 
     match scope.as_str() {
         "ac" => {
-            if let Some(ref ac) = ac_clean {
+            if let Some(ref ac_key) = ac_norm_key {
+                if upsert_contact_override_sql(
+                    &state.pool,
+                    "ac",
+                    &cab_norm_key,
+                    ac_key,
+                    &normalized,
+                    Some(&session.nama),
+                )
+                .await
+                .is_ok()
+                {
+                    persisted_override = true;
+                    state
+                        .cache
+                        .set_contact_override_in_ram("ac", &cab_norm_key, ac_key, Some(&normalized))
+                        .await;
+                }
+
                 let res = sqlx::query(
                     r#"
                     UPDATE public.master_toko
                     SET no_ac = $1, updated_at = now()
-                    WHERE UPPER(TRIM(COALESCE(nama_ac, ''))) = UPPER(TRIM($2))
-                      AND ($3::TEXT IS NULL OR UPPER(TRIM(COALESCE(cabang, ''))) = UPPER(TRIM($3)))
+                    WHERE REGEXP_REPLACE(UPPER(BTRIM(COALESCE(nama_ac, ''))), '\s+', ' ', 'g') = $2
+                      AND ($3::TEXT IS NULL OR REGEXP_REPLACE(UPPER(BTRIM(COALESCE(cabang, ''))), '\s+', ' ', 'g') = $3)
                     "#,
                 )
                 .bind(&normalized)
-                .bind(ac)
-                .bind(&cab_clean)
+                .bind(ac_key)
+                .bind(cab_opt_norm)
                 .execute(&state.pool)
                 .await
                 .map_err(|e| HoError::internal("memperbarui nomor AC di master_toko", e))?;
                 updated_stores_count += res.rows_affected();
 
+                if updated_stores_count == 0 && cab_opt_norm.is_some() {
+                    let distinct_cabs: Vec<String> = sqlx::query_scalar(
+                        r#"
+                        SELECT DISTINCT REGEXP_REPLACE(UPPER(BTRIM(cabang)), '\s+', ' ', 'g')
+                        FROM public.master_toko
+                        WHERE REGEXP_REPLACE(UPPER(BTRIM(COALESCE(nama_ac, ''))), '\s+', ' ', 'g') = $1
+                          AND NULLIF(BTRIM(COALESCE(cabang, '')), '') IS NOT NULL
+                        "#,
+                    )
+                    .bind(ac_key)
+                    .fetch_all(&state.pool)
+                    .await
+                    .unwrap_or_default();
+
+                    if distinct_cabs.len() <= 1 {
+                        let fb = sqlx::query(
+                            r#"
+                            UPDATE public.master_toko
+                            SET no_ac = $1, updated_at = now()
+                            WHERE REGEXP_REPLACE(UPPER(BTRIM(COALESCE(nama_ac, ''))), '\s+', ' ', 'g') = $2
+                            "#,
+                        )
+                        .bind(&normalized)
+                        .bind(ac_key)
+                        .execute(&state.pool)
+                        .await
+                        .map_err(|e| HoError::internal("memperbarui nomor AC (fallback) di master_toko", e))?;
+                        updated_stores_count += fb.rows_affected();
+
+                        let extra_cab_key = distinct_cabs.first().map(String::as_str).unwrap_or("");
+                        if upsert_contact_override_sql(
+                            &state.pool,
+                            "ac",
+                            extra_cab_key,
+                            ac_key,
+                            &normalized,
+                            Some(&session.nama),
+                        )
+                        .await
+                        .is_ok()
+                        {
+                            persisted_override = true;
+                            state
+                                .cache
+                                .set_contact_override_in_ram("ac", extra_cab_key, ac_key, Some(&normalized))
+                                .await;
+                        }
+                    }
+                }
+
                 let tres = sqlx::query(
                     r#"
                     UPDATE public.monitoring_tickets
-                    SET no_ac = $1
+                    SET no_ac = $1, updated_at = now()
                     WHERE tanggal >= $2
-                      AND UPPER(TRIM(COALESCE(nama_ac, ''))) = UPPER(TRIM($3))
-                      AND ($4::TEXT IS NULL OR UPPER(TRIM(COALESCE(cabang, ''))) = UPPER(TRIM($4)))
+                      AND REGEXP_REPLACE(UPPER(BTRIM(COALESCE(nama_ac, ''))), '\s+', ' ', 'g') = $3
+                      AND ($4::TEXT IS NULL OR REGEXP_REPLACE(UPPER(BTRIM(COALESCE(cabang, ''))), '\s+', ' ', 'g') = $4)
                     "#,
                 )
                 .bind(&normalized)
                 .bind(recent_cutoff)
-                .bind(ac)
-                .bind(&cab_clean)
+                .bind(ac_key)
+                .bind(cab_opt_norm)
                 .execute(&state.pool)
                 .await
                 .map_err(|e| HoError::internal("memperbarui nomor AC di tiket terbaru", e))?;
                 updated_tickets_count += tres.rows_affected();
             }
 
-            if let Some(ref kt) = kt_clean {
+            if let Some(ref kt_key) = kt_norm_key {
                 if updated_stores_count == 0 {
                     let res = sqlx::query(
                         r#"
                         UPDATE public.master_toko
                         SET no_ac = $1, updated_at = now()
-                        WHERE UPPER(TRIM(kode_toko)) = UPPER(TRIM($2))
+                        WHERE REGEXP_REPLACE(UPPER(BTRIM(kode_toko)), '\s+', ' ', 'g') = $2
                         "#,
                     )
                     .bind(&normalized)
-                    .bind(kt)
+                    .bind(kt_key)
                     .execute(&state.pool)
                     .await
                     .map_err(|e| HoError::internal("memperbarui nomor AC toko di master_toko", e))?;
@@ -2215,14 +2350,14 @@ pub async fn update_contact_phone(
                     let tres = sqlx::query(
                         r#"
                         UPDATE public.monitoring_tickets
-                        SET no_ac = $1
+                        SET no_ac = $1, updated_at = now()
                         WHERE tanggal >= $2
-                          AND UPPER(TRIM(COALESCE(kode_toko, ''))) = UPPER(TRIM($3))
+                          AND REGEXP_REPLACE(UPPER(BTRIM(COALESCE(kode_toko, ''))), '\s+', ' ', 'g') = $3
                         "#,
                     )
                     .bind(&normalized)
                     .bind(recent_cutoff)
-                    .bind(kt)
+                    .bind(kt_key)
                     .execute(&state.pool)
                     .await
                     .map_err(|e| HoError::internal("memperbarui nomor AC toko di tiket", e))?;
@@ -2231,53 +2366,157 @@ pub async fn update_contact_phone(
             }
         }
         "am" => {
-            if let Some(ref am) = am_clean {
+            if let Some(ref am_key) = am_norm_key {
+                if upsert_contact_override_sql(
+                    &state.pool,
+                    "am",
+                    &cab_norm_key,
+                    am_key,
+                    &normalized,
+                    Some(&session.nama),
+                )
+                .await
+                .is_ok()
+                {
+                    persisted_override = true;
+                    state
+                        .cache
+                        .set_contact_override_in_ram("am", &cab_norm_key, am_key, Some(&normalized))
+                        .await;
+                }
+
                 let res = sqlx::query(
                     r#"
                     UPDATE public.master_toko
                     SET no_am = $1, updated_at = now()
-                    WHERE UPPER(TRIM(COALESCE(nama_am, ''))) = UPPER(TRIM($2))
-                      AND ($3::TEXT IS NULL OR UPPER(TRIM(COALESCE(cabang, ''))) = UPPER(TRIM($3)))
+                    WHERE REGEXP_REPLACE(UPPER(BTRIM(COALESCE(nama_am, ''))), '\s+', ' ', 'g') = $2
+                      AND ($3::TEXT IS NULL OR REGEXP_REPLACE(UPPER(BTRIM(COALESCE(cabang, ''))), '\s+', ' ', 'g') = $3)
                     "#,
                 )
                 .bind(&normalized)
-                .bind(am)
-                .bind(&cab_clean)
+                .bind(am_key)
+                .bind(cab_opt_norm)
                 .execute(&state.pool)
                 .await
                 .map_err(|e| HoError::internal("memperbarui nomor AM di master_toko", e))?;
                 updated_stores_count += res.rows_affected();
 
+                if updated_stores_count == 0 && cab_opt_norm.is_some() {
+                    let distinct_cabs: Vec<String> = sqlx::query_scalar(
+                        r#"
+                        SELECT DISTINCT REGEXP_REPLACE(UPPER(BTRIM(cabang)), '\s+', ' ', 'g')
+                        FROM public.master_toko
+                        WHERE REGEXP_REPLACE(UPPER(BTRIM(COALESCE(nama_am, ''))), '\s+', ' ', 'g') = $1
+                          AND NULLIF(BTRIM(COALESCE(cabang, '')), '') IS NOT NULL
+                        "#,
+                    )
+                    .bind(am_key)
+                    .fetch_all(&state.pool)
+                    .await
+                    .unwrap_or_default();
+
+                    if distinct_cabs.len() <= 1 {
+                        let fb = sqlx::query(
+                            r#"
+                            UPDATE public.master_toko
+                            SET no_am = $1, updated_at = now()
+                            WHERE REGEXP_REPLACE(UPPER(BTRIM(COALESCE(nama_am, ''))), '\s+', ' ', 'g') = $2
+                            "#,
+                        )
+                        .bind(&normalized)
+                        .bind(am_key)
+                        .execute(&state.pool)
+                        .await
+                        .map_err(|e| HoError::internal("memperbarui nomor AM (fallback) di master_toko", e))?;
+                        updated_stores_count += fb.rows_affected();
+
+                        let extra_cab_key = distinct_cabs.first().map(String::as_str).unwrap_or("");
+                        if upsert_contact_override_sql(
+                            &state.pool,
+                            "am",
+                            extra_cab_key,
+                            am_key,
+                            &normalized,
+                            Some(&session.nama),
+                        )
+                        .await
+                        .is_ok()
+                        {
+                            persisted_override = true;
+                            state
+                                .cache
+                                .set_contact_override_in_ram("am", extra_cab_key, am_key, Some(&normalized))
+                                .await;
+                        }
+                    }
+                }
+
                 let tres = sqlx::query(
                     r#"
                     UPDATE public.monitoring_tickets
-                    SET no_am = $1
+                    SET no_am = $1, updated_at = now()
                     WHERE tanggal >= $2
-                      AND UPPER(TRIM(COALESCE(nama_am, ''))) = UPPER(TRIM($3))
-                      AND ($4::TEXT IS NULL OR UPPER(TRIM(COALESCE(cabang, ''))) = UPPER(TRIM($4)))
+                      AND REGEXP_REPLACE(UPPER(BTRIM(COALESCE(nama_am, ''))), '\s+', ' ', 'g') = $3
+                      AND ($4::TEXT IS NULL OR REGEXP_REPLACE(UPPER(BTRIM(COALESCE(cabang, ''))), '\s+', ' ', 'g') = $4)
                     "#,
                 )
                 .bind(&normalized)
                 .bind(recent_cutoff)
-                .bind(am)
-                .bind(&cab_clean)
+                .bind(am_key)
+                .bind(cab_opt_norm)
                 .execute(&state.pool)
                 .await
                 .map_err(|e| HoError::internal("memperbarui nomor AM di tiket", e))?;
                 updated_tickets_count += tres.rows_affected();
             }
+
+            if let Some(ref kt_key) = kt_norm_key {
+                if updated_stores_count == 0 {
+                    let res = sqlx::query(
+                        r#"
+                        UPDATE public.master_toko
+                        SET no_am = $1, updated_at = now()
+                        WHERE REGEXP_REPLACE(UPPER(BTRIM(kode_toko)), '\s+', ' ', 'g') = $2
+                        "#,
+                    )
+                    .bind(&normalized)
+                    .bind(kt_key)
+                    .execute(&state.pool)
+                    .await
+                    .map_err(|e| HoError::internal("memperbarui nomor AM toko di master_toko", e))?;
+                    updated_stores_count += res.rows_affected();
+                }
+            }
         }
         "toko" => {
-            if let Some(ref kt) = kt_clean {
+            if let Some(ref kt_key) = kt_norm_key {
+                if upsert_contact_override_sql(
+                    &state.pool,
+                    "toko",
+                    "",
+                    kt_key,
+                    &normalized,
+                    Some(&session.nama),
+                )
+                .await
+                .is_ok()
+                {
+                    persisted_override = true;
+                    state
+                        .cache
+                        .set_contact_override_in_ram("toko", "", kt_key, Some(&normalized))
+                        .await;
+                }
+
                 let res = sqlx::query(
                     r#"
                     UPDATE public.master_toko
                     SET no_toko = $1, updated_at = now()
-                    WHERE UPPER(TRIM(kode_toko)) = UPPER(TRIM($2))
+                    WHERE REGEXP_REPLACE(UPPER(BTRIM(kode_toko)), '\s+', ' ', 'g') = $2
                     "#,
                 )
                 .bind(&normalized)
-                .bind(kt)
+                .bind(kt_key)
                 .execute(&state.pool)
                 .await
                 .map_err(|e| HoError::internal("memperbarui nomor WA toko di master_toko", e))?;
@@ -2316,17 +2555,19 @@ pub async fn update_contact_phone(
         ac = ?ac_clean,
         cabang = ?cab_clean,
         phone = %normalized,
+        persisted_override,
         updated_stores_count,
         updated_tickets_count,
         ram_master_hits,
         ram_ticket_hits,
-        "Kontak WA diperbarui oleh PIC untuk dipakai bersama"
+        "Kontak WA diperbarui permanen oleh PIC untuk dipakai bersama"
     );
 
     Ok(Json(json!({
         "ok": true,
         "scope": scope,
         "phone": normalized,
+        "persistedOverride": persisted_override,
         "updatedStoresCount": updated_stores_count,
         "updatedTicketsCount": updated_tickets_count,
         "updatedBy": session.nama,

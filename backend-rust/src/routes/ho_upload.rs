@@ -9,6 +9,7 @@ use sqlx::FromRow;
 
 use crate::{
     auth::{require_ho_session, require_ho_super_admin},
+    cache::apply_contact_overrides_to_master_sql,
     db::DbPool,
     error::HoError,
     gdrive::ProofCache,
@@ -437,23 +438,42 @@ pub async fn upload_tickets(
                 .filter(|s| !s.is_empty())
                 .map(|s| s.to_uppercase());
 
-            let matched_pic = cabang_key
+            let matched_toko = store_key.as_deref().and_then(|k| cache.get_store(k));
+            let resolved_cabang = cabang_key.clone().or_else(|| {
+                matched_toko
+                    .and_then(|t| t.cabang.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_uppercase())
+            });
+            let matched_pic = resolved_cabang
                 .as_deref()
                 .and_then(|c| cache.get_pic_default_for_cabang(c))
                 .map(str::to_string);
-            let matched_toko = store_key.as_deref().and_then(|k| cache.get_store(k));
 
             let nama_ac = matched_toko
                 .and_then(|t| t.nama_ac.clone())
+                .filter(|s| !s.trim().is_empty())
                 .or_else(|| clean_opt_str(row.nama_ac));
-            let no_ac = matched_toko
-                .and_then(|t| t.no_ac.clone())
+            let no_ac = cache
+                .resolve_contact_phone(
+                    "ac",
+                    resolved_cabang.as_deref(),
+                    nama_ac.as_deref(),
+                    store_key.as_deref(),
+                )
                 .or_else(|| clean_opt_str(row.no_ac));
             let nama_am = matched_toko
                 .and_then(|t| t.nama_am.clone())
+                .filter(|s| !s.trim().is_empty())
                 .or_else(|| clean_opt_str(row.nama_am));
-            let no_am = matched_toko
-                .and_then(|t| t.no_am.clone())
+            let no_am = cache
+                .resolve_contact_phone(
+                    "am",
+                    resolved_cabang.as_deref(),
+                    nama_am.as_deref(),
+                    store_key.as_deref(),
+                )
                 .or_else(|| clean_opt_str(row.no_am));
 
             let key = format!("{resolved_tipe}::{}", shipment.to_uppercase());
@@ -466,7 +486,7 @@ pub async fn upload_tickets(
                     shipment,
                     kode_toko: store_key,
                     nama_toko: clean_opt_str(row.nama_toko),
-                    cabang: cabang_key,
+                    cabang: resolved_cabang,
                     region: clean_opt_str(row.region),
                     nama_konsumen: clean_opt_str(row.nama_konsumen),
                     payment: clean_opt_str(row.payment),
@@ -890,11 +910,11 @@ pub async fn upload_contacts(
             ON CONFLICT (kode_toko) DO UPDATE
             SET
               nama_toko = EXCLUDED.nama_toko,
-              no_toko = EXCLUDED.no_toko,
-              nama_am = EXCLUDED.nama_am,
-              no_am = EXCLUDED.no_am,
-              nama_ac = EXCLUDED.nama_ac,
-              no_ac = EXCLUDED.no_ac,
+              no_toko = COALESCE(NULLIF(BTRIM(EXCLUDED.no_toko), ''), public.master_toko.no_toko),
+              nama_am = COALESCE(NULLIF(BTRIM(EXCLUDED.nama_am), ''), public.master_toko.nama_am),
+              no_am = COALESCE(NULLIF(BTRIM(EXCLUDED.no_am), ''), public.master_toko.no_am),
+              nama_ac = COALESCE(NULLIF(BTRIM(EXCLUDED.nama_ac), ''), public.master_toko.nama_ac),
+              no_ac = COALESCE(NULLIF(BTRIM(EXCLUDED.no_ac), ''), public.master_toko.no_ac),
               updated_at = now()
             "#,
         )
@@ -902,9 +922,13 @@ pub async fn upload_contacts(
         .execute(&state.pool)
         .await
         .map_err(|e| HoError::internal("memperbarui master_toko", e))?;
+
+        // Pastikan nomor yang pernah diganti manual oleh PIC tetap menang atas file CSV kontak
+        let _ = apply_contact_overrides_to_master_sql(&state.pool).await;
     }
 
     if body.is_last_batch.unwrap_or(false) {
+        let _ = apply_contact_overrides_to_master_sql(&state.pool).await;
         let _ = state.cache.refresh_stores_if_changed(&state.pool).await;
     }
 

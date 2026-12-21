@@ -276,20 +276,51 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
   );
 
   const fetchTicketsData = useCallback(
-    async (targetDate: string, includeSampaiTujuan: boolean) => {
+    async (
+      targetDate: string,
+      includeSampaiTujuan: boolean,
+      forceFresh = false
+    ) => {
       const params = new URLSearchParams({
         tanggal: targetDate,
         includeYesterday: "1",
         showSampaiTujuan: includeSampaiTujuan ? "1" : "0",
       });
-      const res = await fetch(`/api/tickets?${params.toString()}`, {
-        cache: "no-cache",
-      });
-      const data = await res.json();
-      if (!res.ok || !data.ok) {
-        throw new Error(data.error || "Gagal memuat data shipment.");
+      if (forceFresh) {
+        params.set("fresh", "1");
       }
-      return data as TokoTicketsCachePayload;
+      const url = `/api/tickets?${params.toString()}`;
+      let lastErr: Error | null = null;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const res = await fetch(url, { cache: "no-cache" });
+          const data = await res.json().catch(() => ({}));
+          if (res.ok && data.ok) {
+            return data as TokoTicketsCachePayload;
+          }
+          const msg = data.error || "Gagal memuat data shipment.";
+          const retryable =
+            attempt === 0 &&
+            (res.status === 503 ||
+              res.status === 502 ||
+              res.status === 504 ||
+              /pool timed out|padat|sibuk/i.test(String(msg)));
+          if (retryable) {
+            await new Promise((r) => setTimeout(r, 1500));
+            continue;
+          }
+          throw new Error(msg);
+        } catch (err) {
+          lastErr =
+            err instanceof Error ? err : new Error("Gagal memuat data shipment.");
+          if (attempt === 0 && /fetch|network|pool timed out|padat/i.test(lastErr.message)) {
+            await new Promise((r) => setTimeout(r, 1500));
+            continue;
+          }
+          throw lastErr;
+        }
+      }
+      throw lastErr ?? new Error("Gagal memuat data shipment.");
     },
     []
   );
@@ -360,7 +391,7 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
       else setLoading(true);
       setErrorMsg(null);
       try {
-        const data = await fetchTicketsData(targetDate, includeSampaiTujuan);
+        const data = await fetchTicketsData(targetDate, includeSampaiTujuan, true);
         applyTicketsPayload(data);
         writeDeviceCache<TokoTicketsCachePayload>(
           getTokoCacheKey(session.kode_toko, targetDate, includeSampaiTujuan),

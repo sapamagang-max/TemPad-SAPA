@@ -104,6 +104,27 @@ pub async fn ensure_drive_archive_tables(pool: &DbPool) -> Result<(), String> {
         return Ok(());
     }
 
+    // Fast-path tanpa DDL lock jika kedua tabel sudah tersedia & sudah ter-seed
+    let already_ready: bool = sqlx::query_scalar(
+        "SELECT (to_regclass('public.drive_archive_index') IS NOT NULL AND to_regclass('public.drive_archive_settings') IS NOT NULL)",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap_or(false);
+
+    if already_ready {
+        let has_seed: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM public.drive_archive_settings WHERE id = 1)",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap_or(false);
+        if has_seed {
+            ARCHIVE_TABLES_READY.store(true, Ordering::Release);
+            return Ok(());
+        }
+    }
+
     let ddls = [
         r#"
         CREATE TABLE IF NOT EXISTS public.drive_archive_index (
