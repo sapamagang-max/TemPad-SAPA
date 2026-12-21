@@ -12,9 +12,9 @@ use crate::{
     config::AppConfig,
     gdrive::{GoogleDriveClient, ProofAuthRow},
     models::{
-        get_sla_priority_score, is_sampai_tujuan, is_ticket_done, normalize_entity_key,
-        normalize_phone, shift_date, today_date_wib, wib_now, SnapshotTicketRow, SubmissionLogRow,
-        WorkflowNodeRow,
+        effective_sla_label, format_day_sla_label, get_sla_priority_score, is_sampai_tujuan,
+        is_ticket_done, normalize_entity_key, normalize_phone, shift_date, today_date_wib, wib_now,
+        SnapshotTicketRow, SubmissionLogRow, WorkflowNodeRow,
     },
     routes::AppState,
     ticket_cache::{
@@ -594,10 +594,16 @@ pub fn build_rolling_2day_workbook(
             if !done {
                 b_acc.pending += 1;
             }
-            if get_sla_priority_score(t.sla.as_deref())
+            let eff_sla = effective_sla_label(
+                t.tanggal,
+                &t.shipment,
+                t.ship_date.as_deref(),
+                t.sla.as_deref(),
+            );
+            if get_sla_priority_score(eff_sla.as_deref())
                 > get_sla_priority_score(b_acc.max_sla.as_deref())
             {
-                b_acc.max_sla = t.sla.clone();
+                b_acc.max_sla = eff_sla.clone();
             }
 
             if let Some(ref role) = actor_role_opt {
@@ -644,10 +650,10 @@ pub fn build_rolling_2day_workbook(
                     if let Some(code) = kt_opt {
                         entry.stores.insert(code.to_uppercase());
                     }
-                    if get_sla_priority_score(t.sla.as_deref())
+                    if get_sla_priority_score(eff_sla.as_deref())
                         > get_sla_priority_score(entry.max_sla.as_deref())
                     {
-                        entry.max_sla = t.sla.clone();
+                        entry.max_sla = eff_sla.clone();
                     }
                 }
             }
@@ -803,7 +809,16 @@ pub fn build_rolling_2day_workbook(
             safe_sheet_cell(t.nama_toko.as_deref().unwrap_or("")),
             safe_sheet_cell(&r.live_cabang),
             safe_sheet_cell(t.pic.as_deref().unwrap_or("Belum Dipetakan")),
-            safe_sheet_cell(t.sla.as_deref().unwrap_or("")),
+            safe_sheet_cell(
+                effective_sla_label(
+                    t.tanggal,
+                    &t.shipment,
+                    t.ship_date.as_deref(),
+                    t.sla.as_deref(),
+                )
+                .as_deref()
+                .unwrap_or(""),
+            ),
             safe_sheet_cell(t.status_order_pusat.as_deref().unwrap_or("")),
             safe_sheet_cell(
                 crate::ticket_cache::resolve_effective_grouping(
@@ -883,7 +898,16 @@ pub fn build_rolling_2day_workbook(
             safe_sheet_cell(t.nama_toko.as_deref().unwrap_or("")),
             safe_sheet_cell(&r.live_cabang),
             safe_sheet_cell(t.pic.as_deref().unwrap_or("Belum Dipetakan")),
-            safe_sheet_cell(t.sla.as_deref().unwrap_or("")),
+            safe_sheet_cell(
+                effective_sla_label(
+                    t.tanggal,
+                    &t.shipment,
+                    t.ship_date.as_deref(),
+                    t.sla.as_deref(),
+                )
+                .as_deref()
+                .unwrap_or(""),
+            ),
             safe_sheet_cell(t.status_order_pusat.as_deref().unwrap_or("")),
             safe_sheet_cell(
                 crate::ticket_cache::resolve_effective_grouping(
@@ -1008,7 +1032,13 @@ pub fn build_rolling_2day_workbook(
             safe_sheet_cell(item.nama_toko.as_deref().unwrap_or("")),
             safe_sheet_cell(item.cabang.as_deref().unwrap_or("-")),
             safe_sheet_cell(item.pic.as_deref().unwrap_or("Belum Dipetakan")),
-            safe_sheet_cell(item.sla.as_deref().unwrap_or("")),
+            safe_sheet_cell(
+                item.day_sla
+                    .map(format_day_sla_label)
+                    .or_else(|| item.sla.clone())
+                    .as_deref()
+                    .unwrap_or(""),
+            ),
             safe_sheet_cell(item.nama_ac.as_deref().unwrap_or("")),
             wa_me_url(ac_phone.as_deref())
                 .map(|u| hyperlink_cell(&u, "Chat AC"))

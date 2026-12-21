@@ -475,7 +475,15 @@ export function AcAmMobileCards({
                         Kemarin
                       </span>
                     )}
-                    {ticket.sla ? <SlaBadge sla={ticket.sla} /> : null}
+                    {ticket.sla || ticket.day_sla ? (
+                      <SlaBadge
+                        sla={ticket.sla}
+                        daySla={ticket.day_sla}
+                        tanggal={ticket.tanggal}
+                        shipment={ticket.shipment}
+                        shipDate={ticket.ship_date}
+                      />
+                    ) : null}
                   </div>
                 </div>
 

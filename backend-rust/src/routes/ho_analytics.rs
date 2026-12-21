@@ -28,8 +28,9 @@ use crate::{
     auth::{require_ho_session, require_ho_super_admin},
     error::HoError,
     models::{
-        classify_followup_source_fields, get_sla_priority_score, is_sampai_tujuan, is_ticket_done,
-        parse_jam_to_minutes, shift_date, today_date_wib, wib_now, SnapshotTicketRow, SLA_OPTIONS,
+        classify_followup_source_fields, compute_day_sla, effective_sla_label,
+        get_sla_priority_score, is_sampai_tujuan, is_ticket_done, parse_jam_to_minutes, shift_date,
+        today_date_wib, wib_now, SnapshotTicketRow, SLA_OPTIONS,
     },
     routes::AppState,
 };
@@ -2190,8 +2191,10 @@ pub async fn post_analytics_drilldown(
         b.tanggal
             .cmp(&a.tanggal)
             .then_with(|| {
-                get_sla_priority_score(b.sla.as_deref())
-                    .cmp(&get_sla_priority_score(a.sla.as_deref()))
+                let b_eff = effective_sla_label(b.tanggal, &b.shipment, None, b.sla.as_deref());
+                let a_eff = effective_sla_label(a.tanggal, &a.shipment, None, a.sla.as_deref());
+                get_sla_priority_score(b_eff.as_deref())
+                    .cmp(&get_sla_priority_score(a_eff.as_deref()))
             })
             .then_with(|| a.shipment.cmp(&b.shipment))
     });
@@ -2236,6 +2239,7 @@ pub async fn post_analytics_drilldown(
                 "statusOrderPusat": r.status_order_pusat,
                 "orderType": r.order_type,
                 "sla": r.sla,
+                "daySla": compute_day_sla(r.tanggal, &r.shipment, None),
                 "namaAc": r.nama_ac,
                 "namaAm": r.nama_am,
                 "pic": r.pic,

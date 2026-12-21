@@ -88,8 +88,106 @@ pub fn parse_jam_to_minutes(jam: &str) -> i32 {
     -1
 }
 
+pub const DAY_SLA_FILTER_LABEL: &str = "⚠️ Day SLA (≥ 1 Hari)";
+
+/// Mengurai tanggal order dari nomor shipment standar seperti `S-261215-AGGTSXF`
+/// (`26` = 2026, `12` = bulan 12, `15` = tanggal 15).
+pub fn parse_order_date_from_shipment(shipment: &str) -> Option<NaiveDate> {
+    let trimmed = shipment.trim();
+    let mut parts = trimmed.split('-');
+    let _prefix = parts.next()?;
+    let mid = parts.next()?;
+    if mid.len() != 6 || !mid.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let yy: i32 = mid[0..2].parse().ok()?;
+    let mm: u32 = mid[2..4].parse().ok()?;
+    let dd: u32 = mid[4..6].parse().ok()?;
+    NaiveDate::from_ymd_opt(2000 + yy, mm, dd)
+}
+
+fn parse_ship_date_fallback(ship_date: Option<&str>) -> Option<NaiveDate> {
+    let raw = ship_date?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    for fmt in ["%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%Y/%m/%d"] {
+        if let Ok(d) = NaiveDate::parse_from_str(raw, fmt) {
+            return Some(d);
+        }
+    }
+    if raw.len() >= 10 {
+        if let Ok(d) = NaiveDate::parse_from_str(&raw[..10], "%Y-%m-%d") {
+            return Some(d);
+        }
+    }
+    None
+}
+
+/// Mengembalikan tanggal order asli dari nomor shipment (fallback ke kolom `ship_date`).
+pub fn resolve_order_date(shipment: &str, ship_date: Option<&str>) -> Option<NaiveDate> {
+    parse_order_date_from_shipment(shipment).or_else(|| parse_ship_date_fallback(ship_date))
+}
+
+/// Menghitung selisih hari (`Day SLA`) antara tanggal tarikan tiket dan tanggal order pada nomor shipment.
+/// - Mengembalikan `Some(days)` jika berbeda tanggal (`days >= 1`), termasuk order kemarin malam yg ditarik pagi ini.
+/// - Mengembalikan `None` jika tanggal sama (`days <= 0`) atau tidak dapat diurai.
+pub fn compute_day_sla(
+    tanggal: NaiveDate,
+    shipment: &str,
+    ship_date: Option<&str>,
+) -> Option<i64> {
+    let order_date = resolve_order_date(shipment, ship_date)?;
+    let diff = (tanggal - order_date).num_days();
+    if diff >= 1 {
+        Some(diff)
+    } else {
+        None
+    }
+}
+
+pub fn format_day_sla_label(days: i64) -> String {
+    format!("⚠️ {days} Hari")
+}
+
+/// Menghasilkan label SLA efektif: jika `day_sla >= 1`, tampilkan `⚠️ X Hari`; jika hari sama, tampilkan SLA jam asli.
+pub fn effective_sla_label(
+    tanggal: NaiveDate,
+    shipment: &str,
+    ship_date: Option<&str>,
+    sla: Option<&str>,
+) -> Option<String> {
+    if let Some(days) = compute_day_sla(tanggal, shipment, ship_date) {
+        return Some(format_day_sla_label(days));
+    }
+    sla.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 pub fn get_sla_priority_score(sla: Option<&str>) -> i32 {
     let s = sla.unwrap_or("").trim();
+    if s.is_empty() {
+        return 0;
+    }
+    let lower = s.to_lowercase();
+    if lower == "day_sla" || lower.starts_with("⚠️ day sla") || lower.starts_with("day sla") {
+        return 100;
+    }
+    if lower.contains("hari") {
+        // Parse angka hari dari label seperti "⚠️ 6 Hari", "⚠️ 24 Hari", "34 Hari"
+        let digits: String = s
+            .chars()
+            .skip_while(|c| !c.is_ascii_digit())
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if let Ok(days) = digits.parse::<i32>() {
+            if days >= 1 {
+                return 100 + days;
+            }
+        }
+        return 100;
+    }
     if s.starts_with("7.") {
         7
     } else if s.starts_with("6.") {
@@ -370,6 +468,10 @@ pub struct MonitoringTicketDto {
     pub ship_date: Option<String>,
     pub ship_hour: Option<String>,
     pub sla: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub day_sla: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub order_date: Option<String>,
     pub nama_ac: Option<String>,
     pub no_ac: Option<String>,
     pub nama_am: Option<String>,
@@ -426,6 +528,12 @@ impl MonitoringTicketDto {
             .map(|lp| normalize_jam_sort_key(&last_jam) == normalize_jam_sort_key(lp))
             .unwrap_or(true);
 
+        let order_date_val = resolve_order_date(&row.shipment, row.ship_date.as_deref());
+        let day_sla_val = order_date_val.and_then(|od| {
+            let diff = (row.tanggal - od).num_days();
+            if diff >= 1 { Some(diff) } else { None }
+        });
+
         Self {
             id: row.id,
             tanggal: row.tanggal.format("%Y-%m-%d").to_string(),
@@ -443,6 +551,8 @@ impl MonitoringTicketDto {
             ship_date: row.ship_date,
             ship_hour: row.ship_hour,
             sla: row.sla,
+            day_sla: day_sla_val,
+            order_date: order_date_val.map(|d| d.format("%Y-%m-%d").to_string()),
             nama_ac: row.nama_ac,
             no_ac: row.no_ac,
             nama_am: row.nama_am,
@@ -530,5 +640,29 @@ mod tests {
             "PIC"
         );
         assert_eq!(classify_followup_source_fields(None, None, None), "NONE");
+    }
+
+    #[test]
+    fn day_sla_parses_shipment_yymmdd_and_scores_above_hourly_sla() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
+        assert_eq!(
+            parse_order_date_from_shipment("S-261215-AGGTSXF"),
+            NaiveDate::from_ymd_opt(2026, 12, 15)
+        );
+        assert_eq!(compute_day_sla(today, "S-261215-AGGTSXF", None), Some(6));
+        assert_eq!(compute_day_sla(today, "S-261220-XYZ1234", None), Some(1));
+        assert_eq!(compute_day_sla(today, "S-261221-TODAY01", None), None);
+        assert_eq!(compute_day_sla(today, "S-261117-OLD34DY", None), Some(34));
+        assert_eq!(
+            effective_sla_label(today, "S-261215-AGGTSXF", None, Some("7. > 12 Jam")).as_deref(),
+            Some("⚠️ 6 Hari")
+        );
+        assert_eq!(
+            effective_sla_label(today, "S-261221-TODAY01", None, Some("7. > 12 Jam")).as_deref(),
+            Some("7. > 12 Jam")
+        );
+        assert!(get_sla_priority_score(Some("⚠️ 34 Hari")) > get_sla_priority_score(Some("⚠️ 24 Hari")));
+        assert!(get_sla_priority_score(Some("⚠️ 6 Hari")) > get_sla_priority_score(Some("⚠️ 1 Hari")));
+        assert!(get_sla_priority_score(Some("⚠️ 1 Hari")) > get_sla_priority_score(Some("7. > 12 Jam")));
     }
 }

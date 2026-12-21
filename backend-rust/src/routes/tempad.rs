@@ -21,10 +21,10 @@ use crate::{
     cache::{normalize_override_cabang_key, MasterCacheData},
     error::TempadError,
     models::{
-        clean_opt_str, current_hour_wib, get_sla_priority_score, is_sampai_tujuan, is_ticket_done,
-        normalize_entity_key, parse_date_or_today, parse_jam_to_minutes, shift_date,
-        today_string_wib, MasterTokoRow, SnapshotTicketRow, DEFAULT_PEMBATALAN_CATEGORIES,
-        DEFAULT_REQ_BATAL_CATEGORIES,
+        clean_opt_str, compute_day_sla, current_hour_wib, format_day_sla_label,
+        get_sla_priority_score, is_sampai_tujuan, is_ticket_done, normalize_entity_key,
+        parse_date_or_today, parse_jam_to_minutes, shift_date, today_string_wib, MasterTokoRow,
+        SnapshotTicketRow, DEFAULT_PEMBATALAN_CATEGORIES, DEFAULT_REQ_BATAL_CATEGORIES,
     },
     routes::AppState,
 };
@@ -47,6 +47,8 @@ struct TempadTicketDto {
     ship_date: Option<String>,
     ship_hour: Option<String>,
     sla: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    day_sla: Option<i64>,
     nama_ac: Option<String>,
     nama_am: Option<String>,
     pic: Option<String>,
@@ -101,6 +103,7 @@ impl TempadTicketDto {
             ship_date: r.ship_date.clone(),
             ship_hour: r.ship_hour.clone(),
             sla: r.sla.clone(),
+            day_sla: compute_day_sla(r.tanggal, &r.shipment, r.ship_date.as_deref()),
             nama_ac: r.nama_ac.clone(),
             nama_am: r.nama_am.clone(),
             pic: r.pic.clone(),
@@ -144,8 +147,16 @@ fn sort_tempad_tickets(tickets: &mut [TempadTicketDto], is_toko: bool) {
                     ad.cmp(&bd)
                 })
                 .then_with(|| {
-                    get_sla_priority_score(b.sla.as_deref())
-                        .cmp(&get_sla_priority_score(a.sla.as_deref()))
+                    let b_eff = b
+                        .day_sla
+                        .map(format_day_sla_label)
+                        .or_else(|| b.sla.clone());
+                    let a_eff = a
+                        .day_sla
+                        .map(format_day_sla_label)
+                        .or_else(|| a.sla.clone());
+                    get_sla_priority_score(b_eff.as_deref())
+                        .cmp(&get_sla_priority_score(a_eff.as_deref()))
                 })
                 .then_with(|| parse_jam_to_minutes(&b.last_jam).cmp(&parse_jam_to_minutes(&a.last_jam)))
                 .then_with(|| a.shipment.cmp(&b.shipment))
@@ -2147,10 +2158,14 @@ pub async fn ac_am_summary(
             entry.dalam_proses += 1;
         }
 
-        if get_sla_priority_score(t.sla.as_deref())
+        let t_eff_sla = t
+            .day_sla
+            .map(format_day_sla_label)
+            .or_else(|| t.sla.clone());
+        if get_sla_priority_score(t_eff_sla.as_deref())
             > get_sla_priority_score(entry.max_sla.as_deref())
         {
-            entry.max_sla = t.sla.clone();
+            entry.max_sla = t_eff_sla;
         }
 
         if entry

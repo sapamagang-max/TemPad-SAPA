@@ -47,7 +47,7 @@ import {
   type SavedProofMeta,
   type SaveProofRequestPayload,
 } from "@/components/ProofAuthorizationDrawer";
-import { SlaBadge } from "@/components/SlaBadge";
+import { computeTempadDaySla, SlaBadge } from "@/components/SlaBadge";
 import { SyncSourceBadge } from "@/components/SyncSourceBadge";
 import type {
   DropdownOptionItem,
@@ -121,8 +121,15 @@ const collator = new Intl.Collator("id", {
   sensitivity: "base",
 });
 
-function getSlaScore(sla: string | null | undefined): number {
-  const raw = (sla ?? "").trim();
+function getSlaScore(ticket: MonitoringTicket): number {
+  const days =
+    typeof ticket.day_sla === "number" && ticket.day_sla >= 1
+      ? ticket.day_sla
+      : computeTempadDaySla(ticket.tanggal, ticket.shipment, ticket.ship_date);
+  if (days !== null && days >= 1) {
+    return 100 + days;
+  }
+  const raw = (ticket.sla ?? "").trim();
   const match = raw.match(/^(\d+)\./);
   return match ? Number(match[1]) : 0;
 }
@@ -289,7 +296,7 @@ export function AcAmSpreadsheet({
         case "nama_konsumen":
           return factor * collator.compare(a.nama_konsumen ?? "", b.nama_konsumen ?? "");
         case "sla":
-          return factor * (getSlaScore(a.sla) - getSlaScore(b.sla));
+          return factor * (getSlaScore(a) - getSlaScore(b));
         case "jam":
           return (
             factor *
@@ -816,7 +823,17 @@ export function AcAmSpreadsheet({
       case "sla":
         return (
           <div className={cellPaddingClass}>
-            {ticket.sla ? <SlaBadge sla={ticket.sla} /> : <span className="text-slate-400">—</span>}
+            {ticket.sla || ticket.day_sla ? (
+              <SlaBadge
+                sla={ticket.sla}
+                daySla={ticket.day_sla}
+                tanggal={ticket.tanggal}
+                shipment={ticket.shipment}
+                shipDate={ticket.ship_date}
+              />
+            ) : (
+              <span className="text-slate-400">—</span>
+            )}
           </div>
         );
 

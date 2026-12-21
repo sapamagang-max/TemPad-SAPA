@@ -67,6 +67,7 @@ export interface MonitoringTicket {
   ship_date: string | null;
   ship_hour: string | null;
   sla: string | null;
+  day_sla?: number | null;
   nama_ac: string | null;
   no_ac: string | null;
   nama_am: string | null;

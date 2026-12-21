@@ -16,9 +16,10 @@ use crate::{
     cache::{normalize_override_cabang_key, MasterCacheData},
     db::DbPool,
     models::{
-        get_sla_priority_score, is_sampai_tujuan, is_ticket_done, normalize_entity_key,
-        normalize_jam_sort_key, shift_date, today_date_wib, MonitoringTicketDto, PicRecapItem,
-        SnapshotTicketRow, WorkflowNodeRow, SLA_OPTIONS,
+        compute_day_sla, effective_sla_label, format_day_sla_label, get_sla_priority_score,
+        is_sampai_tujuan, is_ticket_done, normalize_entity_key, normalize_jam_sort_key,
+        shift_date, today_date_wib, MonitoringTicketDto, PicRecapItem, SnapshotTicketRow,
+        WorkflowNodeRow, DAY_SLA_FILTER_LABEL, SLA_OPTIONS,
     },
 };
 
@@ -410,6 +411,8 @@ pub struct SpecialRequestItemDto {
     pub cabang: Option<String>,
     pub nama_konsumen: Option<String>,
     pub sla: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub day_sla: Option<i64>,
     pub nama_ac: Option<String>,
     pub no_ac: Option<String>,
     pub nama_am: Option<String>,
@@ -708,6 +711,7 @@ pub fn compute_special_requests(
                     cabang: t.cabang.clone(),
                     nama_konsumen: t.nama_konsumen.clone(),
                     sla: t.sla.clone(),
+                    day_sla: compute_day_sla(t.tanggal, &t.shipment, t.ship_date.as_deref()),
                     nama_ac: t.nama_ac.clone(),
                     no_ac: t.no_ac.clone(),
                     nama_am: t.nama_am.clone(),
@@ -773,6 +777,8 @@ pub struct TokoPendingReportItemDto {
     pub nama_konsumen: Option<String>,
     pub status_order_pusat: Option<String>,
     pub sla: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub day_sla: Option<i64>,
     pub nama_ac: Option<String>,
     pub no_ac: Option<String>,
     pub nama_am: Option<String>,
@@ -902,6 +908,7 @@ pub fn compute_toko_pending_reports(
                     nama_konsumen: t.nama_konsumen.clone(),
                     status_order_pusat: t.status_order_pusat.clone(),
                     sla: t.sla.clone(),
+                    day_sla: compute_day_sla(t.tanggal, &t.shipment, t.ship_date.as_deref()),
                     nama_ac: t.nama_ac.clone(),
                     no_ac: t.no_ac.clone(),
                     nama_am: t.nama_am.clone(),
@@ -1013,6 +1020,30 @@ fn matches_jam(t: &SnapshotTicketRow, jam_filter: Option<&str>) -> bool {
         }
     }
     target_keys.contains(&normalize_jam_sort_key(&t.jam))
+}
+
+fn matches_sla(t: &SnapshotTicketRow, sla_filter: Option<&str>) -> bool {
+    let Some(parts) = split_multi_values(sla_filter) else {
+        return true;
+    };
+    let day_sla = compute_day_sla(t.tanggal, &t.shipment, t.ship_date.as_deref());
+    let eff_sla = effective_sla_label(t.tanggal, &t.shipment, t.ship_date.as_deref(), t.sla.as_deref());
+    parts.iter().any(|pf| {
+        let p = pf.trim();
+        let p_low = p.to_lowercase();
+        if p_low == "day_sla" || p_low.starts_with("⚠️ day sla") || p_low.starts_with("day sla") {
+            return day_sla.is_some();
+        }
+        if let Some(ref eff) = eff_sla {
+            if eff.eq_ignore_ascii_case(p) {
+                return true;
+            }
+        }
+        t.sla
+            .as_deref()
+            .map(|s| s.trim().eq_ignore_ascii_case(p))
+            .unwrap_or(false)
+    })
 }
 
 fn matches_pic(t: &SnapshotTicketRow, pic_filter: Option<&str>) -> bool {
@@ -2365,6 +2396,7 @@ pub fn compute_bento(day: &CachedDay, normalized_pic: &str) -> BentoComputation 
     let mut nat_total: i64 = 0;
     let mut nat_pending: i64 = 0;
     let mut sla_counts: HashMap<&str, i64> = HashMap::new();
+    let mut day_sla_pending: i64 = 0;
 
     // Per cabang -> (all stores, ds stores, reg stores)
     let mut branch_stores: HashMap<String, (HashSet<String>, HashSet<String>, HashSet<String>)> =
@@ -2404,7 +2436,9 @@ pub fn compute_bento(day: &CachedDay, normalized_pic: &str) -> BentoComputation 
                 my_done += 1;
             } else {
                 my_pending += 1;
-                if let Some(ref s) = t.sla {
+                if compute_day_sla(t.tanggal, &t.shipment, t.ship_date.as_deref()).is_some() {
+                    day_sla_pending += 1;
+                } else if let Some(ref s) = t.sla {
                     let s_trim = s.trim();
                     if !s_trim.is_empty() {
                         *sla_counts.entry(s_trim).or_insert(0) += 1;
@@ -2419,8 +2453,11 @@ pub fn compute_bento(day: &CachedDay, normalized_pic: &str) -> BentoComputation 
         }
     }
 
-    let mut my_sla_breakdown = Vec::with_capacity(SLA_OPTIONS.len());
-    let mut my_critical_sla_pending: i64 = 0;
+    let mut my_sla_breakdown = Vec::with_capacity(SLA_OPTIONS.len() + 1);
+    let mut my_critical_sla_pending: i64 = day_sla_pending;
+    if day_sla_pending > 0 {
+        my_sla_breakdown.push((DAY_SLA_FILTER_LABEL.to_string(), day_sla_pending));
+    }
     for sla in SLA_OPTIONS.iter().rev() {
         let cnt = sla_counts.get(*sla).copied().unwrap_or(0);
         if sla.starts_with("7.") || sla.starts_with("6.") {
@@ -2524,7 +2561,7 @@ fn filter_ticket_common(t: &SnapshotTicketRow, f: &TicketFilter) -> bool {
     if !matches_jam(t, f.jam.as_deref()) {
         return false;
     }
-    if !matches_multi_ci(t.sla.as_deref(), f.sla.as_deref()) {
+    if !matches_sla(t, f.sla.as_deref()) {
         return false;
     }
     if !matches_multi_str_ci(&t.status, f.status.as_deref()) {
@@ -2633,7 +2670,7 @@ pub fn compute_monitoring_facets(days: &[Arc<CachedDay>], f: &TicketFilter) -> M
             if !matches_jam(t, f.jam.as_deref()) {
                 failed |= BIT_JAM;
             }
-            if !matches_multi_ci(t.sla.as_deref(), f.sla.as_deref()) {
+            if !matches_sla(t, f.sla.as_deref()) {
                 failed |= BIT_SLA;
             }
             if !matches_multi_str_ci(&t.status, f.status.as_deref()) {
@@ -2718,7 +2755,9 @@ pub fn compute_monitoring_facets(days: &[Arc<CachedDay>], f: &TicketFilter) -> M
                 *status_map.entry(t.status.trim().to_string()).or_insert(0) += 1;
             }
             if (failed & !BIT_SLA) == 0 {
-                if let Some(sl) = t.sla.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if compute_day_sla(t.tanggal, &t.shipment, t.ship_date.as_deref()).is_some() {
+                    *sla_map.entry(DAY_SLA_FILTER_LABEL.to_string()).or_insert(0) += 1;
+                } else if let Some(sl) = t.sla.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     *sla_map.entry(sl.to_string()).or_insert(0) += 1;
                 }
             }
@@ -2956,9 +2995,13 @@ pub fn compute_ac_recap(
         } else if t.tipe == "REG" {
             entry.reg_shipment += 1;
         }
-        if let Some(sl) = t.sla.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            if entry.max_sla.as_deref().map(|cur| sl > cur).unwrap_or(true) {
-                entry.max_sla = Some(sl.to_string());
+        if let Some(eff_sla) =
+            effective_sla_label(t.tanggal, &t.shipment, t.ship_date.as_deref(), t.sla.as_deref())
+        {
+            if get_sla_priority_score(Some(&eff_sla))
+                > get_sla_priority_score(entry.max_sla.as_deref())
+            {
+                entry.max_sla = Some(eff_sla);
             }
         }
         let fj = t.first_jam.as_deref().unwrap_or(&t.jam);
@@ -3122,9 +3165,13 @@ pub fn compute_store_recap(
         } else if t.tipe == "REG" {
             entry.reg_shipment += 1;
         }
-        if let Some(sl) = t.sla.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            if entry.max_sla.as_deref().map(|cur| sl > cur).unwrap_or(true) {
-                entry.max_sla = Some(sl.to_string());
+        if let Some(eff_sla) =
+            effective_sla_label(t.tanggal, &t.shipment, t.ship_date.as_deref(), t.sla.as_deref())
+        {
+            if get_sla_priority_score(Some(&eff_sla))
+                > get_sla_priority_score(entry.max_sla.as_deref())
+            {
+                entry.max_sla = Some(eff_sla);
             }
         }
         let fj = t.first_jam.as_deref().unwrap_or(&t.jam);
@@ -3253,8 +3300,22 @@ pub fn compute_multi_day_tickets_page(
                     .cmp(&normalize_jam_sort_key(
                         b.last_jam.as_deref().unwrap_or(&b.jam),
                     )),
-                "sla" => get_sla_priority_score(a.sla.as_deref())
-                    .cmp(&get_sla_priority_score(b.sla.as_deref())),
+                "sla" | "day_sla" => {
+                    let a_eff = effective_sla_label(
+                        a.tanggal,
+                        &a.shipment,
+                        a.ship_date.as_deref(),
+                        a.sla.as_deref(),
+                    );
+                    let b_eff = effective_sla_label(
+                        b.tanggal,
+                        &b.shipment,
+                        b.ship_date.as_deref(),
+                        b.sla.as_deref(),
+                    );
+                    get_sla_priority_score(a_eff.as_deref())
+                        .cmp(&get_sla_priority_score(b_eff.as_deref()))
+                }
                 "nama_ac" => cmp_opt_str_ci(a.nama_ac.as_deref(), b.nama_ac.as_deref()),
                 "nama_am" => cmp_opt_str_ci(a.nama_am.as_deref(), b.nama_am.as_deref()),
                 "pic" => cmp_opt_str_ci(a.pic.as_deref(), b.pic.as_deref()),
@@ -3465,9 +3526,15 @@ pub fn compute_group_detail(
         } else {
             group.pending_shipment += 1;
         }
-        if let Some(ref s) = t.sla {
-            if group.max_sla.as_ref().map(|cur| s > cur).unwrap_or(true) {
-                group.max_sla = Some(s.clone());
+        if let Some(eff_sla) = t
+            .day_sla
+            .map(format_day_sla_label)
+            .or_else(|| t.sla.clone())
+        {
+            if get_sla_priority_score(Some(&eff_sla))
+                > get_sla_priority_score(group.max_sla.as_deref())
+            {
+                group.max_sla = Some(eff_sla);
             }
         }
         let f_jam = t.first_jam.as_deref().unwrap_or(&t.jam);

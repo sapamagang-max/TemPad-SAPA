@@ -32,6 +32,7 @@ import {
   isTokoReqBatalPendingAc,
   resolvePicProgressForAc,
 } from "@/lib/ac-am-status";
+import { computeTempadDaySla } from "@/components/SlaBadge";
 import { formatWibLongDate, shiftWibDate } from "@/lib/date";
 import { readDeviceCache, writeDeviceCache } from "@/lib/device-cache";
 import { isTicketDone } from "@/lib/utils";
@@ -1366,7 +1367,19 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
                             cls: "bg-amber-100 text-amber-800",
                           };
 
-              const compactSla = formatCompactSla(ticket.sla);
+              const daySlaVal =
+                typeof ticket.day_sla === "number" && ticket.day_sla >= 1
+                  ? ticket.day_sla
+                  : computeTempadDaySla(
+                      ticket.tanggal,
+                      ticket.shipment,
+                      ticket.ship_date
+                    );
+              const compactSla =
+                daySlaVal !== null && daySlaVal >= 1
+                  ? `⚠️ ${daySlaVal} Hari`
+                  : formatCompactSla(ticket.sla);
+              const isDaySlaBadge = daySlaVal !== null && daySlaVal >= 1;
               const displayJam = formatJamColon(ticket.last_jam ?? ticket.jam);
 
               const isDropdownOpen = openPickerId === ticket.id;
@@ -1423,9 +1436,11 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
                       </span>
                       {compactSla && (
                         <span
-                          className={`inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-extrabold whitespace-nowrap ${getCompactSlaClasses(
-                            ticket.sla
-                          )}`}
+                          className={`inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-extrabold whitespace-nowrap ${
+                            isDaySlaBadge
+                              ? "bg-[#E31E24] text-white"
+                              : getCompactSlaClasses(ticket.sla)
+                          }`}
                         >
                           {compactSla}
                         </span>
