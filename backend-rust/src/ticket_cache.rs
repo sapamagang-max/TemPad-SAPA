@@ -1521,6 +1521,24 @@ impl TicketDayCache {
                 if day.loaded_at.elapsed() < ttl {
                     return Ok(day);
                 }
+                // Stale-while-revalidate: jika data RAM masih cukup segar (< 120 detik untuk hari ini/kemarin),
+                // langsung kembalikan data RAM (< 1ms) agar TemPad/HO tidak pernah macet menunggu DB,
+                // sambil menyegarkan delta di background secara non-blocking!
+                if !is_historical && day.loaded_at.elapsed() < Duration::from_secs(120) {
+                    let cache_bg = self.clone();
+                    let pool_bg = pool.clone();
+                    tokio::spawn(async move {
+                        let lock = cache_bg.lock_for_date(tanggal).await;
+                        if let Ok(_guard) = lock.try_lock() {
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(10),
+                                cache_bg.sync_single_day_delta_locked(&pool_bg, tanggal, false),
+                            )
+                            .await;
+                        };
+                    });
+                    return Ok(day);
+                }
             }
         }
 
@@ -1537,9 +1555,16 @@ impl TicketDayCache {
             if !force_refresh && day.loaded_at.elapsed() < ttl {
                 return Ok(day);
             }
-            // Sudah ada di RAM -> selalu jalankan Smart Header Check (~40 byte) + Delta Sync
-            // untuk hari ini, kemarin, maupun historis!
-            if self.sync_single_day_delta_locked(pool, tanggal, false).await.is_ok() {
+            // Sudah ada di RAM -> jalankan Smart Header Check (~40 byte) + Delta Sync
+            // dengan batas waktu ketat 8 detik agar tidak pernah menggantung seluruh request.
+            if matches!(
+                tokio::time::timeout(
+                    Duration::from_secs(8),
+                    self.sync_single_day_delta_locked(pool, tanggal, false),
+                )
+                .await,
+                Ok(Ok(()))
+            ) {
                 let g = self.inner.read().await;
                 if let Some(fresh_day) = g.days.get(&tanggal) {
                     return Ok(fresh_day.clone());
@@ -1588,7 +1613,7 @@ impl TicketDayCache {
 
         for attempt in 1..=2 {
             let attempt_res = match tokio::time::timeout(
-                Duration::from_secs(25),
+                Duration::from_secs(12),
                 fetch_day_rows(pool, tanggal),
             )
             .await
@@ -1716,6 +1741,24 @@ impl TicketDayCache {
         Ok(out)
     }
 
+    /// Mencari tanggal terbaru di RAM cache (0 DB query) yang memenuhi predikat tertentu.
+    pub async fn find_latest_cached_date<F>(&self, predicate: F) -> Option<NaiveDate>
+    where
+        F: Fn(&SnapshotTicketRow) -> bool,
+    {
+        let g = self.inner.read().await;
+        let mut best: Option<NaiveDate> = None;
+        for (&date, day) in &g.days {
+            if best.map(|b| date <= b).unwrap_or(false) {
+                continue;
+            }
+            if day.tickets.iter().any(&predicate) {
+                best = Some(date);
+            }
+        }
+        best
+    }
+
     /// Daftar 30 tanggal terakhir yang memiliki data di database (di-cache 180 detik di RAM).
     pub async fn available_dates(&self, pool: &DbPool) -> Vec<String> {
         {
@@ -1814,9 +1857,9 @@ impl TicketDayCache {
         let prev_max = day.max_updated_at;
         let cached_count = day.tickets.len() as i64;
 
-        // 1. Smart Header Check (~40 byte, 1 baris SQL) sebelum menyentuh payload ribuan baris!
-        match fetch_day_header(pool, target_date).await {
-            Ok(hdr) => {
+        // 1. Smart Header Check (~40 byte, 1 baris SQL) dengan timeout ketat 6 detik!
+        match tokio::time::timeout(Duration::from_secs(6), fetch_day_header(pool, target_date)).await {
+            Ok(Ok(hdr)) => {
                 let structure_same = hdr.row_count == cached_count
                     && hdr.max_id == day.max_id
                     && hdr.total_jam_hits == day.total_jam_hits;
@@ -1870,7 +1913,7 @@ impl TicketDayCache {
                 }
                 return Ok(());
             }
-            Err(_) => {
+            Ok(Err(_)) => {
                 // Fallback bila view/tabel monitoring_shipment_latest belum tersedia
                 if day.last_full_sync.elapsed() >= Duration::from_secs(600) {
                     let _ = self.reload_day_from_db_locked(pool, target_date).await?;
@@ -1883,6 +1926,10 @@ impl TicketDayCache {
                 }
                 let _ = self.reload_day_from_db_locked(pool, target_date).await?;
                 return Ok(());
+            }
+            Err(_) => {
+                tracing::warn!(tanggal = %target_date, "Timeout 6s pada Smart Header Check; pertahankan data RAM");
+                return Err("Timeout 6s saat memeriksa pembaruan data".to_string());
             }
         }
     }

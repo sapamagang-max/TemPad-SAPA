@@ -266,7 +266,8 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
     async (
       targetDate: string,
       includeSampaiTujuan: boolean,
-      forceFresh = false
+      forceFresh = false,
+      externalSignal?: AbortSignal
     ) => {
       const params = new URLSearchParams({
         tanggal: targetDate,
@@ -279,8 +280,23 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
       const url = `/api/ac-am/summary?${params.toString()}`;
       let lastErr: Error | null = null;
       for (let attempt = 0; attempt < 2; attempt++) {
+        if (externalSignal?.aborted) {
+          throw new DOMException("Aborted", "AbortError");
+        }
+        const ctrl = new AbortController();
+        let timedOut = false;
+        const timerId = window.setTimeout(() => {
+          timedOut = true;
+          ctrl.abort();
+        }, 15_000);
+        const onExternalAbort = () => ctrl.abort();
+        externalSignal?.addEventListener("abort", onExternalAbort, { once: true });
+
         try {
-          const res = await fetch(url, { cache: "no-cache" });
+          const res = await fetch(url, {
+            cache: "no-cache",
+            signal: ctrl.signal,
+          });
           const data = await res.json().catch(() => ({}));
           if (res.ok && data.ok) {
             return data as AcSummaryCachePayload;
@@ -293,18 +309,35 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
               res.status === 504 ||
               /pool timed out|padat|sibuk/i.test(String(msg)));
           if (retryable) {
-            await new Promise((r) => setTimeout(r, 1500));
+            await new Promise((r) => setTimeout(r, 1200));
             continue;
           }
           throw new Error(msg);
         } catch (err) {
-          lastErr =
-            err instanceof Error ? err : new Error("Gagal memuat data supervisi.");
-          if (attempt === 0 && !/Gagal memuat data supervisi\./.test(lastErr.message) && /fetch|network|pool timed out|padat/i.test(lastErr.message)) {
-            await new Promise((r) => setTimeout(r, 1500));
+          if (externalSignal?.aborted) {
+            throw err;
+          }
+          const isTimeout =
+            timedOut || (err instanceof DOMException && err.name === "AbortError");
+          lastErr = isTimeout
+            ? new Error(
+                "Koneksi ke server melebihi batas waktu (15 detik). Klik Refresh untuk mencoba lagi."
+              )
+            : err instanceof Error
+              ? err
+              : new Error("Gagal memuat data supervisi.");
+          if (
+            attempt === 0 &&
+            (isTimeout ||
+              /fetch|network|pool timed out|padat/i.test(lastErr.message))
+          ) {
+            await new Promise((r) => setTimeout(r, 1200));
             continue;
           }
           throw lastErr;
+        } finally {
+          window.clearTimeout(timerId);
+          externalSignal?.removeEventListener("abort", onExternalAbort);
         }
       }
       throw lastErr ?? new Error("Gagal memuat data supervisi.");
@@ -313,13 +346,21 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
   );
 
   const loadSummary = useCallback(
-    async (targetDate: string, includeSampaiTujuan: boolean) => {
+    async (
+      targetDate: string,
+      includeSampaiTujuan: boolean,
+      forceFresh = true
+    ) => {
       const hasData = stores.length > 0 || tickets.length > 0;
       if (hasData) setRefreshing(true);
       else setLoading(true);
       setErrorMsg(null);
       try {
-        const data = await fetchSummaryData(targetDate, includeSampaiTujuan, true);
+        const data = await fetchSummaryData(
+          targetDate,
+          includeSampaiTujuan,
+          forceFresh
+        );
         setStores(data.stores ?? []);
         setTickets(data.tickets ?? []);
         setProofsByKey(data.proofsByKey ?? {});
@@ -352,9 +393,23 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
     [fetchSummaryData, session, stores.length, tickets.length]
   );
 
+  const sessionRole = session.role;
+  const sessionCabang = session.cabang;
+  const sessionSupervisorName = session.supervisor_name;
+
   useEffect(() => {
     let active = true;
-    const cacheKey = getAcSummaryCacheKey(session, tanggal, showSampaiTujuan);
+    const ctrl = new AbortController();
+    const stableSession: SupervisorSession = {
+      role: sessionRole,
+      cabang: sessionCabang,
+      supervisor_name: sessionSupervisorName,
+    };
+    const cacheKey = getAcSummaryCacheKey(
+      stableSession,
+      tanggal,
+      showSampaiTujuan
+    );
     let hasCached = false;
 
     Promise.resolve().then(() => {
@@ -379,7 +434,7 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
       }
     });
 
-    fetchSummaryData(tanggal, showSampaiTujuan)
+    fetchSummaryData(tanggal, showSampaiTujuan, false, ctrl.signal)
       .then((data) => {
         if (!active) return;
         setStores(data.stores ?? []);
@@ -403,6 +458,7 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
       })
       .catch((err) => {
         if (!active) return;
+        if (err instanceof DOMException && err.name === "AbortError") return;
         if (!hasCached) {
           setErrorMsg(
             err instanceof Error ? err.message : "Gagal memuat data supervisi."
@@ -417,15 +473,23 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
       });
     return () => {
       active = false;
+      ctrl.abort();
     };
-  }, [tanggal, showSampaiTujuan, session, fetchSummaryData]);
+  }, [
+    tanggal,
+    showSampaiTujuan,
+    sessionRole,
+    sessionCabang,
+    sessionSupervisorName,
+    fetchSummaryData,
+  ]);
 
   useEffect(() => {
     function handleFocus() {
       const now = Date.now();
       if (now - lastFocusRefreshRef.current > 60_000) {
         lastFocusRefreshRef.current = now;
-        loadSummary(tanggal, showSampaiTujuan);
+        loadSummary(tanggal, showSampaiTujuan, false);
       }
     }
     window.addEventListener("focus", handleFocus);

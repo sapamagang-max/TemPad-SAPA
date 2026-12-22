@@ -1414,8 +1414,51 @@ impl ProofCache {
                 if entry.loaded_at.elapsed() < ttl {
                     return entry.proofs.clone();
                 }
+                // Stale-while-revalidate: langsung kembalikan proof RAM (<1ms) jika masih < 120 detik
+                // dan segarkan di background agar request TemPad/HO tidak pernah menggantung.
+                if entry.loaded_at.elapsed() < Duration::from_secs(120) {
+                    let cache_bg = self.clone();
+                    let pool_bg = pool.clone();
+                    tokio::spawn(async move {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(6),
+                            cache_bg.refresh_day_proofs_inner(&pool_bg, tanggal),
+                        )
+                        .await;
+                    });
+                    return entry.proofs.clone();
+                }
             }
         }
+
+        match tokio::time::timeout(
+            Duration::from_secs(6),
+            self.refresh_day_proofs_inner(pool, tanggal),
+        )
+        .await
+        {
+            Ok(map) => map,
+            Err(_) => {
+                tracing::warn!(tanggal = %tanggal, "Timeout 6s memuat ProofCache; pakai fallback RAM");
+                let g = self.days.read().await;
+                g.get(&tanggal)
+                    .map(|e| e.proofs.clone())
+                    .unwrap_or_default()
+            }
+        }
+    }
+
+    async fn refresh_day_proofs_inner(
+        &self,
+        pool: &DbPool,
+        tanggal: NaiveDate,
+    ) -> HashMap<String, ProofAuthRow> {
+        let today = today_date_wib();
+        let ttl = if tanggal >= today - chrono::Duration::days(1) {
+            Duration::from_secs(20)
+        } else {
+            Duration::from_secs(3600)
+        };
 
         // Singleflight per tanggal: cegah request paralel menembak DB berbarengan
         let lock = self.lock_for_date(tanggal).await;

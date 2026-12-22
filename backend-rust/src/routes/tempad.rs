@@ -1416,99 +1416,129 @@ async fn fetch_scoped_snapshot_tickets(
 }
 
 async fn fetch_scoped_latest_date(state: &AppState, session: &TempadSession) -> Option<String> {
-    let date_opt: Option<NaiveDate> = match session {
-        TempadSession::Toko { kode_toko, .. } => {
-            let indexed = sqlx::query_scalar::<_, NaiveDate>(
-                "SELECT tanggal FROM public.monitoring_shipment_latest WHERE kode_toko = $1 ORDER BY tanggal DESC LIMIT 1",
-            )
-            .bind(kode_toko.trim())
-            .fetch_optional(&state.pool)
-            .await
-            .ok()
-            .flatten();
-            if indexed.is_some() {
-                indexed
-            } else {
-                sqlx::query_scalar::<_, NaiveDate>(
-                    "SELECT tanggal FROM public.monitoring_shipment_latest WHERE tanggal >= CURRENT_DATE - 30 AND UPPER(BTRIM(kode_toko)) = UPPER(BTRIM($1)) ORDER BY tanggal DESC LIMIT 1",
+    // 1. Fast-path RAM (<1ms, 0 DB query): cek seluruh tanggal yang sudah ada di TicketDayCache
+    {
+        let master = state.cache.read().await;
+        let ram_date = state
+            .tickets
+            .find_latest_cached_date(|r| {
+                ticket_matches_session(
+                    r.kode_toko.as_deref(),
+                    r.cabang.as_deref(),
+                    r.nama_ac.as_deref(),
+                    r.nama_am.as_deref(),
+                    session,
+                    &master,
+                    None,
                 )
-                .bind(kode_toko)
+            })
+            .await;
+        if let Some(d) = ram_date {
+            return Some(d.format("%Y-%m-%d").to_string());
+        }
+    }
+
+    // 2. Fallback DB dengan batas waktu ketat 4 detik agar tidak pernah menggantung halaman TemPad!
+    let db_fut = async {
+        let date_opt: Option<NaiveDate> = match session {
+            TempadSession::Toko { kode_toko, .. } => {
+                let indexed = sqlx::query_scalar::<_, NaiveDate>(
+                    "SELECT tanggal FROM public.monitoring_shipment_latest WHERE kode_toko = $1 ORDER BY tanggal DESC LIMIT 1",
+                )
+                .bind(kode_toko.trim())
                 .fetch_optional(&state.pool)
                 .await
                 .ok()
-                .flatten()
+                .flatten();
+                if indexed.is_some() {
+                    indexed
+                } else {
+                    sqlx::query_scalar::<_, NaiveDate>(
+                        "SELECT tanggal FROM public.monitoring_shipment_latest WHERE tanggal >= CURRENT_DATE - 30 AND UPPER(BTRIM(kode_toko)) = UPPER(BTRIM($1)) ORDER BY tanggal DESC LIMIT 1",
+                    )
+                    .bind(kode_toko)
+                    .fetch_optional(&state.pool)
+                    .await
+                    .ok()
+                    .flatten()
+                }
             }
-        }
-        TempadSession::Ac {
-            cabang,
-            supervisor_name,
-        } => {
-            let cab_key = normalize_override_cabang_key(Some(cabang));
-            let ac_key = normalize_entity_key(supervisor_name);
-            let cab_opt = if cab_key.is_empty() {
-                None
-            } else {
-                Some(cabang.trim())
-            };
-            // Prioritas 1: gunakan indeks B-tree `idx_msl_date_ac_lower` (<1ms)
-            let indexed = sqlx::query_scalar::<_, NaiveDate>(
-                "SELECT tanggal FROM public.monitoring_shipment_latest WHERE ($1::TEXT IS NULL OR cabang = $1) AND LOWER(nama_ac) = LOWER($2) ORDER BY tanggal DESC LIMIT 1",
-            )
-            .bind(cab_opt)
-            .bind(supervisor_name.trim())
-            .fetch_optional(&state.pool)
-            .await
-            .ok()
-            .flatten();
-            if indexed.is_some() {
-                indexed
-            } else {
-                // Fallback normalisasi spasi dibatasi 30 hari agar tidak full-table scan seluruh histori
-                sqlx::query_scalar::<_, NaiveDate>(
-                    "SELECT tanggal FROM public.monitoring_shipment_latest WHERE tanggal >= CURRENT_DATE - 30 AND REGEXP_REPLACE(UPPER(BTRIM(COALESCE(nama_ac, ''))), '\\s+', ' ', 'g') = $1 ORDER BY tanggal DESC LIMIT 1",
+            TempadSession::Ac {
+                cabang,
+                supervisor_name,
+            } => {
+                let cab_key = normalize_override_cabang_key(Some(cabang));
+                let ac_key = normalize_entity_key(supervisor_name);
+                let cab_opt = if cab_key.is_empty() {
+                    None
+                } else {
+                    Some(cabang.trim())
+                };
+                // Prioritas 1: gunakan indeks B-tree `idx_msl_date_ac_lower` (<1ms)
+                let indexed = sqlx::query_scalar::<_, NaiveDate>(
+                    "SELECT tanggal FROM public.monitoring_shipment_latest WHERE ($1::TEXT IS NULL OR cabang = $1) AND LOWER(nama_ac) = LOWER($2) ORDER BY tanggal DESC LIMIT 1",
                 )
-                .bind(&ac_key)
+                .bind(cab_opt)
+                .bind(supervisor_name.trim())
                 .fetch_optional(&state.pool)
                 .await
                 .ok()
-                .flatten()
+                .flatten();
+                if indexed.is_some() {
+                    indexed
+                } else {
+                    // Fallback normalisasi spasi dibatasi 30 hari agar tidak full-table scan seluruh histori
+                    sqlx::query_scalar::<_, NaiveDate>(
+                        "SELECT tanggal FROM public.monitoring_shipment_latest WHERE tanggal >= CURRENT_DATE - 30 AND REGEXP_REPLACE(UPPER(BTRIM(COALESCE(nama_ac, ''))), '\\s+', ' ', 'g') = $1 ORDER BY tanggal DESC LIMIT 1",
+                    )
+                    .bind(&ac_key)
+                    .fetch_optional(&state.pool)
+                    .await
+                    .ok()
+                    .flatten()
+                }
             }
-        }
-        TempadSession::Am {
-            cabang,
-            supervisor_name,
-        } => {
-            let cab_key = normalize_override_cabang_key(Some(cabang));
-            let am_key = normalize_entity_key(supervisor_name);
-            let cab_opt = if cab_key.is_empty() {
-                None
-            } else {
-                Some(cabang.trim())
-            };
-            let indexed = sqlx::query_scalar::<_, NaiveDate>(
-                "SELECT tanggal FROM public.monitoring_shipment_latest WHERE ($1::TEXT IS NULL OR cabang = $1) AND LOWER(nama_am) = LOWER($2) ORDER BY tanggal DESC LIMIT 1",
-            )
-            .bind(cab_opt)
-            .bind(supervisor_name.trim())
-            .fetch_optional(&state.pool)
-            .await
-            .ok()
-            .flatten();
-            if indexed.is_some() {
-                indexed
-            } else {
-                sqlx::query_scalar::<_, NaiveDate>(
-                    "SELECT tanggal FROM public.monitoring_shipment_latest WHERE tanggal >= CURRENT_DATE - 30 AND REGEXP_REPLACE(UPPER(BTRIM(COALESCE(nama_am, ''))), '\\s+', ' ', 'g') = $1 ORDER BY tanggal DESC LIMIT 1",
+            TempadSession::Am {
+                cabang,
+                supervisor_name,
+            } => {
+                let cab_key = normalize_override_cabang_key(Some(cabang));
+                let am_key = normalize_entity_key(supervisor_name);
+                let cab_opt = if cab_key.is_empty() {
+                    None
+                } else {
+                    Some(cabang.trim())
+                };
+                let indexed = sqlx::query_scalar::<_, NaiveDate>(
+                    "SELECT tanggal FROM public.monitoring_shipment_latest WHERE ($1::TEXT IS NULL OR cabang = $1) AND LOWER(nama_am) = LOWER($2) ORDER BY tanggal DESC LIMIT 1",
                 )
-                .bind(&am_key)
+                .bind(cab_opt)
+                .bind(supervisor_name.trim())
                 .fetch_optional(&state.pool)
                 .await
                 .ok()
-                .flatten()
+                .flatten();
+                if indexed.is_some() {
+                    indexed
+                } else {
+                    sqlx::query_scalar::<_, NaiveDate>(
+                        "SELECT tanggal FROM public.monitoring_shipment_latest WHERE tanggal >= CURRENT_DATE - 30 AND REGEXP_REPLACE(UPPER(BTRIM(COALESCE(nama_am, ''))), '\\s+', ' ', 'g') = $1 ORDER BY tanggal DESC LIMIT 1",
+                    )
+                    .bind(&am_key)
+                    .fetch_optional(&state.pool)
+                    .await
+                    .ok()
+                    .flatten()
+                }
             }
-        }
+        };
+        date_opt.map(|d| d.format("%Y-%m-%d").to_string())
     };
-    date_opt.map(|d| d.format("%Y-%m-%d").to_string())
+
+    tokio::time::timeout(std::time::Duration::from_secs(4), db_fut)
+        .await
+        .ok()
+        .flatten()
 }
 
 /// GET /api/tickets

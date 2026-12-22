@@ -76,7 +76,19 @@ export default function AcAmPage() {
             branchInfo: (data.branchInfo ?? null) as BranchPicInfo | null,
             todayWib: data.todayWib || getWibTodayDate(),
           };
-          setPayload(nextPayload);
+          setPayload((prev) => {
+            if (
+              prev &&
+              prev.todayWib === nextPayload.todayWib &&
+              prev.session.role === nextPayload.session.role &&
+              prev.session.cabang === nextPayload.session.cabang &&
+              prev.session.supervisor_name === nextPayload.session.supervisor_name &&
+              prev.branchInfo?.pic_name === nextPayload.branchInfo?.pic_name
+            ) {
+              return prev;
+            }
+            return nextPayload;
+          });
           writeDeviceCache<CachedSupervisorMe>(ME_CACHE_KEY, nextPayload);
 
           // Catat otomatis ke Riwayat Terakhir Dibuka (termasuk saat masuk lewat link WA)

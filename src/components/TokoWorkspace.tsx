@@ -316,7 +316,8 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
     async (
       targetDate: string,
       includeSampaiTujuan: boolean,
-      forceFresh = false
+      forceFresh = false,
+      externalSignal?: AbortSignal
     ) => {
       const params = new URLSearchParams({
         tanggal: targetDate,
@@ -329,8 +330,23 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
       const url = `/api/tickets?${params.toString()}`;
       let lastErr: Error | null = null;
       for (let attempt = 0; attempt < 2; attempt++) {
+        if (externalSignal?.aborted) {
+          throw new DOMException("Aborted", "AbortError");
+        }
+        const ctrl = new AbortController();
+        let timedOut = false;
+        const timerId = window.setTimeout(() => {
+          timedOut = true;
+          ctrl.abort();
+        }, 15_000);
+        const onExternalAbort = () => ctrl.abort();
+        externalSignal?.addEventListener("abort", onExternalAbort, { once: true });
+
         try {
-          const res = await fetch(url, { cache: "no-cache" });
+          const res = await fetch(url, {
+            cache: "no-cache",
+            signal: ctrl.signal,
+          });
           const data = await res.json().catch(() => ({}));
           if (res.ok && data.ok) {
             return data as TokoTicketsCachePayload;
@@ -343,18 +359,35 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
               res.status === 504 ||
               /pool timed out|padat|sibuk/i.test(String(msg)));
           if (retryable) {
-            await new Promise((r) => setTimeout(r, 1500));
+            await new Promise((r) => setTimeout(r, 1200));
             continue;
           }
           throw new Error(msg);
         } catch (err) {
-          lastErr =
-            err instanceof Error ? err : new Error("Gagal memuat data shipment.");
-          if (attempt === 0 && /fetch|network|pool timed out|padat/i.test(lastErr.message)) {
-            await new Promise((r) => setTimeout(r, 1500));
+          if (externalSignal?.aborted) {
+            throw err;
+          }
+          const isTimeout =
+            timedOut || (err instanceof DOMException && err.name === "AbortError");
+          lastErr = isTimeout
+            ? new Error(
+                "Koneksi ke server melebihi batas waktu (15 detik). Ketuk Refresh untuk mencoba lagi."
+              )
+            : err instanceof Error
+              ? err
+              : new Error("Gagal memuat data shipment.");
+          if (
+            attempt === 0 &&
+            (isTimeout ||
+              /fetch|network|pool timed out|padat/i.test(lastErr.message))
+          ) {
+            await new Promise((r) => setTimeout(r, 1200));
             continue;
           }
           throw lastErr;
+        } finally {
+          window.clearTimeout(timerId);
+          externalSignal?.removeEventListener("abort", onExternalAbort);
         }
       }
       throw lastErr ?? new Error("Gagal memuat data shipment.");
@@ -462,6 +495,7 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
 
   useEffect(() => {
     let active = true;
+    const ctrl = new AbortController();
     const cacheKey = getTokoCacheKey(
       session.kode_toko,
       tanggal,
@@ -484,7 +518,7 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
       }
     });
 
-    fetchTicketsData(tanggal, showSampaiTujuan)
+    fetchTicketsData(tanggal, showSampaiTujuan, false, ctrl.signal)
       .then((data) => {
         if (!active) return;
         applyTicketsPayload(data);
@@ -501,6 +535,7 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
       })
       .catch((err) => {
         if (!active) return;
+        if (err instanceof DOMException && err.name === "AbortError") return;
         if (!hasCached) {
           setErrorMsg(
             err instanceof Error ? err.message : "Gagal memuat data shipment."
@@ -515,6 +550,7 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
       });
     return () => {
       active = false;
+      ctrl.abort();
     };
   }, [
     tanggal,
