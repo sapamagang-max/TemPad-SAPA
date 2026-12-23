@@ -7,6 +7,7 @@ import {
   ArrowLeft,
   Building2,
   CheckCircle2,
+  Layers,
   Loader2,
   Lock,
   LogOut,
@@ -64,7 +65,10 @@ declare global {
 }
 
 interface CorpDomainGateProps {
-  children: (ctx: { user: CorpUser; onLogout: () => Promise<void> }) => React.ReactNode;
+  children: (ctx: {
+    user: CorpUser;
+    onLogout: () => Promise<void>;
+  }) => React.ReactNode;
 }
 
 export function CorpDomainGate({ children }: CorpDomainGateProps) {
@@ -132,8 +136,7 @@ export function CorpDomainGate({ children }: CorpDomainGateProps) {
     }
   }, []);
 
-  // Load Google Identity Services + aktifkan Google One Tap Auto-Select & FedCM
-  // agar profil Chrome @sat.co.id langsung terdeteksi otomatis (0-klik pada kunjungan ulang & 1-klik pertama kali)
+  // Google Identity Services + One Tap Auto-Select & FedCM
   useEffect(() => {
     if (!status || status.authenticated || !status.googleClientId) return;
     const clientId = status.googleClientId;
@@ -164,13 +167,12 @@ export function CorpDomainGate({ children }: CorpDomainGateProps) {
         window.google.accounts.id.renderButton(googleBtnRef.current, {
           theme: "filled_blue",
           size: "large",
-          shape: "pill",
+          shape: "rectangular",
           text: "continue_with",
           width: 320,
         });
       }
 
-      // Langsung deteksi akun Chrome @sat.co.id lewat Google One Tap / FedCM
       try {
         window.google.accounts.id.prompt((notification) => {
           if (cancelled) return;
@@ -186,7 +188,6 @@ export function CorpDomainGate({ children }: CorpDomainGateProps) {
         setAutoDetecting(false);
       }
 
-      // Safety fallback agar spinner auto-detect tidak menggantung lebih dari 3 detik
       window.setTimeout(() => {
         if (!cancelled) setAutoDetecting(false);
       }, 3000);
@@ -233,8 +234,7 @@ export function CorpDomainGate({ children }: CorpDomainGateProps) {
       const data = await res.json();
       if (!res.ok || !data.ok) {
         setErrorMsg(
-          data.error ||
-            "Akses ditolak. Gunakan email perusahaan (@sat.co.id)."
+          data.error || "Akses ditolak. Gunakan email perusahaan (@sat.co.id)."
         );
         return;
       }
@@ -266,10 +266,10 @@ export function CorpDomainGate({ children }: CorpDomainGateProps) {
 
   if (loading) {
     return (
-      <div className="flex min-h-dvh items-center justify-center bg-slate-50 px-4">
-        <div className="flex items-center gap-2.5 rounded-2xl border border-slate-200 bg-white px-5 py-4 text-sm font-bold text-slate-600 shadow-sm">
+      <div className="flex min-h-dvh items-center justify-center bg-[#F8FAFC] px-4">
+        <div className="flex items-center gap-3 rounded-xl border border-slate-200 bg-white px-5 py-4 text-sm font-bold text-slate-700">
           <Loader2 className="h-4 w-4 animate-spin text-[#00529B]" />
-          Memeriksa sesi akun perusahaan (@sat.co.id)...
+          <span>Memeriksa sesi akun perusahaan (@sat.co.id)...</span>
         </div>
       </div>
     );
@@ -284,206 +284,247 @@ export function CorpDomainGate({ children }: CorpDomainGateProps) {
     .join(" / ");
 
   return (
-    <div className="flex min-h-dvh flex-col bg-gradient-to-b from-slate-50 via-white to-blue-50/50">
-      <div className="h-1.5 w-full bg-gradient-to-r from-[#00529B] via-[#107C41] to-[#FFD100]" />
-
-      <div className="flex flex-1 items-center justify-center px-4 py-10">
-        <div className="w-full max-w-md space-y-5">
-          <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-md">
-            <div className="flex items-center gap-3">
-              <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-[#00529B] text-white shadow-sm">
-                <Lock className="h-5 w-5" />
-              </div>
-              <div>
-                <span className="inline-flex items-center gap-1 rounded-full bg-blue-50 px-2 py-0.5 text-[10.5px] font-extrabold text-[#00529B]">
-                  <Building2 className="h-3 w-3" />
-                  Akses Internal Perusahaan
-                </span>
-                <h1 className="mt-0.5 text-base font-black text-slate-900">
-                  TemPad-SAPA Nasional / Region / Cabang
-                </h1>
-              </div>
+    <div className="flex min-h-dvh flex-col bg-[#F8FAFC] lg:grid lg:grid-cols-12">
+      {/* Desktop Left Brand Column (Matte Navy — solid corporate authority) */}
+      <aside className="hidden flex-col justify-between bg-[#003A70] p-10 text-white lg:col-span-5 lg:flex">
+        <div>
+          <div className="flex items-center gap-3">
+            <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-[#FFD100] text-[#003A70]">
+              <Layers className="h-5 w-5" aria-hidden="true" />
             </div>
-
-            <p className="mt-3 text-xs leading-relaxed font-medium text-slate-600">
-              Halaman pantauan lintas wilayah ini dilindungi khusus untuk akun Google Workspace perusahaan{" "}
-              <strong className="font-black text-[#00529B]">{domainText}</strong>{" "}
-              (seperti file Google Sheet internal perusahaan). Akun email pribadi seperti{" "}
-              <code className="rounded bg-slate-100 px-1 py-0.5 text-[11px]">@gmail.com</code>{" "}
-              otomatis ditolak oleh server.
-            </p>
-
-            {errorMsg && (
-              <div className="mt-4 flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs font-bold text-rose-800">
-                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-600" />
-                <span>{errorMsg}</span>
-              </div>
-            )}
-
-            {/* Mode Google OAuth Resmi + Auto-Detect Chrome One Tap */}
-            {status?.googleClientId ? (
-              <div className="mt-5 flex flex-col items-center gap-3">
-                {autoDetecting && !submitting && (
-                  <div className="flex w-full items-center justify-center gap-2 rounded-xl border border-blue-200 bg-blue-50 px-3 py-2 text-xs font-bold text-[#00529B]">
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    <span>Mendeteksi akun Chrome {domainText} Anda...</span>
-                  </div>
-                )}
-                <div ref={googleBtnRef} className="flex justify-center" />
-                {submitting && (
-                  <p className="flex items-center gap-1.5 text-xs font-bold text-[#00529B]">
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    Memverifikasi domain akun Google Anda...
-                  </p>
-                )}
-                <p className="text-center text-[11px] font-medium text-slate-400">
-                  Cukup verifikasi 1x di profil Chrome {domainText} — kunjungan berikutnya otomatis terbuka selama 30 hari tanpa login ulang.
-                </p>
-              </div>
-            ) : status?.devModeAvailable ? (
-              /* Mode Simulasi Testing KHUSUS Localhost (mati otomatis di Railway/Produksi) */
-              <div className="mt-5 space-y-3 rounded-xl border-2 border-dashed border-amber-400 bg-amber-50/70 p-4">
-                <div className="flex items-center gap-1.5 text-xs font-black text-amber-950">
-                  <ShieldCheck className="h-4 w-4 text-amber-700" />
-                  <span>Mode Simulasi Testing Lokal (Localhost Only)</span>
-                </div>
-                <p className="text-[11px] font-medium text-amber-900/90">
-                  Karena <code className="font-mono">GOOGLE_OAUTH_CLIENT_ID</code> belum diisi di lokal, Anda bisa menguji aturan validasi domain backend (<code className="font-mono">@sat.co.id</code> lolos vs <code className="font-mono">@gmail.com</code> ditolak 403):
-                </p>
-
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    void handleDevSubmit(devEmail);
-                  }}
-                  className="space-y-2"
-                >
-                  <div className="relative">
-                    <Mail className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
-                    <input
-                      type="email"
-                      required
-                      value={devEmail}
-                      onChange={(e) => setDevEmail(e.target.value)}
-                      placeholder="nama@sat.co.id"
-                      className="h-10 w-full rounded-xl border border-slate-300 bg-white pl-9 pr-3 text-xs font-bold text-slate-900 focus:border-[#00529B] focus:outline-none"
-                    />
-                  </div>
-                  <button
-                    type="submit"
-                    disabled={submitting}
-                    className="inline-flex h-10 w-full cursor-pointer items-center justify-center gap-2 rounded-xl bg-[#00529B] px-4 text-xs font-black text-white hover:bg-[#003F7A] disabled:opacity-60"
-                  >
-                    {submitting ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <CheckCircle2 className="h-3.5 w-3.5" />
-                    )}
-                    <span>Masuk dengan Email Ini</span>
-                  </button>
-                </form>
-
-                <div className="grid grid-cols-2 gap-2 pt-1">
-                  <button
-                    type="button"
-                    disabled={submitting}
-                    onClick={() => {
-                      setDevEmail("danang.a.rianto@sat.co.id");
-                      void handleDevSubmit("danang.a.rianto@sat.co.id");
-                    }}
-                    className="cursor-pointer rounded-lg border border-emerald-300 bg-emerald-50 px-2 py-1.5 text-[11px] font-extrabold text-emerald-800 hover:bg-emerald-100"
-                  >
-                    Tes @sat.co.id (Lolos)
-                  </button>
-                  <button
-                    type="button"
-                    disabled={submitting}
-                    onClick={() => {
-                      setDevEmail("sapamagang@gmail.com");
-                      void handleDevSubmit("sapamagang@gmail.com");
-                    }}
-                    className="cursor-pointer rounded-lg border border-rose-300 bg-rose-50 px-2 py-1.5 text-[11px] font-extrabold text-rose-800 hover:bg-rose-100"
-                  >
-                    Tes @gmail.com (Ditolak)
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <div className="mt-5 rounded-xl border border-amber-200 bg-amber-50 p-3.5 text-xs font-semibold text-amber-900">
-                Konfigurasi <code className="font-mono font-bold">GOOGLE_OAUTH_CLIENT_ID</code> belum dipasang di server produksi. Hubungi tim IT HO untuk mengisi OAuth Client ID Google Workspace.
-              </div>
-            )}
-
-            <div className="mt-5 border-t border-slate-100 pt-3 text-center">
-              <Link
-                href="/"
-                className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-500 hover:text-[#00529B]"
-              >
-                <ArrowLeft className="h-3.5 w-3.5" />
-                Kembali ke Portal Toko / AC / AM
-              </Link>
-            </div>
-          </div>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-export function CorpTopHeader({
-  user,
-  onLogout,
-  title,
-  subtitle,
-}: {
-  user: CorpUser;
-  onLogout: () => Promise<void>;
-  title: string;
-  subtitle: string;
-}) {
-  return (
-    <>
-      <div className="h-1 w-full bg-gradient-to-r from-[#00529B] via-[#107C41] to-[#FFD100]" />
-      <header className="sticky top-0 z-20 border-b border-slate-200 bg-white/95 backdrop-blur-md">
-        <div className="flex w-full flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6 lg:px-8">
-          <div className="flex min-w-0 items-center gap-3">
-            <Link
-              href="/nasional/"
-              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#00529B] text-white shadow-sm"
-            >
-              <Building2 className="h-4.5 w-4.5" />
-            </Link>
-            <div className="min-w-0">
-              <h1 className="truncate text-sm font-black tracking-tight text-slate-900 sm:text-base">
-                {title}
-              </h1>
-              <p className="truncate text-[11px] font-semibold text-slate-500">
-                {subtitle}
+            <div>
+              <p className="text-sm font-extrabold tracking-tight text-white">
+                TemPad-SAPA Korporat
+              </p>
+              <p className="text-xs font-medium text-blue-200">
+                Pantauan Operasional Lintas Wilayah
               </p>
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
-            <div className="hidden items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-3 py-1 text-[11px] font-extrabold text-emerald-800 sm:inline-flex">
-              <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" />
-              <span>{user.email}</span>
-              {user.isDevMode && (
-                <span className="rounded bg-amber-200 px-1 text-[9.5px] font-black text-amber-950">
-                  DEV
-                </span>
+          <h1 className="mt-10 text-3xl leading-tight font-extrabold tracking-tight text-white">
+            Pantau Pendingan Nasional hingga Level Toko dalam Satu Layar
+          </h1>
+          <p className="mt-4 text-sm leading-relaxed text-blue-100">
+            Akses khusus manajemen dan supervisi perusahaan untuk menelusuri
+            beban order DS &amp; Reguler, peringatan Day SLA lintas hari, serta
+            kepatuhan buka TemPad setiap Area Coordinator secara real-time.
+          </p>
+
+          <dl className="mt-8 space-y-4 border-t border-white/15 pt-6 text-xs">
+            <div className="flex items-start gap-3">
+              <span className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded bg-white/15 font-mono font-bold text-[#FFD100]">
+                1
+              </span>
+              <div>
+                <dt className="font-bold text-white">Hierarki 4 Tingkat</dt>
+                <dd className="text-blue-200">
+                  Nasional → Region → Cabang → AC &amp; Rincian Toko (Read-Only).
+                </dd>
+              </div>
+            </div>
+            <div className="flex items-start gap-3">
+              <span className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded bg-white/15 font-mono font-bold text-[#FFD100]">
+                2
+              </span>
+              <div>
+                <dt className="font-bold text-white">Kunci Domain {domainText}</dt>
+                <dd className="text-blue-200">
+                  Akun email pribadi di luar domain perusahaan otomatis ditolak server.
+                </dd>
+              </div>
+            </div>
+          </dl>
+        </div>
+
+        <p className="text-xs font-medium text-blue-200/80">
+          Alfamart × AlfaGift • Sistem Monitoring SAPA HO
+        </p>
+      </aside>
+
+      {/* Right / Mobile Sign-In Workspace */}
+      <main className="flex flex-1 flex-col items-center justify-center px-4 py-8 lg:col-span-7 lg:px-12">
+        <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 sm:p-8">
+          <div className="flex items-center gap-3">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-[#00529B] text-white">
+              <Lock className="h-5 w-5" aria-hidden="true" />
+            </div>
+            <div>
+              <span className="inline-flex items-center gap-1 text-[11px] font-extrabold tracking-wide uppercase text-[#00529B]">
+                <Building2 className="h-3.5 w-3.5" aria-hidden="true" />
+                Akses Internal {domainText}
+              </span>
+              <h2 className="text-lg font-extrabold tracking-tight text-slate-900">
+                Verifikasi Akun Perusahaan
+              </h2>
+            </div>
+          </div>
+
+          <p className="mt-3 text-xs leading-relaxed text-slate-600">
+            Masuk menggunakan akun Google Workspace{" "}
+            <strong className="font-bold text-slate-900">{domainText}</strong>.
+            Cukup 1 kali verifikasi pada browser ini, kunjungan berikutnya
+            langsung terbuka otomatis selama 30 hari.
+          </p>
+
+          {errorMsg && (
+            <div
+              role="alert"
+              className="mt-4 flex items-start gap-2.5 rounded-lg border border-rose-200 bg-rose-50 p-3 text-xs font-semibold text-rose-800"
+            >
+              <AlertCircle
+                className="mt-0.5 h-4 w-4 shrink-0 text-rose-700"
+                aria-hidden="true"
+              />
+              <span>{errorMsg}</span>
+            </div>
+          )}
+
+          {status?.googleClientId ? (
+            <div className="mt-6 flex flex-col items-center gap-3">
+              {autoDetecting && !submitting && (
+                <div className="flex w-full items-center justify-center gap-2 rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-xs font-bold text-[#00529B]">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  <span>Mendeteksi akun Chrome {domainText}...</span>
+                </div>
+              )}
+              <div ref={googleBtnRef} className="flex min-h-[44px] justify-center" />
+              {submitting && (
+                <p className="flex items-center gap-1.5 text-xs font-bold text-[#00529B]">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  <span>Memverifikasi domain akun Google Anda...</span>
+                </p>
               )}
             </div>
-            <button
-              type="button"
-              onClick={() => void onLogout()}
-              className="inline-flex cursor-pointer items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-bold text-slate-700 hover:border-rose-300 hover:bg-rose-50 hover:text-rose-700"
+          ) : status?.devModeAvailable ? (
+            <div className="mt-5 space-y-3 rounded-lg border border-amber-300 bg-amber-50/70 p-4">
+              <div className="flex items-center gap-1.5 text-xs font-extrabold text-amber-950">
+                <ShieldCheck className="h-4 w-4 text-amber-700" />
+                <span>Simulasi Uji Domain (Localhost)</span>
+              </div>
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void handleDevSubmit(devEmail);
+                }}
+                className="space-y-2.5"
+              >
+                <div className="relative">
+                  <Mail className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                  <input
+                    type="email"
+                    required
+                    value={devEmail}
+                    onChange={(e) => setDevEmail(e.target.value)}
+                    placeholder="nama@sat.co.id"
+                    className="h-11 w-full rounded-lg border border-slate-300 bg-white pl-9 pr-3 text-sm font-semibold text-slate-900 focus-visible:outline-2 focus-visible:outline-[#00529B]"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={submitting}
+                  className="inline-flex h-11 w-full cursor-pointer items-center justify-center gap-2 rounded-lg bg-[#00529B] px-4 text-sm font-bold text-white hover:bg-[#003F7A] disabled:opacity-60"
+                >
+                  {submitting ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <CheckCircle2 className="h-4 w-4" />
+                  )}
+                  <span>Masuk dengan Email Ini</span>
+                </button>
+              </form>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => {
+                    setDevEmail("danang.a.rianto@sat.co.id");
+                    void handleDevSubmit("danang.a.rianto@sat.co.id");
+                  }}
+                  className="h-10 cursor-pointer rounded-lg border border-emerald-300 bg-emerald-50 px-2 text-xs font-bold text-emerald-900 hover:bg-emerald-100"
+                >
+                  Uji @sat.co.id
+                </button>
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => {
+                    setDevEmail("sapamagang@gmail.com");
+                    void handleDevSubmit("sapamagang@gmail.com");
+                  }}
+                  className="h-10 cursor-pointer rounded-lg border border-rose-300 bg-rose-50 px-2 text-xs font-bold text-rose-900 hover:bg-rose-100"
+                >
+                  Uji @gmail.com
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="mt-5 rounded-lg border border-amber-200 bg-amber-50 p-3.5 text-xs font-semibold text-amber-900">
+              Konfigurasi <code className="font-mono font-bold">GOOGLE_OAUTH_CLIENT_ID</code> belum aktif di server. Hubungi tim IT HO.
+            </div>
+          )}
+
+          <div className="mt-6 border-t border-slate-100 pt-4 text-center">
+            <Link
+              href="/"
+              className="inline-flex min-h-[44px] items-center gap-1.5 px-3 text-xs font-bold text-slate-600 hover:text-[#00529B]"
             >
-              <LogOut className="h-3.5 w-3.5" />
-              <span>Keluar</span>
-            </button>
+              <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Kembali ke Portal Toko &amp; AC/AM</span>
+            </Link>
           </div>
         </div>
-      </header>
-    </>
+      </main>
+    </div>
+  );
+}
+
+export function CorpUserBadge({
+  user,
+  onLogout,
+  compact = false,
+}: {
+  user: CorpUser;
+  onLogout: () => Promise<void>;
+  compact?: boolean;
+}) {
+  if (compact) {
+    return (
+      <button
+        type="button"
+        onClick={() => void onLogout()}
+        title={`Keluar (${user.email})`}
+        className="inline-flex h-10 cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-bold text-slate-700 hover:border-rose-300 hover:bg-rose-50 hover:text-rose-700"
+      >
+        <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+        <span>Keluar</span>
+      </button>
+    );
+  }
+
+  return (
+    <div className="space-y-2.5 rounded-lg border border-slate-200 bg-slate-50 p-3">
+      <div className="flex items-center gap-2">
+        <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-[#00529B] text-xs font-extrabold text-white">
+          {(user.name || user.email).slice(0, 2).toUpperCase()}
+        </div>
+        <div className="min-w-0">
+          <p className="truncate text-xs font-bold text-slate-900">
+            {user.name}
+          </p>
+          <p className="truncate text-[11px] font-medium text-slate-600">
+            {user.email}
+          </p>
+        </div>
+      </div>
+      <button
+        type="button"
+        onClick={() => void onLogout()}
+        className="flex h-9 w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white text-xs font-bold text-slate-700 transition hover:border-rose-300 hover:bg-rose-50 hover:text-rose-700"
+      >
+        <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+        <span>Keluar Sesi Korporat</span>
+      </button>
+    </div>
   );
 }
