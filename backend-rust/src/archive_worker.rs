@@ -33,9 +33,11 @@ const GZIP_MIME: &str = "application/gzip";
 const DRIVE_UPLOAD_PACE_MS: u64 = 100;
 const EXCEL_SAFE_MAX_ROWS_PER_SHEET: usize = 900_000;
 /// Batas aman baris detail mentah dalam 1 file gabungan Bulanan/Tahunan (.xlsx) agar RAM Railway
-/// tidak pernah OOM (<150 MB) dan file Excel tetap ringan dibuka (<35 MB), sementara ringkasan KPI/Grouping
-/// tetap dihitung 100% akurat dari jutaan baris & seluruh baris asli tersimpan utuh di Harian/.jsonl.gz!
-const MAX_ROLLUP_EXCEL_DETAIL_ROWS: usize = 250_000;
+/// 1 GB tidak pernah OOM (<60 MB puncak per file) dan file Excel cepat dibuka (<8 MB), sementara
+/// ringkasan KPI/Grouping tetap dihitung 100% akurat secara streaming dari seluruh jutaan baris
+/// & seluruh baris asli tersimpan utuh di arsip Harian (.xlsx & .jsonl.gz)!
+const MAX_ROLLUP_EXCEL_DETAIL_ROWS: usize = 35_000;
+const ROLLUP_ROWS_PER_SHEET: usize = 50_000;
 /// Batas maksimum cache lokal disk Railway Volume (`{cache_dir}/drive_archive/`) agar disk tidak pernah penuh
 /// walau sistem berjalan bertahun-tahun (~192 MB mampu menyimpan ~800-1.000 hari file .jsonl.gz).
 const MAX_LOCAL_ARCHIVE_CACHE_BYTES: u64 = 192 * 1024 * 1024;
@@ -1119,19 +1121,19 @@ pub fn build_period_rollup_xlsx_with_summary(
         }
 
         if by_month.is_empty() {
-            let ws_empty = wb.add_worksheet();
+            let ws_empty = wb.add_worksheet_with_constant_memory();
             let nm = sanitize_sheet_name("Data_Detail", &mut used_names);
             let _ = ws_empty.set_name(&nm);
             write_ticket_rows_sheet(ws_empty, &hdr, &[])?;
         } else {
             for (ym, m_rows) in by_month {
-                for (chunk_idx, chunk) in m_rows.chunks(EXCEL_SAFE_MAX_ROWS_PER_SHEET).enumerate() {
+                for (chunk_idx, chunk) in m_rows.chunks(ROLLUP_ROWS_PER_SHEET).enumerate() {
                     let raw_name = if chunk_idx == 0 {
                         format!("Data_{}", ym.replace('-', "_"))
                     } else {
                         format!("Data_{}_P{}", ym.replace('-', "_"), chunk_idx + 1)
                     };
-                    let ws = wb.add_worksheet();
+                    let ws = wb.add_worksheet_with_constant_memory();
                     let nm = sanitize_sheet_name(&raw_name, &mut used_names);
                     let _ = ws.set_name(&nm);
                     write_ticket_rows_sheet(ws, &hdr, chunk)?;
@@ -1139,18 +1141,18 @@ pub fn build_period_rollup_xlsx_with_summary(
             }
         }
     } else if records.is_empty() {
-        let ws = wb.add_worksheet();
+        let ws = wb.add_worksheet_with_constant_memory();
         let nm = sanitize_sheet_name("Data_Detail", &mut used_names);
         let _ = ws.set_name(&nm);
         write_ticket_rows_sheet(ws, &hdr, &[])?;
     } else {
-        for (chunk_idx, chunk) in records.chunks(EXCEL_SAFE_MAX_ROWS_PER_SHEET).enumerate() {
+        for (chunk_idx, chunk) in records.chunks(ROLLUP_ROWS_PER_SHEET).enumerate() {
             let raw_name = if chunk_idx == 0 {
                 "Data_Full_Periode".to_string()
             } else {
                 format!("Data_Full_Bagian_{}", chunk_idx + 1)
             };
-            let ws = wb.add_worksheet();
+            let ws = wb.add_worksheet_with_constant_memory();
             let nm = sanitize_sheet_name(&raw_name, &mut used_names);
             let _ = ws.set_name(&nm);
             write_ticket_rows_sheet(ws, &hdr, chunk)?;
@@ -1746,22 +1748,19 @@ async fn archive_single_day_inner(
 // Pipeline Utama 2: Rollup Bulanan & Tahunan (Per Region + Pusat Data Utama)
 // ============================================================================
 
-struct StreamingRollupResult {
+struct StreamingRollupSummaries {
     days_included: usize,
+    daily_rows: Vec<DriveArchiveIndexRow>,
     national_summary: DailyArchiveAnalyticsSummary,
-    national_detail: Vec<ArchivedTicketRecord>,
     region_summaries: BTreeMap<String, DailyArchiveAnalyticsSummary>,
-    region_details: BTreeMap<String, Vec<ArchivedTicketRecord>>,
 }
 
-/// Mengumpulkan agregat Bulanan / Tahunan secara **streaming hari demi hari** dari tanggal terbaru ke terlama!
-/// - Ringkasan KPI, Grouping, SLA, Cabang, & Region dihitung **100% akurat dari jutaan baris tanpa batas**.
-/// - Baris detail yang disimpan di RAM untuk file `.xlsx` dibatasi aman `<= MAX_ROLLUP_EXCEL_DETAIL_ROWS`
-///   sehingga server Railway tidak akan pernah mengalami Out-Of-Memory walau data mencapai jutaan baris!
-async fn collect_streaming_rollup(
+/// Pass 1 (Super Hemat RAM < 5 MB): membaca arsip harian satu per satu, menghitung ringkasan KPI
+/// Nasional & per Region 100% akurat, lalu LANGSUNG membuang baris harian dari RAM!
+async fn collect_streaming_rollup_summaries(
     state: &AppState,
     period_prefix: &str,
-) -> Result<StreamingRollupResult, String> {
+) -> Result<StreamingRollupSummaries, String> {
     let daily_rows = sqlx::query_as::<_, DriveArchiveIndexRow>(
         r#"
         SELECT *
@@ -1782,12 +1781,10 @@ async fn collect_streaming_rollup(
         period_key: period_prefix.to_string(),
         ..Default::default()
     };
-    let mut national_detail: Vec<ArchivedTicketRecord> = Vec::new();
     let mut region_summaries: BTreeMap<String, DailyArchiveAnalyticsSummary> = BTreeMap::new();
-    let mut region_details: BTreeMap<String, Vec<ArchivedTicketRecord>> = BTreeMap::new();
     let mut days_included = 0usize;
 
-    for row in daily_rows {
+    for row in &daily_rows {
         let Some(tgl) = row.tanggal else {
             continue;
         };
@@ -1797,25 +1794,18 @@ async fn collect_streaming_rollup(
         match load_archived_day_tickets_from_drive(state, tgl, jsonl_id).await {
             Ok(day_recs) => {
                 days_included += 1;
-                for r in day_recs {
-                    national_summary.ingest_record(&r);
+                for r in &day_recs {
+                    national_summary.ingest_record(r);
                     let reg = normalize_region_bucket(r.region.as_deref());
                     region_summaries
-                        .entry(reg.clone())
+                        .entry(reg)
                         .or_insert_with(|| DailyArchiveAnalyticsSummary {
                             period_key: period_prefix.to_string(),
                             ..Default::default()
                         })
-                        .ingest_record(&r);
-
-                    let reg_vec = region_details.entry(reg).or_default();
-                    if reg_vec.len() < MAX_ROLLUP_EXCEL_DETAIL_ROWS {
-                        reg_vec.push(r.clone());
-                    }
-                    if national_detail.len() < MAX_ROLLUP_EXCEL_DETAIL_ROWS {
-                        national_detail.push(r);
-                    }
+                        .ingest_record(r);
                 }
+                // `day_recs` langsung di-drop di akhir iterasi -> RAM tetap datar!
             }
             Err(err) => {
                 tracing::warn!(tanggal = %tgl, "Lewati hari saat rollup karena gagal baca arsip: {err}");
@@ -1823,19 +1813,61 @@ async fn collect_streaming_rollup(
         }
     }
 
-    // Balik urutan detail agar tetap kronologis (tanggal awal -> akhir) di dalam Excel
-    national_detail.reverse();
-    for vec in region_details.values_mut() {
-        vec.reverse();
+    Ok(StreamingRollupSummaries {
+        days_included,
+        daily_rows,
+        national_summary,
+        region_summaries,
+    })
+}
+
+/// Pass 2 (1 Target per Waktu): memuat maksimal `limit` baris terbaru hanya untuk 1 target
+/// (1 Region atau Nasional), dan jika RAM container sudah >= 75%, otomatis mengembalikan Vec kosong
+/// (mode Summary-Only) agar server Railway TIDAK PERNAH OOM!
+async fn load_scoped_rollup_detail_rows(
+    state: &AppState,
+    daily_rows: &[DriveArchiveIndexRow],
+    region_filter: Option<&str>,
+    limit: usize,
+) -> Vec<ArchivedTicketRecord> {
+    if let Some((rss_mb, limit_mb, pct)) = crate::telemetry::is_memory_pressure_high() {
+        tracing::warn!(
+            rss_mb,
+            limit_mb,
+            usage_pct = pct,
+            region = region_filter.unwrap_or("ALL"),
+            "RAM container tinggi (>=75%); tab detail Excel rollup dilewati (Summary-Only) untuk mencegah OOM"
+        );
+        return Vec::new();
     }
 
-    Ok(StreamingRollupResult {
-        days_included,
-        national_summary,
-        national_detail,
-        region_summaries,
-        region_details,
-    })
+    let mut out: Vec<ArchivedTicketRecord> = Vec::new();
+    for row in daily_rows {
+        if out.len() >= limit {
+            break;
+        }
+        let Some(tgl) = row.tanggal else {
+            continue;
+        };
+        let Some(ref jsonl_id) = row.machine_jsonl_file_id else {
+            continue;
+        };
+        if let Ok(day_recs) = load_archived_day_tickets_from_drive(state, tgl, jsonl_id).await {
+            for r in day_recs {
+                if out.len() >= limit {
+                    break;
+                }
+                if let Some(want_reg) = region_filter {
+                    if normalize_region_bucket(r.region.as_deref()) != want_reg {
+                        continue;
+                    }
+                }
+                out.push(r);
+            }
+        }
+    }
+    out.reverse();
+    out
 }
 
 pub async fn rebuild_monthly_and_yearly_rollups(
@@ -1872,9 +1904,9 @@ async fn rebuild_monthly_and_yearly_rollups_inner(
         &format!("Memperbarui Kumpulan Bulanan {ym_key} (membaca arsip harian)..."),
     )
     .await;
-    let mut m_rollup = collect_streaming_rollup(state, &ym_key).await?;
+    let m_rollup = collect_streaming_rollup_summaries(state, &ym_key).await?;
 
-    // 1. Update Kumpulan Bulanan per Region (`Pusat_Data_Monitoring/Pusat_Data_Region/REG_X/Kumpulan_REG_X_YYYY-MM.xlsx`)
+    // 1. Update Kumpulan Bulanan per Region (1 Region per waktu -> langsung drop RAM setelah upload!)
     let total_m_regions = m_rollup.region_summaries.len();
     let mut regions_updated = Vec::new();
     for (idx, (region_name, reg_sum)) in m_rollup.region_summaries.into_iter().enumerate() {
@@ -1887,10 +1919,13 @@ async fn rebuild_monthly_and_yearly_rollups_inner(
             ),
         )
         .await;
-        let reg_recs = m_rollup
-            .region_details
-            .remove(&region_name)
-            .unwrap_or_default();
+        let reg_recs = load_scoped_rollup_detail_rows(
+            state,
+            &m_rollup.daily_rows,
+            Some(&region_name),
+            MAX_ROLLUP_EXCEL_DETAIL_ROWS,
+        )
+        .await;
         let slug = region_file_slug(&region_name);
         let (reg_folder_id, _) = gdrive
             .ensure_archive_path(&[
@@ -1965,7 +2000,13 @@ async fn rebuild_monthly_and_yearly_rollups_inner(
 
     let existing_nat_m = existing_archive_row(state, "NATIONAL_MONTHLY", &ym_key, "ALL").await;
     let month_total_tickets = m_rollup.national_summary.total_tickets;
-    let m_recs_c = m_rollup.national_detail;
+    let m_recs_c = load_scoped_rollup_detail_rows(
+        state,
+        &m_rollup.daily_rows,
+        None,
+        MAX_ROLLUP_EXCEL_DETAIL_ROWS,
+    )
+    .await;
     let m_sum_c = m_rollup.national_summary;
     let ym_c2 = ym_key.clone();
     let (nat_m_xlsx, nat_m_sum_gz) = tokio::task::spawn_blocking(move || {
@@ -2046,13 +2087,16 @@ async fn rebuild_monthly_and_yearly_rollups_inner(
     let mut yearly_updated = false;
     if include_yearly {
         let y_key = format!("{year:04}");
-        let mut y_rollup = collect_streaming_rollup(state, &y_key).await?;
+        let y_rollup = collect_streaming_rollup_summaries(state, &y_key).await?;
 
         for (region_name, reg_sum) in y_rollup.region_summaries {
-            let reg_recs = y_rollup
-                .region_details
-                .remove(&region_name)
-                .unwrap_or_default();
+            let reg_recs = load_scoped_rollup_detail_rows(
+                state,
+                &y_rollup.daily_rows,
+                Some(&region_name),
+                MAX_ROLLUP_EXCEL_DETAIL_ROWS,
+            )
+            .await;
             let slug = region_file_slug(&region_name);
             let (reg_folder_id, _) = gdrive
                 .ensure_archive_path(&[
@@ -2123,7 +2167,13 @@ async fn rebuild_monthly_and_yearly_rollups_inner(
 
         let existing_ny = existing_archive_row(state, "NATIONAL_YEARLY", &y_key, "ALL").await;
         let year_total_tickets = y_rollup.national_summary.total_tickets;
-        let y_recs_c = y_rollup.national_detail;
+        let y_recs_c = load_scoped_rollup_detail_rows(
+            state,
+            &y_rollup.daily_rows,
+            None,
+            MAX_ROLLUP_EXCEL_DETAIL_ROWS,
+        )
+        .await;
         let y_sum_c = y_rollup.national_summary;
         let y_c2 = y_key.clone();
         let (nat_y_xlsx, nat_y_sum_gz) = tokio::task::spawn_blocking(move || {

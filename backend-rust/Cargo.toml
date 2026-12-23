@@ -28,7 +28,7 @@ subtle = "2"
 dotenvy = "0.15"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-rust_xlsxwriter = "0.79"
+rust_xlsxwriter = { version = "0.79", features = ["constant_memory"] }
 flate2 = "1"
 
 [profile.release]

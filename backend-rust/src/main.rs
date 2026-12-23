@@ -9,6 +9,7 @@ mod gdrive;
 mod gsheets;
 mod models;
 mod routes;
+mod telemetry;
 mod ticket_cache;
 
 use std::future::poll_fn;
@@ -119,12 +120,14 @@ async fn main() {
     dotenvy::dotenv().ok();
     dotenvy::from_filename(".env.local").ok();
 
+    telemetry::init_telemetry();
     tracing_subscriber::registry()
         .with(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "sapa_backend=info,tower_http=warn".into()),
         )
         .with(tracing_subscriber::fmt::layer())
+        .with(telemetry::TelemetryLogLayer)
         .init();
 
     let config = match AppConfig::from_env() {

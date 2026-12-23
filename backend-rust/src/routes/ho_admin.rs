@@ -1538,3 +1538,103 @@ pub async fn run_export(
         "truncated": truncated,
     })))
 }
+
+#[derive(Deserialize)]
+pub struct SystemHealthQuery {
+    pub level: Option<String>,
+    pub limit: Option<usize>,
+}
+
+/// GET /api/admin/system-health — Monitor lengkap Railway (RAM, Uptime, DB Pool, Worker, & Log Error/Warn)
+pub async fn get_system_health(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Query(q): Query<SystemHealthQuery>,
+) -> Result<Json<Value>, HoError> {
+    let _admin = require_ho_super_admin(&jar, &state.config.ho_auth_secret)?;
+
+    let memory = crate::telemetry::read_process_memory_info();
+    let railway = crate::telemetry::railway_env_info();
+    let uptime_secs = crate::telemetry::uptime_seconds();
+    let started_at = crate::telemetry::started_at_utc().to_rfc3339();
+    let error_count = crate::telemetry::total_error_count();
+    let warn_count = crate::telemetry::total_warn_count();
+    let logs = crate::telemetry::recent_logs(q.level.as_deref(), q.limit.unwrap_or(100));
+
+    let pool_size = state.pool.0.size();
+    let pool_idle = state.pool.0.num_idle();
+    let pool_max = state.config.pg_max_connections;
+
+    let (master_toko_count, branches_count, users_count, stores_full, stores_skips, stores_disk) = {
+        let c = state.cache.read().await;
+        (
+            c.stores.len(),
+            c.branches.len(),
+            c.users.len(),
+            c.stores_full_fetches,
+            c.stores_header_skips,
+            c.stores_disk_loads,
+        )
+    };
+
+    let (db_healthy, tickets_cached, last_db_error) = state.tickets.health_snapshot().await;
+    let (_idle_secs, ticket_skips, ticket_delta, ticket_full) = state.tickets.egress_stats();
+    let (proof_skips, proof_full) = state.proofs.stats();
+    let sheets_status = state.sheets.status_snapshot().await;
+    let archive_settings = crate::archive_store::load_archive_settings(&state.pool)
+        .await
+        .ok();
+
+    Ok(Json(json!({
+        "ok": true,
+        "serverTimeWib": crate::models::wib_now().format("%Y-%m-%d %H:%M:%S WIB").to_string(),
+        "startedAt": started_at,
+        "uptimeSeconds": uptime_secs,
+        "appMode": state.config.mode.as_str(),
+        "memory": memory,
+        "railway": railway,
+        "database": {
+            "healthy": db_healthy,
+            "lastError": last_db_error,
+            "poolSize": pool_size,
+            "poolIdle": pool_idle,
+            "poolMax": pool_max,
+        },
+        "cache": {
+            "ticketsCached": tickets_cached,
+            "daysCached": 0,
+            "masterTokoCount": master_toko_count,
+            "branchesCount": branches_count,
+            "usersCount": users_count,
+            "diskCacheActive": state.config.cache_dir.is_some(),
+            "egressSaver": {
+                "ticketFullFetches": ticket_full,
+                "ticketDeltaFetches": ticket_delta,
+                "ticketHeaderSkips": ticket_skips,
+                "proofFullFetches": proof_full,
+                "proofHeaderSkips": proof_skips,
+                "storesFullFetches": stores_full,
+                "storesHeaderSkips": stores_skips,
+                "storesDiskLoads": stores_disk,
+            },
+        },
+        "workers": {
+            "googleDriveReady": state.gdrive.is_some(),
+            "googleSheets": sheets_status,
+            "archive": archive_settings.map(|s| json!({
+                "autoBackupEnabled": s.auto_backup_enabled,
+                "autoBackupHourWib": s.backup_hour_wib,
+                "autoPurgeEnabled": s.auto_purge_oldest_enabled,
+                "lastRunAt": s.last_backup_run_at.map(|d| d.to_rfc3339()),
+                "lastRunStatus": s.last_run_status,
+                "lastRunMessage": s.last_run_summary,
+            })),
+        },
+        "logStats": {
+            "totalErrors": error_count,
+            "totalWarnings": warn_count,
+            "bufferedEntries": logs.len(),
+        },
+        "logs": logs,
+    })))
+}

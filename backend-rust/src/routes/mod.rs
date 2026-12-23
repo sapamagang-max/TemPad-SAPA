@@ -349,7 +349,8 @@ pub fn ho_router(state: AppState) -> Router {
             "/admin/export",
             get(ho_admin::get_export_meta).post(ho_admin::run_export),
         )
-        .route("/admin/cache/refresh", post(ho_admin::force_refresh_cache));
+        .route("/admin/cache/refresh", post(ho_admin::force_refresh_cache))
+        .route("/admin/system-health", get(ho_admin::get_system_health));
 
     let cors = CorsLayer::new()
         .allow_methods([
