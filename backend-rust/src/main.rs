@@ -221,6 +221,11 @@ async fn main() {
             if let Err(err) = cache::ensure_upload_schedule_tables(&pool_ddl).await {
                 tracing::warn!("Auto-init tabel jadwal upload piket: {err}");
             }
+            if let Err(err) =
+                routes::ho_executive::ensure_executive_and_audit_tables(&pool_ddl, &cache_ddl).await
+            {
+                tracing::warn!("Auto-init tabel executive/audit & seed MANAGEMENT: {err}");
+            }
         });
     }
 

@@ -1,11 +1,13 @@
 pub mod ho_admin;
 pub mod ho_analytics;
 pub mod ho_auth;
+pub mod ho_executive;
 pub mod ho_home;
 pub mod ho_monitoring;
 pub mod ho_schedule;
 pub mod ho_upload;
 pub mod tempad;
+pub mod tempad_corp;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -121,6 +123,7 @@ async fn apply_cache_headers(req: Request, next: Next) -> Response {
         && res.status() == StatusCode::OK
         && path.starts_with("/api/")
         && !path.starts_with("/api/auth/")
+        && !path.starts_with("/api/corp-auth/")
         && !path.starts_with("/api/events/")
         && !path.starts_with("/api/proofs/image/")
         && path != "/api/health"
@@ -244,7 +247,7 @@ pub fn ho_router(state: AppState) -> Router {
             "/tickets/{id}",
             get(ho_monitoring::get_ticket_detail).patch(ho_monitoring::patch_ticket),
         )
-        // WA Templates
+        // WA Templates & 2-Step Verified WA Audit
         .route(
             "/wa/templates",
             get(ho_monitoring::list_wa_templates).post(ho_monitoring::create_wa_template),
@@ -256,6 +259,30 @@ pub fn ho_router(state: AppState) -> Router {
         .route(
             "/wa/templates/{id}",
             patch(ho_monitoring::update_wa_template).delete(ho_monitoring::delete_wa_template),
+        )
+        .route("/wa/contact-log", post(ho_executive::create_wa_contact_log))
+        .route(
+            "/wa/contact-log/{id}",
+            patch(ho_executive::update_wa_contact_log),
+        )
+        .route(
+            "/wa/contact-summary",
+            get(ho_executive::get_wa_contact_summary),
+        )
+        // Panel Khusus Petinggi (Executive Only)
+        .route(
+            "/executive/overview",
+            get(ho_executive::get_executive_overview),
+        )
+        .route(
+            "/executive/directory",
+            get(ho_executive::get_executive_directory),
+        )
+        .route(
+            "/executive/users",
+            get(ho_executive::list_executive_users)
+                .post(ho_executive::create_executive_user)
+                .patch(ho_executive::update_executive_user),
         )
         // PIC Profile
         .route(
@@ -405,7 +432,14 @@ pub fn tempad_router(state: AppState) -> Router {
         .route("/proofs/image/{file_id}", get(tempad::get_proof_image))
         // AC / AM Summary & Tambah Baris Manual
         .route("/ac-am/summary", get(tempad::ac_am_summary))
-        .route("/ac-am/tickets", post(tempad::create_ac_am_ticket));
+        .route("/ac-am/tickets", post(tempad::create_ac_am_ticket))
+        // Presence Heartbeat AC/AM/Toko
+        .route("/tempad/presence", post(tempad_corp::record_presence))
+        // Corporate Domain-Locked (@sat.co.id) Auth & Drill-Down (/nasional, /region, /cabang)
+        .route("/corp-auth/me", get(tempad_corp::corp_auth_me))
+        .route("/corp-auth/google", post(tempad_corp::corp_auth_google))
+        .route("/corp-auth/logout", post(tempad_corp::corp_auth_logout))
+        .route("/corp/hierarchy", get(tempad_corp::corp_hierarchy));
 
     let cors = CorsLayer::new()
         .allow_methods([

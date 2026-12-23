@@ -240,6 +240,38 @@ pub async fn update_user(
         HoError::bad_request("ID Tidak Valid", "ID akun bukan UUID valid.", "Muat ulang halaman.")
     })?;
 
+    // Proteksi hierarki: Super Admin TIDAK BOLEH mengubah, menonaktifkan, atau reset PIN akun Petinggi (executive)
+    let existing_role: Option<String> = sqlx::query_scalar(
+        "SELECT role FROM public.users_pic WHERE id = $1 LIMIT 1",
+    )
+    .bind(uid)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|e| HoError::internal("memeriksa role target akun", e))?;
+
+    let Some(existing_role) = existing_role else {
+        return Err(HoError::not_found(
+            "Akun Tidak Ditemukan",
+            "Akun target tidak ditemukan di database.",
+        ));
+    };
+
+    if existing_role == "executive" {
+        return Err(HoError::forbidden(
+            "Akun Petinggi (Executive) berada di atas Super Admin dan tidak dapat diubah, dinonaktifkan, atau direset PIN-nya melalui Panel Admin.",
+        ));
+    }
+
+    if let Some(ref r) = body.role {
+        if r != "pic" && r != "super_admin" {
+            return Err(HoError::bad_request(
+                "Role Tidak Valid",
+                "Super Admin hanya dapat menetapkan role 'pic' atau 'super_admin'.",
+                "Pilih role yang valid.",
+            ));
+        }
+    }
+
     if body.id.trim() == session.user_id {
         if body.is_active == Some(false) {
             return Err(HoError::bad_request(

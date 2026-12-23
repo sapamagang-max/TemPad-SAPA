@@ -56,6 +56,12 @@ pub struct AppConfig {
     pub tempad_public_url: String,
     /// Direktori disk persisten (Railway Volume, mis. /data) untuk warm cache data historis
     pub cache_dir: Option<String>,
+    /// Google OAuth 2.0 Client ID untuk proteksi domain perusahaan (@sat.co.id) di TemPad-SAPA
+    pub google_oauth_client_id: Option<String>,
+    /// Daftar domain email perusahaan yang diizinkan membuka /nasional, /region, /cabang
+    pub tempad_allowed_domains: Vec<String>,
+    /// Daftar email spesifik opsional (jika diisi, hanya email ini yang lolos selain domain)
+    pub tempad_allowed_emails: Vec<String>,
 }
 
 impl AppConfig {
@@ -332,6 +338,33 @@ impl AppConfig {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
+        let google_oauth_client_id = env::var("GOOGLE_OAUTH_CLIENT_ID")
+            .or_else(|_| env::var("NEXT_PUBLIC_GOOGLE_OAUTH_CLIENT_ID"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let tempad_allowed_domains: Vec<String> = env::var("TEMPAD_ALLOWED_DOMAINS")
+            .ok()
+            .map(|raw| {
+                raw.split(',')
+                    .map(|s| s.trim().trim_start_matches('@').to_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| vec!["sat.co.id".to_string()]);
+
+        let tempad_allowed_emails: Vec<String> = env::var("TEMPAD_ALLOWED_EMAILS")
+            .ok()
+            .map(|raw| {
+                raw.split(',')
+                    .map(|s| s.trim().to_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+
         Ok(Self {
             mode,
             database_url,
@@ -361,6 +394,9 @@ impl AppConfig {
             google_sheets_debounce_seconds,
             tempad_public_url,
             cache_dir,
+            google_oauth_client_id,
+            tempad_allowed_domains,
+            tempad_allowed_emails,
         })
     }
 }

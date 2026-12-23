@@ -1,5 +1,6 @@
 import { Suspense } from "react";
-import { Layers } from "lucide-react";
+import Link from "next/link";
+import { Building2, Layers } from "lucide-react";
 import { RoleEntrySelector } from "@/components/RoleEntrySelector";
 
 export default function HomePage() {
@@ -24,10 +25,19 @@ export default function HomePage() {
             </div>
           </div>
 
-          <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-emerald-200/80 bg-emerald-50/90 px-2.5 py-1 text-[11px] font-bold text-emerald-700">
-            <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
-            Live HO
-          </span>
+          <div className="flex items-center gap-2">
+            <Link
+              href="/nasional/"
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-blue-200 bg-blue-50 px-2.5 py-1 text-[11px] font-extrabold text-[#00529B] transition hover:bg-blue-100"
+            >
+              <Building2 className="h-3 w-3" />
+              <span>Nasional (@sat.co.id)</span>
+            </Link>
+            <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-emerald-200/80 bg-emerald-50/90 px-2.5 py-1 text-[11px] font-bold text-emerald-700">
+              <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+              Live HO
+            </span>
+          </div>
         </div>
       </header>
 

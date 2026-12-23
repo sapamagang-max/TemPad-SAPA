@@ -26,6 +26,7 @@ import {
   X,
 } from "lucide-react";
 import { AcAmMobileCards } from "@/components/AcAmMobileCards";
+import { AcAmPresenceTracker } from "@/components/AcAmPresenceTracker";
 import {
   AcAmSpreadsheet,
   type AcSpreadsheetSavePayload,
@@ -976,6 +977,7 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
 
   return (
     <div className="flex flex-1 flex-col space-y-2.5 pb-20 sm:pb-2">
+      <AcAmPresenceTracker session={session} tanggal={tanggal} />
       {toastMsg && (
         <div
           role="status"

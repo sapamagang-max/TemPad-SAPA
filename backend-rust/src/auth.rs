@@ -13,6 +13,9 @@ pub const HO_SESSION_MAX_AGE_SECS: i64 = 60 * 60 * 12; // 12 jam
 pub const TEMPAD_COOKIE_NAME: &str = "tempad_sapa_session";
 pub const TEMPAD_SESSION_MAX_AGE_SECS: i64 = 60 * 60 * 24 * 7; // 7 hari
 
+pub const CORP_COOKIE_NAME: &str = "tempad_corp_session";
+pub const CORP_SESSION_MAX_AGE_SECS: i64 = 60 * 60 * 24 * 7; // 7 hari
+
 /// Validasi format PIN 4–6 digit angka
 pub fn is_valid_pin(pin: &str) -> bool {
     let t = pin.trim();
@@ -76,7 +79,7 @@ pub fn verify_pin(pin: &str, stored_hash: &str) -> bool {
 pub struct HoSessionUser {
     pub user_id: String,
     pub nama: String,
-    pub role: String, // "pic" | "super_admin"
+    pub role: String, // "pic" | "super_admin" | "executive"
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -119,7 +122,7 @@ pub fn verify_ho_token(token: &str, secret: &str) -> Option<HoSessionUser> {
     )
     .ok()?;
     let c = decoded.claims;
-    if c.role != "pic" && c.role != "super_admin" {
+    if c.role != "pic" && c.role != "super_admin" && c.role != "executive" {
         return None;
     }
     Some(HoSessionUser {
@@ -143,8 +146,27 @@ pub fn require_ho_session(jar: &CookieJar, secret: &str) -> Result<HoSessionUser
 pub fn require_ho_super_admin(jar: &CookieJar, secret: &str) -> Result<HoSessionUser, HoError> {
     let user = require_ho_session(jar, secret)?;
     if user.role != "super_admin" {
+        let msg = if user.role == "executive" {
+            format!(
+                "Akun Petinggi ({}) diarahkan ke Panel Eksekutif khusus dan tidak membuka Panel Admin teknis.",
+                user.nama
+            )
+        } else {
+            format!(
+                "Akun {} berstatus PIC sehingga tidak memiliki izin membuka pengaturan admin.",
+                user.nama
+            )
+        };
+        return Err(HoError::forbidden(msg));
+    }
+    Ok(user)
+}
+
+pub fn require_ho_executive(jar: &CookieJar, secret: &str) -> Result<HoSessionUser, HoError> {
+    let user = require_ho_session(jar, secret)?;
+    if user.role != "executive" {
         return Err(HoError::forbidden(format!(
-            "Akun {} berstatus PIC sehingga tidak memiliki izin membuka pengaturan admin.",
+            "Menu Eksekutif ini khusus untuk Profil Petinggi (Executive). Akun {} tidak memiliki izin.",
             user.nama
         )));
     }
@@ -328,6 +350,156 @@ pub fn build_tempad_logout_cookie(secure: bool) -> Cookie<'static> {
         .build()
 }
 
+// ============================================================================
+// Corporate Domain-Locked Session JWT (@sat.co.id) untuk /nasional, /region, /cabang
+// ============================================================================
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CorpSessionUser {
+    pub email: String,
+    pub name: String,
+    pub domain: String,
+    #[serde(default)]
+    pub picture: Option<String>,
+    #[serde(default)]
+    pub is_dev_mode: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CorpJwtClaims {
+    #[serde(flatten)]
+    user: CorpSessionUser,
+    iat: usize,
+    exp: usize,
+}
+
+/// Memvalidasi email Google Workspace terhadap domain perusahaan (default `@sat.co.id`)
+/// dan opsional whitelist email spesifik.
+/// Mengembalikan `Ok((normalized_email, domain))` atau `Err(pesan_jelas_bahasa_indonesia)`.
+pub fn validate_corp_email_access(
+    raw_email: &str,
+    hosted_domain: Option<&str>,
+    allowed_domains: &[String],
+    allowed_emails: &[String],
+) -> Result<(String, String), String> {
+    let email = raw_email.trim().to_lowercase();
+    let Some((local, domain)) = email.split_once('@') else {
+        return Err("Format email tidak valid.".to_string());
+    };
+    if local.is_empty() || domain.is_empty() || domain.contains('@') || !domain.contains('.') {
+        return Err("Format alamat email tidak valid.".to_string());
+    }
+
+    let domains: Vec<String> = if allowed_domains.is_empty() {
+        vec!["sat.co.id".to_string()]
+    } else {
+        allowed_domains
+            .iter()
+            .map(|d| d.trim().trim_start_matches('@').to_lowercase())
+            .filter(|d| !d.is_empty())
+            .collect()
+    };
+
+    let allowed_labels = domains
+        .iter()
+        .map(|d| format!("@{d}"))
+        .collect::<Vec<_>>()
+        .join(" / ");
+
+    if !domains.iter().any(|d| d == domain) {
+        return Err(format!(
+            "Akses ditolak: Email '{email}' bukan email perusahaan ({allowed_labels}). Silakan login menggunakan akun Google Workspace {allowed_labels}."
+        ));
+    }
+
+    if let Some(hd) = hosted_domain.map(str::trim).filter(|s| !s.is_empty()) {
+        let hd_lower = hd.to_lowercase();
+        if !domains.iter().any(|d| d == &hd_lower) {
+            return Err(format!(
+                "Akses ditolak: Domain organisasi Google ({hd_lower}) tidak termasuk domain perusahaan yang diizinkan ({allowed_labels})."
+            ));
+        }
+    }
+
+    if !allowed_emails.is_empty()
+        && !allowed_emails
+            .iter()
+            .any(|e| e.trim().eq_ignore_ascii_case(&email))
+    {
+        return Err(format!(
+            "Akses ditolak: Email '{email}' belum terdaftar dalam daftar email yang diberi izin akses panel ini."
+        ));
+    }
+
+    let domain_owned = domain.to_string();
+    Ok((email, domain_owned))
+}
+
+pub fn create_corp_token(user: &CorpSessionUser, secret: &str) -> Result<String, String> {
+    let now = chrono::Utc::now().timestamp() as usize;
+    let claims = CorpJwtClaims {
+        user: user.clone(),
+        iat: now,
+        exp: now + CORP_SESSION_MAX_AGE_SECS as usize,
+    };
+    encode(
+        &Header::new(Algorithm::HS256),
+        &claims,
+        &EncodingKey::from_secret(secret.as_bytes()),
+    )
+    .map_err(|e| format!("Gagal membuat sesi korporat: {e}"))
+}
+
+pub fn verify_corp_token(token: &str, secret: &str) -> Option<CorpSessionUser> {
+    if token.is_empty() {
+        return None;
+    }
+    let mut validation = Validation::new(Algorithm::HS256);
+    validation.validate_exp = true;
+    decode::<CorpJwtClaims>(
+        token,
+        &DecodingKey::from_secret(secret.as_bytes()),
+        &validation,
+    )
+    .ok()
+    .map(|d| d.claims.user)
+}
+
+pub fn get_corp_session(jar: &CookieJar, secret: &str) -> Option<CorpSessionUser> {
+    let token = jar.get(CORP_COOKIE_NAME)?.value();
+    verify_corp_token(token, secret)
+}
+
+pub fn require_corp_session(jar: &CookieJar, secret: &str) -> Result<CorpSessionUser, TempadError> {
+    get_corp_session(jar, secret).ok_or_else(|| {
+        TempadError::unauthorized(
+            "Silakan login menggunakan akun Google Workspace perusahaan (@sat.co.id) untuk membuka tampilan ini.",
+        )
+    })
+}
+
+pub fn build_corp_cookie(token: String, secure: bool) -> Cookie<'static> {
+    Cookie::build((CORP_COOKIE_NAME, token))
+        .path("/")
+        .http_only(true)
+        .same_site(SameSite::Lax)
+        .secure(secure)
+        .max_age(time::Duration::seconds(CORP_SESSION_MAX_AGE_SECS))
+        .build()
+}
+
+pub fn build_corp_logout_cookie(secure: bool) -> Cookie<'static> {
+    Cookie::build((CORP_COOKIE_NAME, String::new()))
+        .path("/")
+        .http_only(true)
+        .same_site(SameSite::Lax)
+        .secure(secure)
+        .max_age(time::Duration::seconds(0))
+        .build()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -357,6 +529,16 @@ mod tests {
         assert_eq!(parsed.nama, "SYAIFUL");
         assert_eq!(parsed.role, "super_admin");
 
+        let exec_user = HoSessionUser {
+            user_id: "00000000-0000-0000-0000-000000000002".to_string(),
+            nama: "MANAGEMENT".to_string(),
+            role: "executive".to_string(),
+        };
+        let exec_tok = create_ho_token(&exec_user, secret).expect("exec token");
+        let exec_parsed = verify_ho_token(&exec_tok, secret).expect("verify exec");
+        assert_eq!(exec_parsed.nama, "MANAGEMENT");
+        assert_eq!(exec_parsed.role, "executive");
+
         let tempad = TempadSession::Toko {
             kode_toko: "1AJX".to_string(),
             nama_toko: "TOKO TEST".to_string(),
@@ -371,5 +553,63 @@ mod tests {
         let t_parsed = verify_tempad_token(&t_tok, secret).expect("verify tempad");
         assert_eq!(t_parsed.role_str(), "TOKO");
         assert_eq!(t_parsed.build_updated_by(None), "TOKO: 1AJX - Budi (COS)");
+    }
+
+    #[test]
+    fn corp_domain_validation_allows_sat_and_rejects_gmail() {
+        let domains = vec!["sat.co.id".to_string()];
+        let ok = validate_corp_email_access(
+            "Danang.A.Rianto@SAT.CO.ID",
+            Some("sat.co.id"),
+            &domains,
+            &[],
+        );
+        assert_eq!(
+            ok,
+            Ok((
+                "danang.a.rianto@sat.co.id".to_string(),
+                "sat.co.id".to_string()
+            ))
+        );
+
+        let err_gmail =
+            validate_corp_email_access("sapamagang@gmail.com", None, &domains, &[]);
+        assert!(err_gmail.is_err());
+
+        let err_mismatch_hd = validate_corp_email_access(
+            "danang.a.rianto@sat.co.id",
+            Some("gmail.com"),
+            &domains,
+            &[],
+        );
+        assert!(err_mismatch_hd.is_err());
+
+        let whitelist = vec!["danang.a.rianto@sat.co.id".to_string()];
+        assert!(validate_corp_email_access(
+            "danang.a.rianto@sat.co.id",
+            Some("sat.co.id"),
+            &domains,
+            &whitelist
+        )
+        .is_ok());
+        assert!(validate_corp_email_access(
+            "other.user@sat.co.id",
+            Some("sat.co.id"),
+            &domains,
+            &whitelist
+        )
+        .is_err());
+
+        let secret = "super-secret-corp-key-32-chars-minimum";
+        let corp_user = CorpSessionUser {
+            email: "danang.a.rianto@sat.co.id".to_string(),
+            name: "Danang A. Rianto".to_string(),
+            domain: "sat.co.id".to_string(),
+            picture: None,
+            is_dev_mode: false,
+        };
+        let c_tok = create_corp_token(&corp_user, secret).expect("corp token");
+        let c_parsed = verify_corp_token(&c_tok, secret).expect("verify corp");
+        assert_eq!(c_parsed, corp_user);
     }
 }
