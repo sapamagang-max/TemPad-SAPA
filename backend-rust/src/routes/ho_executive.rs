@@ -506,6 +506,11 @@ pub async fn get_executive_overview(
     let mut pic_map: BTreeMap<String, PicAgg> = BTreeMap::new();
     let mut ac_map: HashMap<String, AcTicketAgg> = HashMap::new();
 
+    // Dataset grafik lanjutan untuk MANAGEMENT: SLA Risk, Grouping Pareto, Tren per Jam
+    let mut sla_bucket_counts: HashMap<&'static str, (i64, i64)> = HashMap::new(); // (total, pending)
+    let mut grouping_counts: HashMap<String, (i64, i64)> = HashMap::new(); // (total, pending)
+    let mut hourly_map: BTreeMap<String, (i64, i64, i64, i64, i64)> = BTreeMap::new(); // (total, pending, done, ds_pending, reg_pending)
+
     // Seed PIC dari users_pic aktif agar PIC yang 0 tiket pun tetap terlihat
     for u in &cache.users {
         if u.is_active && u.role != "executive" {
@@ -589,6 +594,70 @@ pub async fn get_executive_overview(
         }
         if is_over12 && !done {
             over12h_pending += 1;
+        }
+
+        // 1. SLA & Day SLA Risk bucket
+        let sla_bucket_key: &'static str = if let Some(days) = day_sla {
+            if days >= 7 {
+                "⚠️ ≥ 7 Hari"
+            } else if days >= 3 {
+                "⚠️ 3–6 Hari"
+            } else {
+                "⚠️ 1–2 Hari"
+            }
+        } else {
+            let s_low = t.sla.as_deref().unwrap_or("").trim().to_lowercase();
+            if s_low.contains("12 jam") || s_low.starts_with("7.") {
+                "> 12 Jam"
+            } else if s_low.contains("6 jam") || s_low.starts_with("6.") {
+                "> 6 Jam"
+            } else if s_low.contains("2 jam") || s_low.starts_with("5.") {
+                "> 2 Jam"
+            } else if s_low.contains("1 jam") || s_low.starts_with("4.") {
+                "> 1 Jam"
+            } else {
+                "< 1 Jam"
+            }
+        };
+        {
+            let entry = sla_bucket_counts.entry(sla_bucket_key).or_insert((0, 0));
+            entry.0 += 1;
+            if !done {
+                entry.1 += 1;
+            }
+        }
+
+        // 2. Grouping Pareto
+        if let Some(grp) = t
+            .grouping
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("-"))
+        {
+            let entry = grouping_counts.entry(grp.to_string()).or_insert((0, 0));
+            entry.0 += 1;
+            if !done {
+                entry.1 += 1;
+            }
+        }
+
+        // 3. Tren per Jam Tarikan
+        let jam_label = crate::models::normalize_jam_sort_key(
+            t.last_jam.as_deref().unwrap_or(&t.jam),
+        );
+        {
+            let h = hourly_map.entry(jam_label).or_insert((0, 0, 0, 0, 0));
+            h.0 += 1;
+            if done {
+                h.2 += 1;
+            } else {
+                h.1 += 1;
+                if is_ds {
+                    h.3 += 1;
+                } else {
+                    h.4 += 1;
+                }
+            }
         }
 
         // Region bucket
@@ -1073,6 +1142,75 @@ pub async fn get_executive_overview(
         })
         .collect();
 
+    let sla_order: &[(&str, &str)] = &[
+        ("⚠️ ≥ 7 Hari", "critical"),
+        ("⚠️ 3–6 Hari", "high"),
+        ("⚠️ 1–2 Hari", "elevated"),
+        ("> 12 Jam", "warning"),
+        ("> 6 Jam", "medium"),
+        ("> 2 Jam", "moderate"),
+        ("> 1 Jam", "low"),
+        ("< 1 Jam", "normal"),
+    ];
+    let sla_breakdown: Vec<Value> = sla_order
+        .iter()
+        .map(|(label, severity)| {
+            let (tot, pend) = sla_bucket_counts.get(label).copied().unwrap_or((0, 0));
+            json!({
+                "label": label,
+                "severity": severity,
+                "total": tot,
+                "pending": pend,
+            })
+        })
+        .collect();
+
+    let mut grouping_vec: Vec<(String, i64, i64)> = grouping_counts
+        .into_iter()
+        .map(|(k, (tot, pend))| (k, tot, pend))
+        .collect();
+    grouping_vec.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let grouping_total_sum: i64 = grouping_vec.iter().map(|x| x.1).sum();
+    let mut running_sum = 0i64;
+    let grouping_pareto: Vec<Value> = grouping_vec
+        .into_iter()
+        .take(15)
+        .map(|(label, count, pend)| {
+            running_sum += count;
+            let pct = if grouping_total_sum > 0 {
+                ((count as f64 / grouping_total_sum as f64) * 1000.0).round() / 10.0
+            } else {
+                0.0
+            };
+            let cum_pct = if grouping_total_sum > 0 {
+                ((running_sum as f64 / grouping_total_sum as f64) * 1000.0).round() / 10.0
+            } else {
+                0.0
+            };
+            json!({
+                "grouping": label,
+                "count": count,
+                "pending": pend,
+                "pct": pct,
+                "cumPct": cum_pct,
+            })
+        })
+        .collect();
+
+    let hourly_trend: Vec<Value> = hourly_map
+        .into_iter()
+        .map(|(jam, (tot, pend, dn, ds_p, reg_p))| {
+            json!({
+                "jam": jam,
+                "total": tot,
+                "pending": pend,
+                "done": dn,
+                "dsPending": ds_p,
+                "regPending": reg_p,
+            })
+        })
+        .collect();
+
     Ok(Json(json!({
         "ok": true,
         "tanggal": active_date.format("%Y-%m-%d").to_string(),
@@ -1103,6 +1241,9 @@ pub async fn get_executive_overview(
         "regions": regions_vec,
         "branches": branches_vec,
         "picPerformance": pic_vec,
+        "slaBreakdown": sla_breakdown,
+        "groupingPareto": grouping_pareto,
+        "hourlyTrend": hourly_trend,
         "acActivity": {
             "activeList": active_list,
             "neverOpenedList": never_opened_list,

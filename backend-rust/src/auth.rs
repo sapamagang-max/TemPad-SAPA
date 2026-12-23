@@ -14,7 +14,7 @@ pub const TEMPAD_COOKIE_NAME: &str = "tempad_sapa_session";
 pub const TEMPAD_SESSION_MAX_AGE_SECS: i64 = 60 * 60 * 24 * 7; // 7 hari
 
 pub const CORP_COOKIE_NAME: &str = "tempad_corp_session";
-pub const CORP_SESSION_MAX_AGE_SECS: i64 = 60 * 60 * 24 * 7; // 7 hari
+pub const CORP_SESSION_MAX_AGE_SECS: i64 = 60 * 60 * 24 * 30; // 30 hari (otomatis tanpa login ulang)
 
 /// Validasi format PIN 4–6 digit angka
 pub fn is_valid_pin(pin: &str) -> bool {

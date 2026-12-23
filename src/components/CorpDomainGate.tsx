@@ -37,10 +37,22 @@ declare global {
         id?: {
           initialize: (opts: {
             client_id: string;
-            callback: (resp: { credential?: string }) => void;
+            callback: (resp: { credential?: string; select_by?: string }) => void;
             hosted_domain?: string;
             auto_select?: boolean;
+            cancel_on_tap_outside?: boolean;
+            itp_support?: boolean;
+            use_fedcm_for_prompt?: boolean;
+            context?: "signin" | "signup" | "use";
           }) => void;
+          prompt: (
+            cb?: (notification: {
+              isNotDisplayed?: () => boolean;
+              isSkippedMoment?: () => boolean;
+              isDismissedMoment?: () => boolean;
+            }) => void
+          ) => void;
+          disableAutoSelect?: () => void;
           renderButton: (
             el: HTMLElement,
             opts: Record<string, unknown>
@@ -59,6 +71,7 @@ export function CorpDomainGate({ children }: CorpDomainGateProps) {
   const [status, setStatus] = useState<CorpAuthStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
+  const [autoDetecting, setAutoDetecting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [devEmail, setDevEmail] = useState("danang.a.rianto@sat.co.id");
   const googleBtnRef = useRef<HTMLDivElement>(null);
@@ -119,44 +132,93 @@ export function CorpDomainGate({ children }: CorpDomainGateProps) {
     }
   }, []);
 
-  // Load Google Identity Services script if GOOGLE_OAUTH_CLIENT_ID is configured
+  // Load Google Identity Services + aktifkan Google One Tap Auto-Select & FedCM
+  // agar profil Chrome @sat.co.id langsung terdeteksi otomatis (0-klik pada kunjungan ulang & 1-klik pertama kali)
   useEffect(() => {
     if (!status || status.authenticated || !status.googleClientId) return;
     const clientId = status.googleClientId;
     const primaryDomain = status.allowedDomains[0] || "sat.co.id";
+    let cancelled = false;
 
-    const renderGoogleBtn = () => {
-      if (!window.google?.accounts?.id || !googleBtnRef.current) return;
-      googleBtnRef.current.innerHTML = "";
+    const initAndPromptGoogle = () => {
+      if (cancelled || !window.google?.accounts?.id) return;
+      setAutoDetecting(true);
+
       window.google.accounts.id.initialize({
         client_id: clientId,
         hosted_domain: primaryDomain,
+        auto_select: true,
+        cancel_on_tap_outside: false,
+        itp_support: true,
+        use_fedcm_for_prompt: true,
+        context: "use",
         callback: (resp) => {
           if (resp.credential) {
             void submitGoogleToken(resp.credential);
           }
         },
       });
-      window.google.accounts.id.renderButton(googleBtnRef.current, {
-        theme: "filled_blue",
-        size: "large",
-        shape: "pill",
-        text: "signin_with",
-        width: 320,
-      });
+
+      if (googleBtnRef.current) {
+        googleBtnRef.current.innerHTML = "";
+        window.google.accounts.id.renderButton(googleBtnRef.current, {
+          theme: "filled_blue",
+          size: "large",
+          shape: "pill",
+          text: "continue_with",
+          width: 320,
+        });
+      }
+
+      // Langsung deteksi akun Chrome @sat.co.id lewat Google One Tap / FedCM
+      try {
+        window.google.accounts.id.prompt((notification) => {
+          if (cancelled) return;
+          if (
+            notification.isNotDisplayed?.() ||
+            notification.isSkippedMoment?.() ||
+            notification.isDismissedMoment?.()
+          ) {
+            setAutoDetecting(false);
+          }
+        });
+      } catch {
+        setAutoDetecting(false);
+      }
+
+      // Safety fallback agar spinner auto-detect tidak menggantung lebih dari 3 detik
+      window.setTimeout(() => {
+        if (!cancelled) setAutoDetecting(false);
+      }, 3000);
     };
 
     if (window.google?.accounts?.id) {
-      renderGoogleBtn();
-      return;
+      initAndPromptGoogle();
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const existing = document.querySelector<HTMLScriptElement>(
+      'script[src="https://accounts.google.com/gsi/client"]'
+    );
+    if (existing) {
+      existing.addEventListener("load", initAndPromptGoogle, { once: true });
+      return () => {
+        cancelled = true;
+      };
     }
 
     const script = document.createElement("script");
     script.src = "https://accounts.google.com/gsi/client";
     script.async = true;
     script.defer = true;
-    script.onload = renderGoogleBtn;
+    script.onload = initAndPromptGoogle;
     document.head.appendChild(script);
+
+    return () => {
+      cancelled = true;
+    };
   }, [status, submitGoogleToken]);
 
   async function handleDevSubmit(emailValue: string) {
@@ -191,6 +253,11 @@ export function CorpDomainGate({ children }: CorpDomainGateProps) {
   }
 
   const handleLogout = useCallback(async () => {
+    try {
+      window.google?.accounts?.id?.disableAutoSelect?.();
+    } catch {
+      // ignore
+    }
     await fetch("/api/corp-auth/logout", { method: "POST" }).catch(() => {});
     setStatus((prev) =>
       prev ? { ...prev, authenticated: false, user: null } : null
@@ -253,9 +320,15 @@ export function CorpDomainGate({ children }: CorpDomainGateProps) {
               </div>
             )}
 
-            {/* Mode Google OAuth Resmi */}
+            {/* Mode Google OAuth Resmi + Auto-Detect Chrome One Tap */}
             {status?.googleClientId ? (
               <div className="mt-5 flex flex-col items-center gap-3">
+                {autoDetecting && !submitting && (
+                  <div className="flex w-full items-center justify-center gap-2 rounded-xl border border-blue-200 bg-blue-50 px-3 py-2 text-xs font-bold text-[#00529B]">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    <span>Mendeteksi akun Chrome {domainText} Anda...</span>
+                  </div>
+                )}
                 <div ref={googleBtnRef} className="flex justify-center" />
                 {submitting && (
                   <p className="flex items-center gap-1.5 text-xs font-bold text-[#00529B]">
@@ -263,6 +336,9 @@ export function CorpDomainGate({ children }: CorpDomainGateProps) {
                     Memverifikasi domain akun Google Anda...
                   </p>
                 )}
+                <p className="text-center text-[11px] font-medium text-slate-400">
+                  Cukup verifikasi 1x di profil Chrome {domainText} — kunjungan berikutnya otomatis terbuka selama 30 hari tanpa login ulang.
+                </p>
               </div>
             ) : status?.devModeAvailable ? (
               /* Mode Simulasi Testing KHUSUS Localhost (mati otomatis di Railway/Produksi) */
