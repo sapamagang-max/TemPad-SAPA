@@ -65,23 +65,23 @@ export function AppShell({ session, branchInfo, children }: AppShellProps) {
   if (session.role === "TOKO") {
     return (
       <div className="flex min-h-dvh flex-col bg-[#F4F6F9] text-slate-900">
-        {/* Compact Single-Row Mobile Header */}
-        <header className="sticky top-0 z-30 border-b border-slate-200/90 bg-white/95 backdrop-blur-md">
-          <div className="mx-auto flex w-full max-w-lg items-center justify-between gap-2 px-3.5 py-2.5">
+        {/* Compact Matte Header — Full-Width Mobile & Wide Desktop */}
+        <header className="sticky top-0 z-30 border-b border-slate-200 bg-white">
+          <div className="mx-auto flex w-full max-w-6xl items-center justify-between gap-2 px-3 py-2 sm:px-4">
             <div className="flex min-w-0 items-center gap-2.5">
-              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#00529B] text-white shadow-2xs">
-                <Store className="h-4.5 w-4.5" aria-hidden="true" />
+              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#00529B] text-white sm:h-9 sm:w-9">
+                <Store className="h-4 w-4 sm:h-4.5 sm:w-4.5" aria-hidden="true" />
               </div>
               <div className="min-w-0">
                 <div className="flex items-center gap-1.5">
                   <span className="rounded bg-[#00529B]/10 px-1.5 py-0.5 font-mono text-[11px] font-extrabold text-[#00529B]">
                     {session.kode_toko}
                   </span>
-                  <span className="truncate text-[11px] font-medium text-slate-400">
+                  <span className="truncate text-[11px] font-medium text-slate-500">
                     {session.cabang}
                   </span>
                 </div>
-                <p className="truncate text-sm font-bold leading-tight text-slate-900">
+                <p className="truncate text-xs font-bold leading-tight text-slate-900 sm:text-sm">
                   {session.nama_toko}
                 </p>
               </div>
@@ -93,17 +93,20 @@ export function AppShell({ session, branchInfo, children }: AppShellProps) {
                 onClick={handleCopyDirectLink}
                 title={`Salin link khusus toko (${directPath})`}
                 aria-label="Salin link khusus toko"
-                className={`inline-flex h-9 w-9 items-center justify-center rounded-xl border transition active:scale-95 ${
+                className={`inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border px-2 text-xs font-bold transition active:scale-95 sm:h-9 sm:px-2.5 ${
                   copiedDirectLink
                     ? "border-emerald-300 bg-emerald-50 text-emerald-700"
-                    : "border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100"
+                    : "border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100"
                 }`}
               >
                 {copiedDirectLink ? (
-                  <Check className="h-4 w-4" aria-hidden="true" />
+                  <Check className="h-3.5 w-3.5" aria-hidden="true" />
                 ) : (
-                  <Link2 className="h-4 w-4" aria-hidden="true" />
+                  <Link2 className="h-3.5 w-3.5" aria-hidden="true" />
                 )}
+                <span className="hidden sm:inline">
+                  {copiedDirectLink ? "Tersalin" : "Salin Link"}
+                </span>
               </button>
 
               {picDisplayName && (
@@ -112,14 +115,14 @@ export function AppShell({ session, branchInfo, children }: AppShellProps) {
                   onClick={() => setShowPicInfo((v) => !v)}
                   aria-expanded={showPicInfo}
                   aria-label="Info PIC HO"
-                  className={`inline-flex h-9 items-center gap-1 rounded-xl border px-2 text-xs font-bold transition active:scale-95 ${
+                  className={`inline-flex h-8 items-center gap-1 rounded-lg border px-2 text-xs font-bold transition active:scale-95 sm:h-9 sm:px-2.5 ${
                     showPicInfo
                       ? "border-emerald-300 bg-emerald-50 text-emerald-800"
-                      : "border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100"
+                      : "border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100"
                   }`}
                 >
                   <ShieldCheck className="h-3.5 w-3.5 text-[#107C41]" aria-hidden="true" />
-                  <span className="max-w-[58px] truncate">{picDisplayName}</span>
+                  <span className="max-w-[64px] truncate sm:max-w-[120px]">{picDisplayName}</span>
                 </button>
               )}
 
@@ -128,7 +131,7 @@ export function AppShell({ session, branchInfo, children }: AppShellProps) {
                 onClick={handleSwitchRole}
                 disabled={switching}
                 aria-label="Ganti Toko atau Akun"
-                className="inline-flex h-9 items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 text-xs font-bold text-slate-700 transition hover:bg-slate-50 active:scale-95 disabled:opacity-60"
+                className="inline-flex h-8 items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-bold text-slate-700 transition hover:bg-slate-50 active:scale-95 disabled:opacity-60 sm:h-9"
               >
                 {switching ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
@@ -141,8 +144,8 @@ export function AppShell({ session, branchInfo, children }: AppShellProps) {
           </div>
 
           {showPicInfo && picDisplayName && (
-            <div className="border-t border-slate-100 bg-emerald-50/70 px-3.5 py-2">
-              <div className="mx-auto flex w-full max-w-lg items-center justify-between gap-2 text-xs text-slate-700">
+            <div className="border-t border-slate-200 bg-emerald-50 px-3 py-2 sm:px-4">
+              <div className="mx-auto flex w-full max-w-6xl items-center justify-between gap-2 text-xs text-slate-700">
                 <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
                   <span className="font-bold text-emerald-900">
                     PIC HO: {picDisplayName}
@@ -157,7 +160,7 @@ export function AppShell({ session, branchInfo, children }: AppShellProps) {
                     </a>
                   )}
                   {branchInfo?.pic_contact?.jam_shift && (
-                    <span className="inline-flex items-center gap-1 text-slate-500">
+                    <span className="inline-flex items-center gap-1 text-slate-600">
                       <Clock className="h-3 w-3" aria-hidden="true" />
                       {branchInfo.pic_contact.jam_shift}
                     </span>
@@ -167,7 +170,7 @@ export function AppShell({ session, branchInfo, children }: AppShellProps) {
                   type="button"
                   onClick={() => setShowPicInfo(false)}
                   aria-label="Tutup info PIC"
-                  className="rounded-lg p-1 text-slate-400 hover:bg-white/80 hover:text-slate-700"
+                  className="rounded-lg p-1 text-slate-500 hover:bg-white hover:text-slate-800"
                 >
                   <X className="h-3.5 w-3.5" aria-hidden="true" />
                 </button>
@@ -176,7 +179,7 @@ export function AppShell({ session, branchInfo, children }: AppShellProps) {
           )}
         </header>
 
-        <main className="mx-auto w-full max-w-lg flex-1 px-3.5 pt-3 pb-28">
+        <main className="mx-auto w-full max-w-6xl flex-1 px-2.5 pt-2.5 pb-24 sm:px-4 sm:pt-3">
           {children}
         </main>
       </div>

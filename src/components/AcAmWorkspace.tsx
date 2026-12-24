@@ -995,8 +995,14 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
           <div className="flex flex-col gap-1.5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:gap-2">
             {/* Baris 1 HP / Kiri Desktop: Tanggal + Toko + Cari */}
             <div className="flex flex-col gap-1.5 sm:flex-row sm:flex-wrap sm:items-center">
-              <div className="grid grid-cols-2 gap-1.5 sm:flex sm:items-center">
-                <label className="inline-flex h-8 min-w-0 items-center gap-1 rounded-lg border border-slate-300 bg-white px-2 text-xs font-semibold text-slate-800">
+              <div
+                className={
+                  activeTab === "SPREADSHEET" && pendingStoreCount > 0
+                    ? "grid grid-cols-2 gap-1.5 sm:flex sm:items-center"
+                    : "flex items-center"
+                }
+              >
+                <label className="inline-flex h-8 w-full min-w-0 items-center gap-1 rounded-lg border border-slate-300 bg-white px-2 text-xs font-semibold text-slate-800 sm:w-auto">
                   <Calendar
                     className="h-3.5 w-3.5 shrink-0 text-[#107C41]"
                     aria-hidden="true"
@@ -1009,7 +1015,7 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
                   />
                 </label>
 
-                {activeTab === "SPREADSHEET" && pendingStoreCount > 0 ? (
+                {activeTab === "SPREADSHEET" && pendingStoreCount > 0 && (
                   <select
                     value={selectedStoreCode}
                     onChange={(e) => setSelectedStoreCode(e.target.value)}
@@ -1025,15 +1031,6 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
                         </option>
                       ))}
                   </select>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => setShowAddTicketModal(true)}
-                    className="inline-flex h-8 items-center justify-center gap-1 rounded-lg bg-[#107C41] px-2.5 text-xs font-bold text-white hover:bg-[#0B5A30] sm:hidden"
-                  >
-                    <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Tambah Baris</span>
-                  </button>
                 )}
               </div>
 
@@ -1241,9 +1238,30 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
         </div>
 
         {/* Informasi Kecil [REQ BATAL] untuk AC/AM */}
-        <div className="flex items-center gap-1.5 border-b border-blue-200/80 bg-blue-50/75 px-3 py-1.5 text-[11px] font-bold text-[#00529B]">
-          <Info className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-          <p className="leading-snug">{REQ_BATAL_INFO_TEXT}</p>
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-blue-200/80 bg-blue-50/75 px-3 py-1.5 text-[11px] font-bold text-[#00529B]">
+          <div className="flex items-center gap-1.5">
+            <Info className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <p className="leading-snug">{REQ_BATAL_INFO_TEXT}</p>
+          </div>
+          {activeTab === "SPREADSHEET" && !loading && counts.reqToko > 0 && (
+            <button
+              type="button"
+              onClick={() =>
+                setQuickFilter(quickFilter === "REQ_TOKO" ? "ALL" : "REQ_TOKO")
+              }
+              className={`inline-flex items-center gap-1.5 rounded px-2 py-0.5 text-[10.5px] font-black transition ${
+                quickFilter === "REQ_TOKO"
+                  ? "bg-slate-800 text-white"
+                  : "bg-[#E31E24] text-white hover:bg-red-700"
+              }`}
+            >
+              <span>
+                {quickFilter === "REQ_TOKO"
+                  ? "Tampilkan Semua Baris"
+                  : `REQ BATAL TOKO: ${counts.reqToko} menunggu validasi`}
+              </span>
+            </button>
+          )}
         </div>
 
         {/* Banner Feedback Live dari PIC HO (Butuh Tindakan AC/Toko & Selesai Diproses) */}
@@ -1253,7 +1271,7 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
             <div
               className={`flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2 text-xs ${
                 counts.butuhTindakan > 0
-                  ? "border-orange-200 bg-gradient-to-r from-orange-50 via-amber-50/80 to-emerald-50/40"
+                  ? "border-orange-200 bg-orange-50"
                   : "border-emerald-200 bg-emerald-50/60"
               }`}
             >

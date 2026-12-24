@@ -197,35 +197,15 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
   );
   const [editingProfile, setEditingProfile] = useState(true);
 
-  // Draft lokal per order & inline dropdown picker (tidak menutupi layar HP)
+  // Draft lokal per order & accordion compact untuk layar HP
   const [drafts, setDrafts] = useState<Record<number, OrderEditDraft>>({});
-  const [openPickerId, setOpenPickerId] = useState<number | null>(null);
-  const [pickerSearch, setPickerSearch] = useState("");
+  const [expandedId, setExpandedId] = useState<number | null>(null);
+  const [expandAllMobile, setExpandAllMobile] = useState(false);
   const [copiedId, setCopiedId] = useState<number | null>(null);
 
   const lastFocusRefreshRef = useRef<number>(0);
   const motorTouchedRef = useRef<boolean>(false);
   const profileCollapsedInitRef = useRef<boolean>(false);
-
-  // Tutup inline dropdown saat klik di luar kartu atau tekan Esc (tanpa kunci scroll layar)
-  useEffect(() => {
-    if (openPickerId === null) return;
-    function handleOutside(e: MouseEvent) {
-      const target = e.target as HTMLElement | null;
-      if (!target?.closest(`[data-order-picker="${openPickerId}"]`)) {
-        setOpenPickerId(null);
-      }
-    }
-    function handleEsc(e: KeyboardEvent) {
-      if (e.key === "Escape") setOpenPickerId(null);
-    }
-    document.addEventListener("mousedown", handleOutside);
-    document.addEventListener("keydown", handleEsc);
-    return () => {
-      document.removeEventListener("mousedown", handleOutside);
-      document.removeEventListener("keydown", handleEsc);
-    };
-  }, [openPickerId]);
 
   useEffect(() => {
     const syncId = setTimeout(() => {
@@ -900,34 +880,47 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
     namaPejabat.trim() && jumlahPersonil.trim() !== ""
   );
 
-  function toggleOrderDropdown(ticketId: number) {
-    setPickerSearch("");
-    setOpenPickerId((prev) => (prev === ticketId ? null : ticketId));
+  function toggleMobileRow(ticketId: number) {
+    if (expandAllMobile) {
+      setExpandAllMobile(false);
+      setExpandedId(null);
+      return;
+    }
+    setExpandedId((prev) => (prev === ticketId ? null : ticketId));
   }
 
   return (
-    <div className="space-y-3">
-      {/* Toast Sukses Mobile */}
+    <div className="space-y-2.5">
+      {/* Toast Sukses */}
       {toastMsg && (
         <div
           role="status"
-          className="fixed bottom-24 left-3.5 right-3.5 z-50 mx-auto flex max-w-md items-center gap-2 rounded-2xl bg-[#107C41] px-4 py-3 text-sm font-bold text-white shadow-lg"
+          className="fixed bottom-20 left-3 right-3 z-50 mx-auto flex max-w-md items-center gap-2 rounded-xl bg-[#107C41] px-4 py-2.5 text-xs font-bold text-white shadow-lg sm:left-auto sm:right-5 sm:text-sm"
         >
-          <CheckCircle2 className="h-4.5 w-4.5 shrink-0" aria-hidden="true" />
+          <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
           <span>{toastMsg}</span>
         </div>
       )}
 
-      {/* Bar Kontrol Tanggal & Refresh (1 baris tipis) */}
-      <div className="flex items-center justify-between gap-2">
-        <button
-          type="button"
-          onClick={() => setShowDatePicker((v) => !v)}
-          className="inline-flex min-h-[38px] min-w-0 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-bold text-slate-700 shadow-2xs active:bg-slate-50"
-        >
-          <Calendar className="h-3.5 w-3.5 shrink-0 text-[#00529B]" aria-hidden="true" />
-          <span className="truncate">{formatWibLongDate(tanggal)}</span>
-        </button>
+      {/* Bar Kontrol Tanggal, Peringatan & Refresh */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setShowDatePicker((v) => !v)}
+            className="inline-flex h-9 min-w-0 items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-bold text-slate-800 hover:bg-slate-50"
+          >
+            <Calendar className="h-3.5 w-3.5 shrink-0 text-[#00529B]" aria-hidden="true" />
+            <span className="truncate">{formatWibLongDate(tanggal)}</span>
+          </button>
+
+          <div className="hidden items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-[11px] font-semibold text-amber-950 lg:flex">
+            <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-amber-700" aria-hidden="true" />
+            <span>
+              Validasi bukti <strong>pembatalan</strong> / <strong>POD</strong> dilakukan oleh <strong>AC/AM</strong>.
+            </span>
+          </div>
+        </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
           <button
@@ -935,7 +928,7 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
             onClick={() => loadTickets(tanggal, showSampaiTujuan)}
             disabled={loading || refreshing}
             aria-label="Muat ulang pesanan"
-            className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-bold text-slate-700 shadow-2xs active:bg-slate-50 disabled:opacity-60"
+            className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-60"
           >
             <RefreshCw
               className={`h-3.5 w-3.5 text-[#00529B] ${loading || refreshing ? "animate-spin" : ""}`}
@@ -947,7 +940,7 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
           <span
             title={isOnline ? "Online" : "Offline"}
             aria-label={isOnline ? "Status koneksi online" : "Status koneksi offline"}
-            className={`inline-flex h-[38px] w-[38px] items-center justify-center rounded-xl border ${
+            className={`inline-flex h-9 w-9 items-center justify-center rounded-lg border ${
               isOnline
                 ? "border-emerald-200 bg-emerald-50"
                 : "border-red-200 bg-red-50"
@@ -963,7 +956,7 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
       </div>
 
       {showDatePicker && (
-        <div className="flex items-center gap-2 rounded-2xl border border-slate-200 bg-white p-3 shadow-xs">
+        <div className="flex max-w-md items-center gap-2 rounded-xl border border-slate-300 bg-white p-2.5">
           <Calendar className="h-4 w-4 text-[#00529B]" aria-hidden="true" />
           <input
             type="date"
@@ -974,91 +967,92 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
               setTanggal(e.target.value);
               setShowDatePicker(false);
             }}
-            className="flex-1 bg-transparent text-sm font-bold text-slate-900 focus:outline-none"
+            className="flex-1 bg-transparent text-xs font-bold text-slate-900 focus:outline-none"
           />
           <button
             type="button"
             onClick={() => setShowDatePicker(false)}
-            className="rounded-lg bg-slate-100 px-3 py-1.5 text-xs font-bold text-slate-700"
+            className="rounded-lg bg-slate-100 px-2.5 py-1 text-xs font-bold text-slate-700"
           >
             Tutup
           </button>
         </div>
       )}
 
-      {/* Peringatan ringkas kewenangan AC/AM (menonjol tapi tidak mengganggu) */}
-      <div className="flex items-start gap-2 rounded-xl border border-amber-300 bg-amber-50/95 px-3 py-2 text-[11.5px] font-semibold text-amber-950 shadow-2xs">
+      {/* Peringatan ringkas khusus layar HP (desktop sudah tampil di bar atas) */}
+      <div className="flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-[11px] font-semibold text-amber-950 lg:hidden">
         <ShieldAlert
           className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
           aria-hidden="true"
         />
         <p className="leading-snug">
-          <span className="font-extrabold text-amber-900">Perhatian:</span>{" "}
-          Pengajuan kendala <strong>pembatalan</strong> atau{" "}
-          <strong>POD</strong> hanya dapat dilakukan oleh{" "}
-          <strong>AC/AM</strong> dengan melampirkan bukti pendukung.
+          Bukti <strong>pembatalan</strong> / <strong>POD</strong> divalidasi oleh{" "}
+          <strong>AC/AM</strong>. Pilih <em>Pembatalan Order</em> agar naik ke daftar teratas AC.
         </p>
       </div>
 
       <form
         id="toko-report-form"
         onSubmit={handleSubmitReport}
-        className="space-y-3"
+        className="space-y-2.5"
       >
-        {/* Info Pelapor & Motor — Ringkas 1 baris saat sudah diisi */}
+        {/* Info Pelapor & Motor — Ringkas 1 baris saat sudah diisi, atau grid 1 baris di desktop */}
         {!editingProfile && profileComplete ? (
-          <div className="flex items-center justify-between gap-2 rounded-2xl border border-slate-200 bg-white px-3.5 py-2.5 shadow-2xs">
-            <div className="flex min-w-0 items-center gap-2.5">
-              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-blue-50 text-[#00529B]">
-                <UserCheck className="h-4 w-4" aria-hidden="true" />
+          <div className="flex items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2">
+            <div className="flex min-w-0 items-center gap-2">
+              <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-blue-50 text-[#00529B]">
+                <UserCheck className="h-3.5 w-3.5" aria-hidden="true" />
               </div>
-              <div className="min-w-0">
-                <p className="truncate text-xs font-extrabold text-slate-900">
-                  {namaPejabat} • {jumlahPersonil} Personil
-                </p>
-                <p
-                  className={`truncate text-[11px] font-semibold ${
-                    motorMode === "BAIK" ? "text-emerald-700" : "text-red-600"
+              <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-xs">
+                <span className="truncate font-extrabold text-slate-900">
+                  {namaPejabat}
+                </span>
+                <span className="text-slate-300">•</span>
+                <span className="font-mono font-bold tabular-nums text-slate-700">
+                  {jumlahPersonil} Org
+                </span>
+                <span className="text-slate-300">•</span>
+                <span
+                  className={`truncate font-bold ${
+                    motorMode === "BAIK" ? "text-[#107C41]" : "text-[#E31E24]"
                   }`}
                 >
-                  {motorMode === "BAIK"
-                    ? "Motor Baik / Ready"
-                    : kondisiMotorDetail}
-                </p>
+                  {motorMode === "BAIK" ? "Motor Ready" : kondisiMotorDetail}
+                </span>
               </div>
             </div>
 
             <button
               type="button"
               onClick={() => setEditingProfile(true)}
-              className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-xs font-bold text-slate-700 active:bg-slate-100"
+              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-[11px] font-bold text-slate-700 hover:bg-slate-100"
             >
-              <Edit3 className="h-3.5 w-3.5" aria-hidden="true" />
+              <Edit3 className="h-3 w-3" aria-hidden="true" />
               <span>Ubah</span>
             </button>
           </div>
         ) : (
-          <section className="space-y-3 rounded-2xl border border-slate-200 bg-white p-3.5 shadow-2xs">
+          <section className="space-y-2.5 rounded-xl border border-slate-200 bg-white p-3">
             <div className="flex items-center justify-between">
-              <p className="text-xs font-extrabold uppercase tracking-wide text-slate-500">
-                Info Petugas &amp; Motor
+              <p className="text-[11px] font-extrabold uppercase tracking-wide text-slate-500">
+                Info Petugas &amp; Kondisi Motor
               </p>
               {profileComplete && (
                 <button
                   type="button"
                   onClick={() => setEditingProfile(false)}
-                  className="rounded-lg bg-blue-50 px-2.5 py-1 text-xs font-bold text-[#00529B]"
+                  className="rounded-md bg-blue-50 px-2 py-0.5 text-[11px] font-bold text-[#00529B]"
                 >
                   Ringkas
                 </button>
               )}
             </div>
 
-            <div className="grid grid-cols-12 gap-2.5">
-              <div className="col-span-7">
+            <div className="grid grid-cols-12 gap-2.5 lg:items-end">
+              <div className="col-span-7 lg:col-span-4">
                 <label
                   htmlFor="toko-cos-name"
-                  className="block text-xs font-bold text-slate-600"
+                  className="block text-[11px] font-bold text-slate-600"
                 >
                   Nama COS / Pelapor <span className="text-red-500">*</span>
                 </label>
@@ -1069,25 +1063,25 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
                   onChange={(e) => handleNamaPejabatChange(e.target.value)}
                   placeholder="Nama pejabat..."
                   maxLength={80}
-                  className="mt-1 min-h-[44px] w-full rounded-xl border border-slate-300 bg-white px-3 text-sm font-semibold text-slate-900 placeholder:font-normal placeholder:text-slate-400 focus:border-[#00529B] focus:outline-none focus:ring-2 focus:ring-[#00529B]/15"
+                  className="mt-1 h-10 w-full rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-semibold text-slate-900 placeholder:font-normal placeholder:text-slate-400 focus:border-[#00529B] focus:outline-none focus:ring-2 focus:ring-[#00529B]/15"
                 />
               </div>
 
-              <div className="col-span-5">
+              <div className="col-span-5 lg:col-span-2">
                 <label
                   htmlFor="toko-personil-count"
-                  className="block text-xs font-bold text-slate-600"
+                  className="block text-[11px] font-bold text-slate-600"
                 >
                   Personil <span className="text-red-500">*</span>
                 </label>
-                <div className="mt-1 flex min-h-[44px] items-center overflow-hidden rounded-xl border border-slate-300 bg-white">
+                <div className="mt-1 flex h-10 items-center overflow-hidden rounded-lg border border-slate-300 bg-white">
                   <button
                     type="button"
                     onClick={() => stepPersonil(-1)}
                     aria-label="Kurangi personil"
-                    className="flex h-[42px] w-10 shrink-0 items-center justify-center text-slate-600 hover:bg-slate-100 active:bg-slate-200"
+                    className="flex h-full w-9 shrink-0 items-center justify-center text-slate-600 hover:bg-slate-100"
                   >
-                    <Minus className="h-4 w-4" aria-hidden="true" />
+                    <Minus className="h-3.5 w-3.5" aria-hidden="true" />
                   </button>
                   <input
                     id="toko-personil-count"
@@ -1098,185 +1092,194 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
                     value={jumlahPersonil}
                     onChange={(e) => handlePersonilChange(e.target.value)}
                     placeholder="3"
-                    className="min-w-0 flex-1 bg-transparent text-center text-sm font-extrabold text-slate-900 focus:outline-none"
+                    className="min-w-0 flex-1 bg-transparent text-center font-mono text-xs font-extrabold tabular-nums text-slate-900 focus:outline-none"
                   />
                   <button
                     type="button"
                     onClick={() => stepPersonil(1)}
                     aria-label="Tambah personil"
-                    className="flex h-[42px] w-10 shrink-0 items-center justify-center text-slate-600 hover:bg-slate-100 active:bg-slate-200"
+                    className="flex h-full w-9 shrink-0 items-center justify-center text-slate-600 hover:bg-slate-100"
                   >
-                    <Plus className="h-4 w-4" aria-hidden="true" />
+                    <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                   </button>
                 </div>
               </div>
-            </div>
 
-            <div>
-              <p className="text-xs font-bold text-slate-600">
-                Kondisi Motor <span className="text-red-500">*</span>
-              </p>
-              <div className="mt-1.5 grid grid-cols-2 gap-2">
-                {(
-                  [
-                    { id: "BAIK", label: "Motor Baik" },
-                    { id: "RUSAK", label: "Motor Rusak" },
-                  ] as const
-                ).map((opt) => {
-                  const checked = motorMode === opt.id;
-                  return (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      onClick={() => {
-                        motorTouchedRef.current = true;
-                        setMotorMode(opt.id);
-                      }}
-                      className={`min-h-[44px] rounded-xl border px-3 text-sm font-bold transition active:scale-[0.98] ${
-                        checked
-                          ? opt.id === "BAIK"
-                            ? "border-[#107C41] bg-emerald-50 text-[#107C41] ring-1 ring-[#107C41]/25"
-                            : "border-red-600 bg-red-50 text-red-700 ring-1 ring-red-600/25"
-                          : "border-slate-200 bg-slate-50 text-slate-600"
-                      }`}
-                    >
-                      {checked ? (opt.id === "BAIK" ? "✓ " : "⚠ ") : ""}
-                      {opt.label}
-                    </button>
-                  );
-                })}
-              </div>
-
-              {motorMode === "RUSAK" && (
-                <div className="mt-2 flex flex-wrap gap-1.5">
-                  {RUSAK_MOTOR_SUBOPTIONS.map((sub) => (
-                    <button
-                      key={sub}
-                      type="button"
-                      onClick={() => {
-                        motorTouchedRef.current = true;
-                        setKondisiMotorDetail(sub);
-                      }}
-                      className={`min-h-[34px] rounded-full border px-3 text-xs font-bold transition-colors ${
-                        kondisiMotorDetail === sub
-                          ? "border-red-600 bg-red-600 text-white"
-                          : "border-slate-200 bg-slate-50 text-slate-600"
-                      }`}
-                    >
-                      {sub}
-                    </button>
-                  ))}
+              <div className="col-span-12 lg:col-span-6">
+                <p className="text-[11px] font-bold text-slate-600">
+                  Kondisi Motor <span className="text-red-500">*</span>
+                </p>
+                <div className="mt-1 grid grid-cols-2 gap-1.5">
+                  {(
+                    [
+                      { id: "BAIK", label: "Motor Baik" },
+                      { id: "RUSAK", label: "Motor Rusak" },
+                    ] as const
+                  ).map((opt) => {
+                    const checked = motorMode === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => {
+                          motorTouchedRef.current = true;
+                          setMotorMode(opt.id);
+                        }}
+                        className={`h-10 rounded-lg border px-2.5 text-xs font-bold transition active:scale-[0.99] ${
+                          checked
+                            ? opt.id === "BAIK"
+                              ? "border-[#107C41] bg-emerald-50 text-[#107C41]"
+                              : "border-[#E31E24] bg-red-50 text-[#E31E24]"
+                            : "border-slate-200 bg-slate-50 text-slate-600"
+                        }`}
+                      >
+                        {checked ? (opt.id === "BAIK" ? "✓ " : "⚠ ") : ""}
+                        {opt.label}
+                      </button>
+                    );
+                  })}
                 </div>
-              )}
+              </div>
             </div>
+
+            {motorMode === "RUSAK" && (
+              <div className="flex flex-wrap gap-1.5 pt-0.5">
+                {RUSAK_MOTOR_SUBOPTIONS.map((sub) => (
+                  <button
+                    key={sub}
+                    type="button"
+                    onClick={() => {
+                      motorTouchedRef.current = true;
+                      setKondisiMotorDetail(sub);
+                    }}
+                    className={`min-h-[32px] rounded-md border px-2.5 text-[11px] font-bold transition-colors ${
+                      kondisiMotorDetail === sub
+                        ? "border-[#E31E24] bg-[#E31E24] text-white"
+                        : "border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100"
+                    }`}
+                  >
+                    {sub}
+                  </button>
+                ))}
+              </div>
+            )}
           </section>
         )}
 
-        {/* Segmented Day Switcher (Hari Ini / Kemarin) */}
-        <div className="grid grid-cols-2 gap-1.5 rounded-2xl border border-slate-200 bg-white p-1.5 shadow-2xs">
-          <button
-            type="button"
-            onClick={() => {
-              setActiveDay("TODAY");
-              setOrderTab("PENDING");
-            }}
-            className={`flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl px-3 text-xs font-extrabold transition ${
-              activeDay === "TODAY"
-                ? "bg-[#00529B] text-white shadow-2xs"
-                : "text-slate-600 hover:bg-slate-50"
-            }`}
-          >
-            <span>Hari Ini</span>
-            <span
-              className={`rounded-full px-1.5 py-0.5 text-[11px] font-extrabold ${
+        {/* Toolbar Gabungan: Hari Ini/Kemarin + Perlu Diisi/Terkirim + Cari */}
+        <div className="flex flex-col gap-2 rounded-xl border border-slate-200 bg-white p-2 lg:flex-row lg:items-center lg:justify-between">
+          <div className="grid grid-cols-2 gap-1 rounded-lg bg-slate-100 p-0.5 lg:flex lg:shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setActiveDay("TODAY");
+                setOrderTab("PENDING");
+                setExpandedId(null);
+              }}
+              className={`flex h-9 items-center justify-center gap-1.5 rounded-md px-3 text-xs font-extrabold transition ${
                 activeDay === "TODAY"
-                  ? "bg-white/20 text-white"
-                  : todayPendingCount > 0
-                    ? "bg-amber-100 text-amber-800"
-                    : "bg-slate-100 text-slate-500"
+                  ? "bg-[#00529B] text-white"
+                  : "text-slate-600 hover:text-slate-900"
               }`}
             >
-              {todayTickets.length}
-            </span>
-          </button>
+              <span>Hari Ini</span>
+              <span
+                className={`rounded-full px-1.5 py-0.5 font-mono text-[10.5px] font-extrabold tabular-nums ${
+                  activeDay === "TODAY"
+                    ? "bg-white/20 text-white"
+                    : todayPendingCount > 0
+                      ? "bg-amber-200 text-amber-900"
+                      : "bg-slate-200 text-slate-600"
+                }`}
+              >
+                {todayTickets.length}
+              </span>
+            </button>
 
-          <button
-            type="button"
-            onClick={() => {
-              setActiveDay("YESTERDAY");
-              setOrderTab("PENDING");
-            }}
-            className={`flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl px-3 text-xs font-extrabold transition ${
-              activeDay === "YESTERDAY"
-                ? "bg-[#00529B] text-white shadow-2xs"
-                : "text-slate-600 hover:bg-slate-50"
-            }`}
-          >
-            <span>Kemarin</span>
-            <span
-              className={`rounded-full px-1.5 py-0.5 text-[11px] font-extrabold ${
+            <button
+              type="button"
+              onClick={() => {
+                setActiveDay("YESTERDAY");
+                setOrderTab("PENDING");
+                setExpandedId(null);
+              }}
+              className={`flex h-9 items-center justify-center gap-1.5 rounded-md px-3 text-xs font-extrabold transition ${
                 activeDay === "YESTERDAY"
-                  ? "bg-white/20 text-white"
-                  : yesterdayPendingCount > 0
-                    ? "bg-amber-100 text-amber-800"
-                    : "bg-slate-100 text-slate-500"
+                  ? "bg-[#00529B] text-white"
+                  : "text-slate-600 hover:text-slate-900"
               }`}
             >
-              {yesterdayTickets.length}
-            </span>
-          </button>
-        </div>
-
-        {/* Sub-filter Belum vs Terkirim + Cari cepat */}
-        {!loading && activeDayTickets.length > 0 && (
-          <div className="flex items-center gap-2">
-            <div className="flex shrink-0 items-center gap-1 rounded-xl border border-slate-200 bg-white p-1">
-              <button
-                type="button"
-                onClick={() => setOrderTab("PENDING")}
-                className={`min-h-[34px] rounded-lg px-2.5 text-xs font-bold transition ${
-                  orderTab === "PENDING"
-                    ? "bg-amber-100 text-amber-900"
-                    : "text-slate-500"
+              <span>Kemarin</span>
+              <span
+                className={`rounded-full px-1.5 py-0.5 font-mono text-[10.5px] font-extrabold tabular-nums ${
+                  activeDay === "YESTERDAY"
+                    ? "bg-white/20 text-white"
+                    : yesterdayPendingCount > 0
+                      ? "bg-amber-200 text-amber-900"
+                      : "bg-slate-200 text-slate-600"
                 }`}
               >
-                Perlu Diisi ({pendingList.length})
-              </button>
-              <button
-                type="button"
-                onClick={() => setOrderTab("DONE")}
-                className={`min-h-[34px] rounded-lg px-2.5 text-xs font-bold transition ${
-                  orderTab === "DONE"
-                    ? "bg-emerald-100 text-emerald-900"
-                    : "text-slate-500"
-                }`}
-              >
-                Terkirim ({doneList.length})
-              </button>
-            </div>
-
-            {activeDayTickets.length > 4 && (
-              <div className="relative min-w-0 flex-1">
-                <Search
-                  className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400"
-                  aria-hidden="true"
-                />
-                <input
-                  type="text"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Cari shipment..."
-                  aria-label="Cari shipment atau konsumen"
-                  className="min-h-[42px] w-full rounded-xl border border-slate-200 bg-white pl-8 pr-2.5 text-xs font-semibold text-slate-900 placeholder:font-normal placeholder:text-slate-400 focus:border-[#00529B] focus:outline-none"
-                />
-              </div>
-            )}
+                {yesterdayTickets.length}
+              </span>
+            </button>
           </div>
-        )}
+
+          {!loading && activeDayTickets.length > 0 && (
+            <div className="flex flex-1 items-center justify-between gap-2 lg:justify-end">
+              <div className="flex shrink-0 items-center gap-1 rounded-lg bg-slate-100 p-0.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOrderTab("PENDING");
+                    setExpandedId(null);
+                  }}
+                  className={`h-8 rounded-md px-2.5 text-xs font-bold transition ${
+                    orderTab === "PENDING"
+                      ? "bg-amber-100 text-amber-950"
+                      : "text-slate-600 hover:text-slate-900"
+                  }`}
+                >
+                  Perlu Diisi ({pendingList.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOrderTab("DONE");
+                    setExpandedId(null);
+                  }}
+                  className={`h-8 rounded-md px-2.5 text-xs font-bold transition ${
+                    orderTab === "DONE"
+                      ? "bg-emerald-100 text-emerald-950"
+                      : "text-slate-600 hover:text-slate-900"
+                  }`}
+                >
+                  Terkirim ({doneList.length})
+                </button>
+              </div>
+
+              {activeDayTickets.length > 3 && (
+                <div className="relative min-w-0 flex-1 lg:max-w-[240px]">
+                  <Search
+                    className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400"
+                    aria-hidden="true"
+                  />
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Cari shipment / konsumen..."
+                    aria-label="Cari shipment atau konsumen"
+                    className="h-9 w-full rounded-lg border border-slate-300 bg-white pl-8 pr-2.5 text-xs font-semibold text-slate-900 placeholder:font-normal placeholder:text-slate-400 focus:border-[#00529B] focus:outline-none"
+                  />
+                </div>
+              )}
+            </div>
+          )}
+        </div>
 
         {/* Banner Feedback PIC HO untuk Anak Toko jika ada POD Terkunci / Ditolak */}
         {!loading && needsActionCount > 0 && (
-          <div className="flex items-start gap-2 rounded-2xl border border-orange-300 bg-orange-50 px-3.5 py-2.5 text-xs text-orange-950 shadow-2xs">
+          <div className="flex items-start gap-2 rounded-xl border border-orange-300 bg-orange-50 px-3 py-2 text-xs text-orange-950">
             <AlertCircle
               className="mt-0.5 h-4 w-4 shrink-0 text-orange-600"
               aria-hidden="true"
@@ -1286,7 +1289,7 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
                 Ada {needsActionCount} pesanan dengan Feedback dari PIC HO
               </p>
               <p className="mt-0.5 text-[11px] font-medium text-orange-900/90">
-                Beberapa pengajuan belum bisa diproses HO (misal POD Terkunci / Ditolak). Mohon cek status pada kartu pesanan dan koordinasikan dengan AC Anda.
+                Beberapa pengajuan belum bisa diproses HO (misal POD Terkunci / Ditolak). Mohon cek status pada daftar pesanan dan koordinasikan dengan AC Anda.
               </p>
             </div>
           </div>
@@ -1294,12 +1297,12 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
 
         {/* Daftar Pesanan */}
         {loading ? (
-          <div className="flex items-center justify-center gap-2 rounded-2xl border border-slate-200 bg-white py-12 text-xs font-semibold text-slate-500">
+          <div className="flex items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white py-12 text-xs font-semibold text-slate-500">
             <Loader2 className="h-4 w-4 animate-spin text-[#00529B]" aria-hidden="true" />
             <span>Memuat data pesanan...</span>
           </div>
         ) : activeDayTickets.length === 0 ? (
-          <div className="rounded-2xl border border-dashed border-slate-300 bg-white px-4 py-8 text-center">
+          <div className="rounded-xl border border-dashed border-slate-300 bg-white px-4 py-8 text-center">
             <p className="text-sm font-bold text-slate-800">
               Tidak ada order pending{" "}
               {activeDay === "TODAY"
@@ -1317,7 +1320,7 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
                   setErrorMsg(null);
                   setTanggal(latestAvailableDate);
                 }}
-                className="mt-3 inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-blue-50 px-3.5 py-2 text-xs font-bold text-[#00529B]"
+                className="mt-3 inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-blue-50 px-3 py-1.5 text-xs font-bold text-[#00529B]"
               >
                 <Calendar className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>Cek Tanggal Terakhir ({latestAvailableDate})</span>
@@ -1325,7 +1328,7 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
             )}
           </div>
         ) : visibleList.length === 0 ? (
-          <div className="rounded-2xl border border-emerald-200 bg-emerald-50/60 px-4 py-7 text-center">
+          <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 px-4 py-7 text-center">
             <CheckCircle2
               className="mx-auto h-7 w-7 text-[#107C41]"
               aria-hidden="true"
@@ -1339,380 +1342,701 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
               <button
                 type="button"
                 onClick={() => setOrderTab("DONE")}
-                className="mt-2.5 inline-flex min-h-[38px] items-center rounded-xl bg-white px-3.5 text-xs font-bold text-emerald-800 ring-1 ring-emerald-200"
+                className="mt-2.5 inline-flex min-h-[36px] items-center rounded-lg bg-white px-3 text-xs font-bold text-emerald-800 ring-1 ring-emerald-200"
               >
                 Lihat {doneList.length} Order Terkirim
               </button>
             )}
           </div>
         ) : (
-          <div className="space-y-2.5">
-            {visibleList.map((ticket) => {
-              const localDraft = drafts[ticket.id];
-              const sent = isTicketSent(ticket);
-              const done = isTicketDone(ticket.status);
-              const picProgress = resolvePicProgressForAc(ticket, workflowNodes);
-              const hasOverlaidPic =
-                !localDraft?.category.trim() &&
-                Boolean(picProgress && picProgress.state !== "WAITING");
-              const needsPicFollowup = Boolean(picProgress?.needsAcAction);
-              const hasLocalFill = Boolean(localDraft?.category.trim());
+          <>
+            {/* ============================================================== */}
+            {/* DESKTOP VIEW (lg+): Tabel Spreadsheet Padat Inline — 14+ Baris */}
+            {/* ============================================================== */}
+            <div className="hidden overflow-hidden rounded-xl border border-slate-300 bg-white lg:block">
+              <div className="overflow-x-auto">
+                <table className="w-full border-collapse text-left">
+                  <thead>
+                    <tr className="border-b border-slate-300 bg-slate-100 text-[11px] font-extrabold uppercase tracking-wide text-slate-600">
+                      <th className="w-10 px-2.5 py-2 text-center">#</th>
+                      <th className="w-[185px] px-2.5 py-2">Shipment / Tipe</th>
+                      <th className="w-[175px] px-2.5 py-2">Konsumen</th>
+                      <th className="w-[115px] px-2.5 py-2">Jam &amp; SLA</th>
+                      <th className="w-[130px] px-2.5 py-2">Status</th>
+                      <th className="min-w-[240px] px-2.5 py-2">
+                        Alasan Keterlambatan
+                      </th>
+                      <th className="w-[200px] px-2.5 py-2">Catatan (Opsional)</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200 text-xs">
+                    {visibleList.map((ticket, idx) => {
+                      const localDraft = drafts[ticket.id];
+                      const sent = isTicketSent(ticket);
+                      const done = isTicketDone(ticket.status);
+                      const picProgress = resolvePicProgressForAc(
+                        ticket,
+                        workflowNodes
+                      );
+                      const hasOverlaidPic =
+                        !localDraft?.category.trim() &&
+                        Boolean(picProgress && picProgress.state !== "WAITING");
+                      const needsPicFollowup = Boolean(picProgress?.needsAcAction);
+                      const hasLocalFill = Boolean(localDraft?.category.trim());
 
-              const savedDraft = extractTokoSavedDraft(ticket);
-              const activeCategory = localDraft?.category ?? savedDraft.category;
-              const activeCancelSub =
-                localDraft?.cancelSubCategory ?? savedDraft.cancelSubCategory;
-              const activeNote =
-                localDraft !== undefined ? localDraft.note : savedDraft.note;
-              const isCancelOrderSelected =
-                isGenericPembatalanGrouping(activeCategory);
-              const missingCancelSub =
-                isCancelOrderSelected && !activeCancelSub.trim();
-              const isSavedTokoReqBatal =
-                !hasLocalFill && isTokoReqBatalPendingAc(ticket);
+                      const savedDraft = extractTokoSavedDraft(ticket);
+                      const activeCategory =
+                        localDraft?.category ?? savedDraft.category;
+                      const activeCancelSub =
+                        localDraft?.cancelSubCategory ??
+                        savedDraft.cancelSubCategory;
+                      const activeNote =
+                        localDraft !== undefined
+                          ? localDraft.note
+                          : savedDraft.note;
+                      const isCancelOrderSelected =
+                        isGenericPembatalanGrouping(activeCategory);
+                      const missingCancelSub =
+                        isCancelOrderSelected && !activeCancelSub.trim();
+                      const isSavedTokoReqBatal =
+                        !hasLocalFill && isTokoReqBatalPendingAc(ticket);
 
-              const statusPill = hasLocalFill
-                ? missingCancelSub
-                  ? {
-                      label: "Pilih Detail Batal",
-                      cls: "bg-red-100 text-red-700",
-                    }
-                  : { label: "Siap Kirim", cls: "bg-blue-100 text-[#00529B]" }
-                : isSavedTokoReqBatal
-                  ? {
-                      label: "Req Batal (Menunggu Validasi AC)",
-                      cls: "border border-amber-300 bg-amber-100 text-amber-900",
-                    }
-                  : hasOverlaidPic && picProgress
-                    ? {
-                        label: picProgress.label,
-                        cls: `border ${picProgress.pillClass}`,
-                      }
-                    : done
-                      ? {
-                          label: "Selesai",
-                          cls: "bg-emerald-100 text-emerald-800",
-                        }
-                      : sent
-                        ? {
-                            label: "Terkirim",
-                            cls: "bg-emerald-50 text-emerald-700",
-                          }
-                        : {
-                            label: "Belum",
-                            cls: "bg-amber-100 text-amber-800",
-                          };
+                      const statusPill = hasLocalFill
+                        ? missingCancelSub
+                          ? {
+                              label: "Pilih Detail Batal",
+                              cls: "bg-red-100 text-red-700",
+                            }
+                          : {
+                              label: "Siap Kirim",
+                              cls: "bg-blue-100 text-[#00529B]",
+                            }
+                        : isSavedTokoReqBatal
+                          ? {
+                              label: "Req Batal → AC",
+                              cls: "border border-amber-300 bg-amber-100 text-amber-900",
+                            }
+                          : hasOverlaidPic && picProgress
+                            ? {
+                                label: picProgress.label,
+                                cls: `border ${picProgress.pillClass}`,
+                              }
+                            : done
+                              ? {
+                                  label: "Selesai",
+                                  cls: "bg-emerald-100 text-emerald-800",
+                                }
+                              : sent
+                                ? {
+                                    label: "Terkirim",
+                                    cls: "bg-emerald-50 text-emerald-700",
+                                  }
+                                : {
+                                    label: "Belum",
+                                    cls: "bg-amber-100 text-amber-800",
+                                  };
 
-              const daySlaVal =
-                typeof ticket.day_sla === "number" && ticket.day_sla >= 1
-                  ? ticket.day_sla
-                  : computeTempadDaySla(
-                      ticket.tanggal,
-                      ticket.shipment,
-                      ticket.ship_date
-                    );
-              const compactSla =
-                daySlaVal !== null && daySlaVal >= 1
-                  ? `⚠️ ${daySlaVal} Hari`
-                  : formatCompactSla(ticket.sla);
-              const isDaySlaBadge = daySlaVal !== null && daySlaVal >= 1;
-              const displayJam = formatJamColon(ticket.last_jam ?? ticket.jam);
+                      const daySlaVal =
+                        typeof ticket.day_sla === "number" &&
+                        ticket.day_sla >= 1
+                          ? ticket.day_sla
+                          : computeTempadDaySla(
+                              ticket.tanggal,
+                              ticket.shipment,
+                              ticket.ship_date
+                            );
+                      const compactSla =
+                        daySlaVal !== null && daySlaVal >= 1
+                          ? `⚠️ ${daySlaVal} Hari`
+                          : formatCompactSla(ticket.sla);
+                      const isDaySlaBadge =
+                        daySlaVal !== null && daySlaVal >= 1;
+                      const displayJam = formatJamColon(
+                        ticket.last_jam ?? ticket.jam
+                      );
 
-              const isDropdownOpen = openPickerId === ticket.id;
-              const baseChoices =
-                activeCategory && !groupingOptions.includes(activeCategory)
-                  ? [activeCategory, ...groupingOptions]
-                  : groupingOptions;
-              const dropdownChoices = pickerSearch.trim()
-                ? baseChoices.filter((c) =>
-                    c.toLowerCase().includes(pickerSearch.trim().toLowerCase())
-                  )
-                : baseChoices;
+                      const baseChoices =
+                        activeCategory &&
+                        !groupingOptions.includes(activeCategory)
+                          ? [activeCategory, ...groupingOptions]
+                          : groupingOptions;
 
-              return (
-                <article
-                  key={ticket.id}
-                  data-order-picker={ticket.id}
-                  className={`space-y-2.5 rounded-2xl border p-3.5 shadow-2xs transition-colors ${
-                    hasLocalFill
-                      ? "border-[#00529B] bg-blue-50/30"
-                      : needsPicFollowup
-                        ? "border-orange-400 bg-orange-50/35 ring-1 ring-orange-200"
-                        : sent || done
-                          ? "border-emerald-200 bg-white"
-                          : "border-slate-200 bg-white"
-                  }`}
-                >
-                  {/* Row 1: Shipment + Copy | Jam + SLA */}
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex min-w-0 items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => copyShipment(ticket)}
-                        aria-label={`Salin shipment ${ticket.shipment}`}
-                        className="inline-flex min-w-0 items-center gap-1 rounded-lg py-0.5 text-left active:opacity-70"
-                      >
-                        <span className="truncate font-mono text-sm font-extrabold tracking-tight text-slate-900">
-                          {ticket.shipment}
-                        </span>
-                        {copiedId === ticket.id ? (
-                          <Check className="h-3.5 w-3.5 shrink-0 text-emerald-600" aria-hidden="true" />
-                        ) : (
-                          <Copy className="h-3.5 w-3.5 shrink-0 text-slate-400" aria-hidden="true" />
-                        )}
-                      </button>
-                      <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-bold text-slate-600">
-                        {ticket.tipe}
-                      </span>
-                    </div>
-
-                    <div className="flex shrink-0 items-center gap-1.5">
-                      <span className="font-mono text-xs font-bold tabular-nums text-slate-600">
-                        {displayJam}
-                      </span>
-                      {compactSla && (
-                        <span
-                          className={`inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-extrabold whitespace-nowrap ${
-                            isDaySlaBadge
-                              ? "bg-[#E31E24] text-white"
-                              : getCompactSlaClasses(ticket.sla)
+                      return (
+                        <tr
+                          key={ticket.id}
+                          className={`transition-colors ${
+                            missingCancelSub
+                              ? "bg-red-50/50"
+                              : hasLocalFill
+                                ? "bg-blue-50/45"
+                                : needsPicFollowup
+                                  ? "bg-orange-50/55"
+                                  : idx % 2 === 1
+                                    ? "bg-slate-50/45 hover:bg-slate-50"
+                                    : "bg-white hover:bg-slate-50/70"
                           }`}
                         >
-                          {compactSla}
-                        </span>
-                      )}
-                    </div>
-                  </div>
+                          <td className="px-2.5 py-1.5 text-center font-mono text-[11px] font-bold tabular-nums text-slate-400">
+                            {idx + 1}
+                          </td>
 
-                  {/* Row 2: Nama Konsumen + Status Pill (Status Timpa dari PIC HO) */}
-                  <div className="flex items-center justify-between gap-2">
-                    <p className="min-w-0 truncate text-sm font-bold text-slate-800">
-                      {ticket.nama_konsumen || "-"}
-                    </p>
-                    <span
-                      className={`shrink-0 rounded-full px-2 py-0.5 text-[11px] font-extrabold ${statusPill.cls}`}
-                    >
-                      {statusPill.label}
-                    </span>
-                  </div>
+                          <td className="px-2.5 py-1.5 align-middle">
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => copyShipment(ticket)}
+                                title={`Salin ${ticket.shipment}`}
+                                className="inline-flex items-center gap-1 font-mono text-xs font-extrabold tracking-tight text-slate-900 hover:text-[#00529B]"
+                              >
+                                <span>{ticket.shipment}</span>
+                                {copiedId === ticket.id ? (
+                                  <Check
+                                    className="h-3 w-3 text-emerald-600"
+                                    aria-hidden="true"
+                                  />
+                                ) : (
+                                  <Copy
+                                    className="h-3 w-3 text-slate-400"
+                                    aria-hidden="true"
+                                  />
+                                )}
+                              </button>
+                              <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-bold text-slate-600">
+                                {ticket.tipe}
+                              </span>
+                            </div>
+                          </td>
 
-                  {needsPicFollowup && picProgress && (
-                    <div className="flex items-start gap-1.5 rounded-xl border border-orange-300/90 bg-orange-50 px-2.5 py-2 text-[11px] font-bold text-orange-950">
-                      <AlertCircle
-                        className="mt-0.5 h-3.5 w-3.5 shrink-0 text-orange-600"
-                        aria-hidden="true"
-                      />
-                      <span className="leading-snug">
-                        Feedback PIC HO: {picProgress.label}
-                        {picProgress.picName ? ` (${picProgress.picName})` : ""} — mohon cek pesanan dan koordinasikan dengan AC.
-                      </span>
-                    </div>
-                  )}
+                          <td className="max-w-[175px] px-2.5 py-1.5 align-middle">
+                            <p
+                              className="truncate font-bold text-slate-800"
+                              title={ticket.nama_konsumen || "-"}
+                            >
+                              {ticket.nama_konsumen || "-"}
+                            </p>
+                          </td>
 
-                  {/* Row 3: Modern Inline Reason Dropdown (Tanpa Menutup Layar HP) */}
-                  <div className="space-y-2">
-                    <button
-                      type="button"
-                      onClick={() => toggleOrderDropdown(ticket.id)}
-                      aria-expanded={isDropdownOpen}
-                      className={`flex min-h-[46px] w-full items-center justify-between gap-2 rounded-xl border px-3.5 py-2 text-left text-sm transition active:scale-[0.99] ${
-                        isDropdownOpen
-                          ? "border-[#00529B] bg-white ring-2 ring-[#00529B]/20 font-bold text-slate-900"
-                          : activeCategory
-                            ? "border-[#00529B]/40 bg-[#00529B]/[0.06] font-bold text-slate-900"
-                            : "border-slate-300 bg-slate-50 font-semibold text-slate-500 hover:bg-white"
+                          <td className="px-2.5 py-1.5 align-middle whitespace-nowrap">
+                            <div className="flex items-center gap-1.5">
+                              <span className="font-mono text-[11px] font-bold tabular-nums text-slate-600">
+                                {displayJam}
+                              </span>
+                              {compactSla && (
+                                <span
+                                  className={`inline-flex rounded px-1.5 py-0.5 font-mono text-[10px] font-extrabold tabular-nums ${
+                                    isDaySlaBadge
+                                      ? "bg-[#E31E24] text-white"
+                                      : getCompactSlaClasses(ticket.sla)
+                                  }`}
+                                >
+                                  {compactSla}
+                                </span>
+                              )}
+                            </div>
+                          </td>
+
+                          <td className="px-2.5 py-1.5 align-middle">
+                            <div className="flex flex-col items-start gap-0.5">
+                              <span
+                                className={`inline-flex rounded px-1.5 py-0.5 text-[10.5px] font-extrabold ${statusPill.cls}`}
+                              >
+                                {statusPill.label}
+                              </span>
+                              {needsPicFollowup && picProgress && (
+                                <span className="text-[10px] font-bold text-orange-700">
+                                  Koordinasi AC
+                                </span>
+                              )}
+                            </div>
+                          </td>
+
+                          <td className="px-2.5 py-1.5 align-middle">
+                            <div className="flex flex-col gap-1.5">
+                              <div className="relative">
+                                <select
+                                  value={activeCategory}
+                                  aria-label={`Alasan ${ticket.shipment}`}
+                                  onChange={(e) =>
+                                    updateOrderDraft(ticket, {
+                                      category: e.target.value,
+                                    })
+                                  }
+                                  className={`h-8 w-full appearance-none rounded-md border pl-2.5 pr-7 text-xs font-bold focus:outline-none focus:ring-2 ${
+                                    activeCategory
+                                      ? "border-[#00529B]/50 bg-white text-slate-900 focus:border-[#00529B] focus:ring-[#00529B]/15"
+                                      : "border-slate-300 bg-slate-50 text-slate-500 focus:border-[#00529B] focus:bg-white focus:ring-[#00529B]/15"
+                                  }`}
+                                >
+                                  <option value="">
+                                    -- Pilih alasan keterlambatan --
+                                  </option>
+                                  {baseChoices.map((label) => (
+                                    <option key={label} value={label}>
+                                      {label}
+                                    </option>
+                                  ))}
+                                </select>
+                                <ChevronDown
+                                  className="pointer-events-none absolute right-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400"
+                                  aria-hidden="true"
+                                />
+                              </div>
+
+                              {isCancelOrderSelected && (
+                                <div className="relative">
+                                  <select
+                                    value={activeCancelSub}
+                                    aria-label={`Detail pembatalan ${ticket.shipment}`}
+                                    onChange={(e) =>
+                                      updateOrderDraft(ticket, {
+                                        category: activeCategory,
+                                        cancelSubCategory: e.target.value,
+                                      })
+                                    }
+                                    className={`h-8 w-full appearance-none rounded-md border pl-2.5 pr-7 text-xs font-bold focus:outline-none focus:ring-2 ${
+                                      missingCancelSub
+                                        ? "border-[#E31E24] bg-red-50 text-red-700 focus:ring-red-200"
+                                        : "border-amber-400 bg-amber-50/70 text-slate-900 focus:border-[#00529B] focus:ring-[#00529B]/15"
+                                    }`}
+                                  >
+                                    <option value="">
+                                      WAJIB: Pilih detail alasan pembatalan...
+                                    </option>
+                                    {activeCancelSub &&
+                                      !reqBatalSubOptions.includes(
+                                        activeCancelSub
+                                      ) && (
+                                        <option value={activeCancelSub}>
+                                          {activeCancelSub}
+                                        </option>
+                                      )}
+                                    {reqBatalSubOptions.map((sub) => (
+                                      <option key={sub} value={sub}>
+                                        {sub}
+                                      </option>
+                                    ))}
+                                  </select>
+                                  <ChevronDown
+                                    className="pointer-events-none absolute right-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500"
+                                    aria-hidden="true"
+                                  />
+                                </div>
+                              )}
+                            </div>
+                          </td>
+
+                          <td className="px-2.5 py-1.5 align-middle">
+                            <input
+                              type="text"
+                              value={activeNote}
+                              onChange={(e) =>
+                                updateOrderDraft(ticket, {
+                                  category: activeCategory,
+                                  cancelSubCategory: activeCancelSub,
+                                  note: e.target.value,
+                                })
+                              }
+                              placeholder="Catatan singkat..."
+                              maxLength={300}
+                              className="h-8 w-full rounded-md border border-slate-200 bg-white px-2 text-xs font-medium text-slate-900 placeholder:text-slate-400 focus:border-[#00529B] focus:outline-none"
+                            />
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            {/* ============================================================== */}
+            {/* MOBILE VIEW (<lg): List Accordion Padat (~60px per baris)      */}
+            {/* ============================================================== */}
+            <div className="space-y-1.5 lg:hidden">
+              <div className="flex items-center justify-between px-0.5 text-[11px]">
+                <span className="font-semibold text-slate-500">
+                  {visibleList.length} order • Tap baris untuk isi
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setExpandAllMobile((prev) => !prev);
+                    setExpandedId(null);
+                  }}
+                  className="inline-flex h-7 items-center rounded-md border border-slate-300 bg-white px-2 text-[11px] font-bold text-slate-700 active:bg-slate-100"
+                >
+                  {expandAllMobile ? "Ringkas" : "Buka Semua"}
+                </button>
+              </div>
+
+              <div className="overflow-hidden rounded-xl border border-slate-200 bg-white divide-y divide-slate-200">
+                {visibleList.map((ticket) => {
+                  const localDraft = drafts[ticket.id];
+                  const sent = isTicketSent(ticket);
+                  const done = isTicketDone(ticket.status);
+                  const picProgress = resolvePicProgressForAc(
+                    ticket,
+                    workflowNodes
+                  );
+                  const hasOverlaidPic =
+                    !localDraft?.category.trim() &&
+                    Boolean(picProgress && picProgress.state !== "WAITING");
+                  const needsPicFollowup = Boolean(picProgress?.needsAcAction);
+                  const hasLocalFill = Boolean(localDraft?.category.trim());
+
+                  const savedDraft = extractTokoSavedDraft(ticket);
+                  const activeCategory =
+                    localDraft?.category ?? savedDraft.category;
+                  const activeCancelSub =
+                    localDraft?.cancelSubCategory ??
+                    savedDraft.cancelSubCategory;
+                  const activeNote =
+                    localDraft !== undefined
+                      ? localDraft.note
+                      : savedDraft.note;
+                  const isCancelOrderSelected =
+                    isGenericPembatalanGrouping(activeCategory);
+                  const missingCancelSub =
+                    isCancelOrderSelected && !activeCancelSub.trim();
+                  const isSavedTokoReqBatal =
+                    !hasLocalFill && isTokoReqBatalPendingAc(ticket);
+
+                  const isExpanded =
+                    expandAllMobile || expandedId === ticket.id;
+
+                  const statusPill = hasLocalFill
+                    ? missingCancelSub
+                      ? {
+                          label: "Detail Batal!",
+                          cls: "bg-[#E31E24] text-white",
+                        }
+                      : {
+                          label: "Siap Kirim",
+                          cls: "bg-blue-100 text-[#00529B]",
+                        }
+                    : isSavedTokoReqBatal
+                      ? {
+                          label: "Req Batal → AC",
+                          cls: "bg-amber-100 text-amber-900",
+                        }
+                      : hasOverlaidPic && picProgress
+                        ? {
+                            label: picProgress.label,
+                            cls: `border ${picProgress.pillClass}`,
+                          }
+                        : done
+                          ? {
+                              label: "Selesai",
+                              cls: "bg-emerald-100 text-emerald-800",
+                            }
+                          : sent
+                            ? {
+                                label: "Terkirim",
+                                cls: "bg-emerald-50 text-emerald-700",
+                              }
+                            : {
+                                label: "Belum",
+                                cls: "bg-amber-100 text-amber-900",
+                              };
+
+                  const daySlaVal =
+                    typeof ticket.day_sla === "number" && ticket.day_sla >= 1
+                      ? ticket.day_sla
+                      : computeTempadDaySla(
+                          ticket.tanggal,
+                          ticket.shipment,
+                          ticket.ship_date
+                        );
+                  const compactSla =
+                    daySlaVal !== null && daySlaVal >= 1
+                      ? `⚠️ ${daySlaVal} Hari`
+                      : formatCompactSla(ticket.sla);
+                  const isDaySlaBadge = daySlaVal !== null && daySlaVal >= 1;
+                  const displayJam = formatJamColon(
+                    ticket.last_jam ?? ticket.jam
+                  );
+
+                  const baseChoices =
+                    activeCategory && !groupingOptions.includes(activeCategory)
+                      ? [activeCategory, ...groupingOptions]
+                      : groupingOptions;
+
+                  const leftBorderCls = missingCancelSub
+                    ? "border-l-[3.5px] border-l-[#E31E24]"
+                    : hasLocalFill
+                      ? "border-l-[3.5px] border-l-[#00529B]"
+                      : needsPicFollowup
+                        ? "border-l-[3.5px] border-l-orange-500"
+                        : isSavedTokoReqBatal
+                          ? "border-l-[3.5px] border-l-amber-500"
+                          : sent || done
+                            ? "border-l-[3.5px] border-l-[#107C41]"
+                            : "border-l-[3.5px] border-l-transparent";
+
+                  const previewReason = activeCategory
+                    ? isCancelOrderSelected && activeCancelSub
+                      ? `Batal: ${activeCancelSub}`
+                      : activeCategory
+                    : null;
+
+                  return (
+                    <article
+                      key={ticket.id}
+                      className={`${leftBorderCls} ${
+                        hasLocalFill ? "bg-blue-50/35" : "bg-white"
                       }`}
                     >
-                      <span className="truncate">
-                        {activeCategory || "Pilih alasan keterlambatan..."}
-                      </span>
-                      <ChevronDown
-                        className={`h-4 w-4 shrink-0 text-slate-400 transition-transform duration-150 ${
-                          isDropdownOpen ? "rotate-180 text-[#00529B]" : ""
-                        }`}
-                        aria-hidden="true"
-                      />
-                    </button>
+                      {/* Baris Ringkas (~58px) — Tap untuk buka form isi */}
+                      <button
+                        type="button"
+                        onClick={() => toggleMobileRow(ticket.id)}
+                        aria-expanded={isExpanded}
+                        className="flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left active:bg-slate-50"
+                      >
+                        <div className="min-w-0 flex-1">
+                          {/* Line 1: Shipment + Tipe | Jam + SLA */}
+                          <div className="flex items-center justify-between gap-1.5">
+                            <div className="flex min-w-0 items-center gap-1.5">
+                              <span className="truncate font-mono text-[12.5px] font-extrabold tracking-tight text-slate-900">
+                                {ticket.shipment}
+                              </span>
+                              <span className="shrink-0 rounded bg-slate-100 px-1 py-0.25 text-[9.5px] font-bold text-slate-600">
+                                {ticket.tipe}
+                              </span>
+                            </div>
 
-                    {isDropdownOpen && (
-                      <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-lg shadow-slate-900/10 ring-1 ring-slate-900/5">
-                        {baseChoices.length > 7 && (
-                          <div className="border-b border-slate-100 bg-slate-50/70 p-2">
-                            <div className="relative">
-                              <Search
-                                className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400"
+                            <div className="flex shrink-0 items-center gap-1">
+                              <span className="font-mono text-[11px] font-bold tabular-nums text-slate-500">
+                                {displayJam}
+                              </span>
+                              {compactSla && (
+                                <span
+                                  className={`inline-flex rounded px-1.5 py-0.5 font-mono text-[10px] font-extrabold tabular-nums whitespace-nowrap ${
+                                    isDaySlaBadge
+                                      ? "bg-[#E31E24] text-white"
+                                      : getCompactSlaClasses(ticket.sla)
+                                  }`}
+                                >
+                                  {compactSla}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          {/* Line 2: Konsumen + Ringkasan Alasan/Status */}
+                          <div className="mt-1 flex items-center justify-between gap-2">
+                            <p className="min-w-0 truncate text-xs font-semibold text-slate-700">
+                              {ticket.nama_konsumen || "-"}
+                              {previewReason && (
+                                <span className="ml-1.5 font-bold text-[#00529B]">
+                                  • {previewReason}
+                                </span>
+                              )}
+                            </p>
+                            <span
+                              className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-extrabold ${statusPill.cls}`}
+                            >
+                              {statusPill.label}
+                            </span>
+                          </div>
+                        </div>
+
+                        <ChevronDown
+                          className={`h-4 w-4 shrink-0 text-slate-400 transition-transform ${
+                            isExpanded ? "rotate-180 text-[#00529B]" : ""
+                          }`}
+                          aria-hidden="true"
+                        />
+                      </button>
+
+                      {/* Drawer Inline Kompak saat Baris Dibuka */}
+                      {isExpanded && (
+                        <div className="space-y-2 border-t border-slate-100 bg-slate-50/80 px-3 py-2.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="truncate text-[11px] font-bold text-slate-600">
+                              Konsumen: {ticket.nama_konsumen || "-"}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => copyShipment(ticket)}
+                              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-slate-300 bg-white px-2 text-[11px] font-bold text-slate-700 active:bg-slate-100"
+                            >
+                              {copiedId === ticket.id ? (
+                                <>
+                                  <Check
+                                    className="h-3 w-3 text-emerald-600"
+                                    aria-hidden="true"
+                                  />
+                                  <span>Tersalin</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Copy
+                                    className="h-3 w-3 text-slate-400"
+                                    aria-hidden="true"
+                                  />
+                                  <span>Salin No.</span>
+                                </>
+                              )}
+                            </button>
+                          </div>
+
+                          {needsPicFollowup && picProgress && (
+                            <div className="flex items-start gap-1.5 rounded-lg border border-orange-300 bg-orange-50 px-2.5 py-1.5 text-[11px] font-bold text-orange-950">
+                              <AlertCircle
+                                className="mt-0.5 h-3.5 w-3.5 shrink-0 text-orange-600"
                                 aria-hidden="true"
                               />
-                              <input
-                                type="text"
-                                value={pickerSearch}
-                                onChange={(e) => setPickerSearch(e.target.value)}
-                                placeholder="Cari alasan..."
-                                className="h-9 w-full rounded-lg border border-slate-200 bg-white pl-8 pr-3 text-xs font-semibold text-slate-900 focus:border-[#00529B] focus:outline-none"
+                              <span className="leading-snug">
+                                Feedback PIC HO: {picProgress.label}
+                                {picProgress.picName
+                                  ? ` (${picProgress.picName})`
+                                  : ""}{" "}
+                                — koordinasikan dengan AC.
+                              </span>
+                            </div>
+                          )}
+
+                          {/* Native Select Alasan (44px tap target, tanpa nutup scroll) */}
+                          <div>
+                            <label
+                              htmlFor={`toko-mobile-cat-${ticket.id}`}
+                              className="mb-1 block text-[10.5px] font-extrabold uppercase tracking-wide text-slate-500"
+                            >
+                              Alasan Keterlambatan
+                            </label>
+                            <div className="relative">
+                              <select
+                                id={`toko-mobile-cat-${ticket.id}`}
+                                value={activeCategory}
+                                onChange={(e) =>
+                                  updateOrderDraft(ticket, {
+                                    category: e.target.value,
+                                  })
+                                }
+                                className={`h-11 w-full appearance-none rounded-lg border pl-3 pr-9 text-xs font-bold focus:outline-none focus:ring-2 ${
+                                  activeCategory
+                                    ? "border-[#00529B]/60 bg-white text-slate-900 focus:border-[#00529B] focus:ring-[#00529B]/15"
+                                    : "border-slate-300 bg-white text-slate-600 focus:border-[#00529B] focus:ring-[#00529B]/15"
+                                }`}
+                              >
+                                <option value="">
+                                  -- Pilih alasan keterlambatan --
+                                </option>
+                                {baseChoices.map((label) => (
+                                  <option key={label} value={label}>
+                                    {label}
+                                  </option>
+                                ))}
+                              </select>
+                              <ChevronDown
+                                className="pointer-events-none absolute right-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400"
+                                aria-hidden="true"
                               />
                             </div>
                           </div>
-                        )}
 
-                        <div className="max-h-56 divide-y divide-slate-100 overflow-y-auto p-1">
-                          {dropdownChoices.length === 0 ? (
-                            <p className="py-4 text-center text-xs font-semibold text-slate-500">
-                              Alasan tidak ditemukan.
-                            </p>
-                          ) : (
-                            dropdownChoices.map((label) => {
-                              const selected = activeCategory === label;
-                              return (
-                                <button
-                                  key={label}
-                                  type="button"
-                                  onClick={() => {
-                                    updateOrderDraft(ticket, { category: label });
-                                    setOpenPickerId(null);
-                                  }}
-                                  className={`flex min-h-[42px] w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-xs font-bold transition ${
-                                    selected
-                                      ? "bg-blue-50 text-[#00529B]"
-                                      : "text-slate-700 hover:bg-slate-50 active:bg-slate-100"
+                          {/* Mandatory Sub-Dropdown saat Anak Toko memilih "Pembatalan Order" */}
+                          {isCancelOrderSelected && (
+                            <div
+                              className={`space-y-1.5 rounded-lg border p-2 ${
+                                missingCancelSub
+                                  ? "border-red-300 bg-red-50"
+                                  : "border-amber-300 bg-amber-50"
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <label
+                                  htmlFor={`toko-cancel-sub-${ticket.id}`}
+                                  className="text-[10.5px] font-extrabold uppercase tracking-wide text-slate-800"
+                                >
+                                  Detail Alasan Pembatalan
+                                </label>
+                                <span
+                                  className={`rounded px-1.5 py-0.5 text-[9.5px] font-extrabold ${
+                                    missingCancelSub
+                                      ? "bg-[#E31E24] text-white"
+                                      : "bg-amber-200 text-amber-950"
                                   }`}
                                 >
-                                  <span className="leading-snug">{label}</span>
-                                  <span
-                                    className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full border ${
-                                      selected
-                                        ? "border-[#00529B] bg-[#00529B] text-white"
-                                        : "border-slate-300 bg-white"
-                                    }`}
-                                  >
-                                    {selected && (
-                                      <Check className="h-3 w-3" aria-hidden="true" />
+                                  WAJIB
+                                </span>
+                              </div>
+
+                              <div className="relative">
+                                <select
+                                  id={`toko-cancel-sub-${ticket.id}`}
+                                  value={activeCancelSub}
+                                  onChange={(e) => {
+                                    updateOrderDraft(ticket, {
+                                      category: activeCategory,
+                                      cancelSubCategory: e.target.value,
+                                    });
+                                  }}
+                                  className={`h-11 w-full appearance-none rounded-lg border bg-white pl-3 pr-9 text-xs font-bold focus:outline-none focus:ring-2 ${
+                                    missingCancelSub
+                                      ? "border-[#E31E24] text-red-700 focus:ring-red-200"
+                                      : "border-amber-400 text-slate-900 focus:border-[#00529B] focus:ring-[#00529B]/15"
+                                  }`}
+                                >
+                                  <option value="">
+                                    -- Pilih kategori pembatalan --
+                                  </option>
+                                  {activeCancelSub &&
+                                    !reqBatalSubOptions.includes(
+                                      activeCancelSub
+                                    ) && (
+                                      <option value={activeCancelSub}>
+                                        {activeCancelSub}
+                                      </option>
                                     )}
-                                  </span>
-                                </button>
-                              );
-                            })
+                                  {reqBatalSubOptions.map((sub) => (
+                                    <option key={sub} value={sub}>
+                                      {sub}
+                                    </option>
+                                  ))}
+                                </select>
+                                <ChevronDown
+                                  className="pointer-events-none absolute right-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-500"
+                                  aria-hidden="true"
+                                />
+                              </div>
+
+                              <p className="text-[10.5px] font-semibold leading-snug text-amber-950/90">
+                                Order otomatis naik ke posisi teratas AC/AM untuk validasi bukti.
+                              </p>
+                            </div>
                           )}
+
+                          {/* Optional Note */}
+                          <input
+                            type="text"
+                            value={activeNote}
+                            onChange={(e) =>
+                              updateOrderDraft(ticket, {
+                                category: activeCategory,
+                                cancelSubCategory: activeCancelSub,
+                                note: e.target.value,
+                              })
+                            }
+                            placeholder="Catatan singkat (opsional)..."
+                            maxLength={300}
+                            className="h-10 w-full rounded-lg border border-slate-300 bg-white px-3 text-xs font-medium text-slate-900 placeholder:text-slate-400 focus:border-[#00529B] focus:outline-none"
+                          />
                         </div>
-
-                        {activeCategory && (
-                          <div className="border-t border-slate-100 bg-slate-50 p-1.5">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                updateOrderDraft(ticket, {
-                                  category: "",
-                                  cancelSubCategory: "",
-                                  note: "",
-                                });
-                                setOpenPickerId(null);
-                              }}
-                              className="min-h-[36px] w-full rounded-lg text-xs font-bold text-red-600 hover:bg-red-50"
-                            >
-                              Kosongkan Pilihan
-                            </button>
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Mandatory Sub-Dropdown saat Anak Toko memilih "Pembatalan Order" */}
-                  {isCancelOrderSelected && (
-                    <div
-                      className={`space-y-1.5 rounded-xl border p-2.5 ${
-                        missingCancelSub
-                          ? "border-red-300 bg-red-50/70"
-                          : "border-amber-300 bg-amber-50/60"
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <label
-                          htmlFor={`toko-cancel-sub-${ticket.id}`}
-                          className="text-[11px] font-extrabold uppercase tracking-wide text-slate-800"
-                        >
-                          Detail Alasan Pembatalan Order
-                        </label>
-                        <span
-                          className={`rounded px-1.5 py-0.5 text-[9.5px] font-extrabold ${
-                            missingCancelSub
-                              ? "bg-red-600 text-white"
-                              : "bg-amber-200 text-amber-950"
-                          }`}
-                        >
-                          WAJIB DIISI
-                        </span>
-                      </div>
-
-                      <div className="relative">
-                        <select
-                          id={`toko-cancel-sub-${ticket.id}`}
-                          value={activeCancelSub}
-                          onChange={(e) => {
-                            updateOrderDraft(ticket, {
-                              category: activeCategory,
-                              cancelSubCategory: e.target.value,
-                            });
-                          }}
-                          className={`min-h-[44px] w-full appearance-none rounded-xl border bg-white pl-3 pr-9 text-xs font-bold focus:outline-none focus:ring-2 ${
-                            missingCancelSub
-                              ? "border-red-400 text-red-700 focus:border-red-500 focus:ring-red-200"
-                              : "border-amber-400 text-slate-900 focus:border-[#00529B] focus:ring-[#00529B]/20"
-                          }`}
-                        >
-                          <option value="">
-                            -- Pilih kategori / alasan pembatalan... --
-                          </option>
-                          {activeCancelSub &&
-                            !reqBatalSubOptions.includes(activeCancelSub) && (
-                              <option value={activeCancelSub}>
-                                {activeCancelSub}
-                              </option>
-                            )}
-                          {reqBatalSubOptions.map((sub) => (
-                            <option key={sub} value={sub}>
-                              {sub}
-                            </option>
-                          ))}
-                        </select>
-                        <ChevronDown
-                          className="pointer-events-none absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-500"
-                          aria-hidden="true"
-                        />
-                      </div>
-
-                      <p className="text-[11px] font-semibold leading-snug text-amber-950/90">
-                        Pesanan ini akan langsung muncul di posisi teratas menu AC/AM untuk validasi Bukti / Otorisasi pembatalan.
-                      </p>
-                    </div>
-                  )}
-
-                  {/* Optional Note */}
-                  {(activeCategory || activeNote) && (
-                    <input
-                      type="text"
-                      value={activeNote}
-                      onChange={(e) =>
-                        updateOrderDraft(ticket, {
-                          category: activeCategory,
-                          cancelSubCategory: activeCancelSub,
-                          note: e.target.value,
-                        })
-                      }
-                      placeholder="Catatan singkat (opsional)..."
-                      maxLength={300}
-                      className="min-h-[42px] w-full rounded-xl border border-slate-200 bg-slate-50/70 px-3 text-xs font-medium text-slate-900 placeholder:text-slate-400 focus:border-[#00529B] focus:bg-white focus:outline-none"
-                    />
-                  )}
-                </article>
-              );
-            })}
-          </div>
+                      )}
+                    </article>
+                  );
+                })}
+              </div>
+            </div>
+          </>
         )}
 
         {errorMsg && (
           <div
             role="alert"
-            className="flex items-start gap-2 rounded-2xl border border-red-200 bg-red-50 px-3.5 py-3 text-xs font-bold text-red-700"
+            className="flex items-start gap-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2.5 text-xs font-bold text-red-700"
           >
             <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
             <span>{errorMsg}</span>
@@ -1720,17 +2044,32 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
         )}
       </form>
 
-      {/* Sticky Bottom Action Bar Khusus HP (dengan safe-area) */}
-      <div className="safe-bottom-bar fixed inset-x-0 bottom-0 z-30 border-t border-slate-200/90 bg-white/95 pt-2.5 backdrop-blur-md">
-        <div className="mx-auto max-w-lg">
+      {/* Sticky Bottom Action Bar (Matte — Lebar Penuh HP & Desktop) */}
+      <div className="safe-bottom-bar fixed inset-x-0 bottom-0 z-30 border-t border-slate-200 bg-white pt-2">
+        <div className="mx-auto flex max-w-6xl items-center justify-between gap-3 px-2.5 sm:px-4">
+          <div className="hidden text-xs font-semibold text-slate-600 lg:block">
+            {readyToSendTickets.length > 0 ? (
+              <span>
+                <strong className="font-mono text-[#00529B]">
+                  {readyToSendTickets.length}
+                </strong>{" "}
+                order siap dikirim ke SistemSAPA
+              </span>
+            ) : (
+              <span>
+                Pilih alasan langsung di kolom tabel, lalu klik kirim.
+              </span>
+            )}
+          </div>
+
           <button
             type="submit"
             form="toko-report-form"
             disabled={saving || loading || readyToSendTickets.length === 0}
-            className="flex min-h-[50px] w-full items-center justify-center gap-2 rounded-2xl bg-[#00529B] px-4 text-sm font-extrabold text-white shadow-sm transition hover:bg-[#003F7D] active:scale-[0.99] disabled:bg-slate-300 disabled:text-slate-500"
+            className="flex h-12 w-full items-center justify-center gap-2 rounded-xl bg-[#00529B] px-5 text-sm font-extrabold text-white transition hover:bg-[#003F7D] active:scale-[0.99] disabled:bg-slate-200 disabled:text-slate-500 lg:h-10 lg:w-auto lg:min-w-[240px]"
           >
             {saving ? (
-              <Loader2 className="h-4.5 w-4.5 animate-spin" aria-hidden="true" />
+              <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
             ) : (
               <Send className="h-4 w-4" aria-hidden="true" />
             )}

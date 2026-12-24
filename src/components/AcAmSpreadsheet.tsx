@@ -17,7 +17,9 @@ import {
   Save,
   Search,
   ShieldCheck,
+  Tag,
   Upload,
+  X,
 } from "lucide-react";
 import {
   AC_ORDER_STATUS_OPTIONS,
@@ -182,6 +184,11 @@ export function AcAmSpreadsheet({
 
   // Dropdown popover states
   const [popover, setPopover] = useState<ActivePopoverState | null>(null);
+  const [tokoInfoPopover, setTokoInfoPopover] = useState<{
+    ticket: MonitoringTicket;
+    top: number;
+    left: number;
+  } | null>(null);
   const [popoverSearch, setPopoverSearch] = useState("");
   const [showAddNew, setShowAddNew] = useState(false);
   const [newCategoryInput, setNewCategoryInput] = useState("");
@@ -217,7 +224,7 @@ export function AcAmSpreadsheet({
   }, [pendingAutoProofDraft, tickets, onConsumedAutoProofDraft]);
 
   useEffect(() => {
-    if (!popover) return;
+    if (!popover && !tokoInfoPopover) return;
     function handleOutsideClick(e: MouseEvent) {
       if (
         popoverRef.current &&
@@ -225,9 +232,16 @@ export function AcAmSpreadsheet({
       ) {
         setPopover(null);
       }
+      const target = e.target as HTMLElement | null;
+      if (!target?.closest("[data-toko-info-popover]")) {
+        setTokoInfoPopover(null);
+      }
     }
     function handleEsc(e: KeyboardEvent) {
-      if (e.key === "Escape") setPopover(null);
+      if (e.key === "Escape") {
+        setPopover(null);
+        setTokoInfoPopover(null);
+      }
     }
     document.addEventListener("mousedown", handleOutsideClick);
     document.addEventListener("keydown", handleEsc);
@@ -235,7 +249,7 @@ export function AcAmSpreadsheet({
       document.removeEventListener("mousedown", handleOutsideClick);
       document.removeEventListener("keydown", handleEsc);
     };
-  }, [popover]);
+  }, [popover, tokoInfoPopover]);
 
   const visibleColumns = useMemo(() => {
     const hiddenSet = new Set(layoutPrefs.hidden);
@@ -696,10 +710,10 @@ export function AcAmSpreadsheet({
 
   const cellPaddingClass =
     layoutPrefs.density === "compact"
-      ? "px-2 py-1 text-[12px]"
+      ? "px-2 py-0.5 text-[11.5px] leading-tight"
       : layoutPrefs.density === "comfortable"
-        ? "px-3 py-2.5 text-[13.5px]"
-        : "px-2.5 py-1.5 text-[13px]";
+        ? "px-3 py-2 text-[13px]"
+        : "px-2 py-1 text-[12px] leading-tight";
 
   const textWrapClass = layoutPrefs.wrapText
     ? "whitespace-normal break-words"
@@ -722,33 +736,52 @@ export function AcAmSpreadsheet({
       isYesterday && !visibleColumns.includes("kode_toko");
 
     switch (colId) {
-      case "kode_toko":
+      case "kode_toko": {
+        const hasTokoUpdate = Boolean(
+          ticket.updated_by?.trim().toUpperCase().startsWith("TOKO:")
+        );
+        const tokoReq = extractTokoReqBatalInfo(ticket);
         return (
-          <div className={cellPaddingClass}>
-            <div className="flex flex-wrap items-center gap-1">
+          <div className={`${cellPaddingClass} flex items-center justify-between gap-1`}>
+            <div className="flex min-w-0 items-center gap-1">
               <span className={`font-mono font-bold text-slate-900 ${textWrapClass}`}>
                 {ticket.kode_toko || "-"}
               </span>
               {isYesterday && (
                 <span
                   title={`Data hari sebelumnya (${ticket.tanggal})`}
-                  className="inline-flex shrink-0 items-center rounded border border-amber-400 bg-amber-100 px-1.5 py-0.25 text-[10px] font-extrabold tracking-tight text-amber-900"
+                  className="inline-flex shrink-0 items-center rounded bg-amber-100 px-1 py-0.25 text-[9px] font-extrabold text-amber-900"
                 >
-                  Kemarin
+                  H-1
                 </span>
               )}
             </div>
-            {layoutPrefs.density !== "compact" &&
-              (ticket.updated_by || ticket.status !== "Belum") && (
-                <div className="mt-0.5 font-sans">
-                  <SyncSourceBadge
-                    status={ticket.status}
-                    updatedBy={ticket.updated_by}
-                  />
-                </div>
-              )}
+            {(hasTokoUpdate || tokoReq.isTokoReqBatal) && (
+              <button
+                type="button"
+                data-toko-info-popover="trigger"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  setTokoInfoPopover({
+                    ticket,
+                    top: Math.min(rect.bottom + 6, window.innerHeight - 230),
+                    left: Math.min(rect.left, window.innerWidth - 340),
+                  });
+                }}
+                title="Klik untuk melihat isi laporan lengkap dari Anak Toko"
+                className={`inline-flex shrink-0 cursor-pointer items-center gap-0.5 rounded px-1 py-0.5 text-[9px] font-black tracking-tight transition ${
+                  tokoReq.isTokoReqBatal
+                    ? "bg-[#E31E24] text-white shadow-2xs hover:bg-red-700"
+                    : "bg-sky-100 text-[#00529B] hover:bg-sky-200"
+                }`}
+              >
+                {tokoReq.isTokoReqBatal ? "BATAL" : "TOKO"}
+              </button>
+            )}
           </div>
         );
+      }
 
       case "nama_toko":
         return (
@@ -763,30 +796,40 @@ export function AcAmSpreadsheet({
       case "shipment": {
         const tokoReq = extractTokoReqBatalInfo(ticket);
         return (
-          <div className={`${cellPaddingClass} flex items-center justify-between gap-1`}>
-            <div className="flex min-w-0 flex-col items-start gap-0.5">
-              <div className="flex min-w-0 items-center gap-1">
-                <span
-                  className={`min-w-0 font-mono font-semibold text-slate-900 ${textWrapClass}`}
-                  title={ticket.shipment}
-                >
-                  {ticket.shipment}
-                </span>
-                {showYesterdayOnShipment && (
-                  <span
-                    title={`Data hari sebelumnya (${ticket.tanggal})`}
-                    className="inline-flex shrink-0 items-center rounded border border-amber-400 bg-amber-100 px-1.5 py-0.25 text-[10px] font-extrabold text-amber-900"
-                  >
-                    Kemarin
-                  </span>
-                )}
-              </div>
+          <div className={`${cellPaddingClass} relative flex items-center justify-between gap-1`}>
+            <div className="flex min-w-0 items-center gap-1">
+              <span
+                className={`min-w-0 font-mono font-semibold text-slate-900 ${textWrapClass}`}
+                title={ticket.shipment}
+              >
+                {ticket.shipment}
+              </span>
               {tokoReq.isTokoReqBatal && (
-                <span
-                  title={`Permintaan pembatalan dari ${tokoReq.pelapor}${tokoReq.alasan ? ` • Alasan: ${tokoReq.alasan}` : ""}. Lampirkan Bukti / Otorisasi agar langsung diproses HO.`}
-                  className="inline-flex max-w-full items-center gap-1 truncate rounded border border-rose-300 bg-rose-100 px-1.5 py-0.25 text-[9.5px] font-extrabold leading-tight text-rose-800"
+                <button
+                  type="button"
+                  data-toko-info-popover="trigger"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    setTokoInfoPopover({
+                      ticket,
+                      top: Math.min(rect.bottom + 6, window.innerHeight - 230),
+                      left: Math.min(rect.left, window.innerWidth - 340),
+                    });
+                  }}
+                  title={`Stiker REQ BATAL Anak Toko (${tokoReq.pelapor}): ${tokoReq.alasan || "Pembatalan"} — klik untuk lihat rincian & validasi`}
+                  className="inline-flex shrink-0 -rotate-1 cursor-pointer items-center gap-0.5 rounded bg-[#E31E24] px-1.5 py-0.5 text-[9px] font-black tracking-wide text-white shadow-2xs ring-1 ring-white hover:bg-red-700"
                 >
-                  <span className="truncate">REQ Order dari Anak Toko</span>
+                  <Tag className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+                  <span>REQ TOKO</span>
+                </button>
+              )}
+              {showYesterdayOnShipment && (
+                <span
+                  title={`Data hari sebelumnya (${ticket.tanggal})`}
+                  className="inline-flex shrink-0 items-center rounded bg-amber-100 px-1 py-0.25 text-[9px] font-extrabold text-amber-900"
+                >
+                  H-1
                 </span>
               )}
             </div>
@@ -798,12 +841,12 @@ export function AcAmSpreadsheet({
               }}
               aria-label={`Salin ${ticket.shipment}`}
               title="Salin No. Shipment"
-              className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-slate-400 hover:bg-slate-200/80 hover:text-slate-700"
+              className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-slate-400 hover:bg-slate-200/80 hover:text-slate-700"
             >
               {copiedId === ticket.id ? (
-                <Check className="h-3.5 w-3.5 text-[#107C41]" aria-hidden="true" />
+                <Check className="h-3 w-3 text-[#107C41]" aria-hidden="true" />
               ) : (
-                <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                <Copy className="h-3 w-3" aria-hidden="true" />
               )}
             </button>
           </div>
@@ -902,67 +945,48 @@ export function AcAmSpreadsheet({
               onClick={(e) =>
                 openCellPopover(e, ticket.id, "STATUS", rowNumber, colLetter)
               }
-              className={`flex min-h-[32px] w-full items-center justify-between gap-1.5 rounded px-2 py-1 text-left transition focus:outline-none ${
+              className={`flex min-h-[26px] w-full items-center justify-between gap-1 rounded px-1.5 py-0.5 text-left transition focus:outline-none ${
                 needsAction
                   ? "border border-orange-300/90 bg-orange-50/75 hover:bg-orange-100/75"
                   : "hover:bg-slate-100/80"
               }`}
             >
-              <div className="flex min-w-0 flex-1 flex-col items-start gap-0.5">
+              <div className="flex min-w-0 flex-1 items-center gap-1">
                 {hasOverlaidPic && picProgress ? (
-                  <>
-                    <span
-                      className={`inline-flex max-w-full items-center gap-1 truncate rounded-full border px-2 py-0.5 text-[11px] font-bold leading-tight ${picProgress.pillClass}`}
-                      title={`${picProgress.label}${
-                        statusMeta ? ` (Pengajuan AC: ${statusMeta.label})` : ""
-                      }${picProgress.picName ? ` • PIC ${picProgress.picName}` : ""}`}
-                    >
-                      {needsAction && (
-                        <AlertCircle
-                          className="h-3 w-3 shrink-0"
-                          aria-hidden="true"
-                        />
-                      )}
-                      <span className="truncate">{picProgress.label}</span>
-                    </span>
-                    <span
-                      className={`max-w-full truncate text-[10px] leading-tight ${
-                        needsAction
-                          ? "font-bold text-orange-800"
-                          : "font-medium text-slate-500"
-                      }`}
-                    >
-                      {needsAction ? "Butuh Tindakan AC" : statusMeta?.label ?? "Diproses PIC"}
-                      {picProgress.picName ? ` • PIC ${picProgress.picName}` : ""}
-                    </span>
-                  </>
+                  <span
+                    className={`inline-flex max-w-full items-center gap-1 truncate rounded border px-1.5 py-0.5 text-[10.5px] font-bold leading-none ${picProgress.pillClass}`}
+                    title={`${picProgress.label}${
+                      statusMeta ? ` (Pengajuan AC: ${statusMeta.label})` : ""
+                    }${picProgress.picName ? ` • PIC ${picProgress.picName}` : ""}`}
+                  >
+                    {needsAction && (
+                      <AlertCircle
+                        className="h-2.5 w-2.5 shrink-0"
+                        aria-hidden="true"
+                      />
+                    )}
+                    <span className="truncate">{picProgress.label}</span>
+                  </span>
                 ) : statusMeta ? (
-                  <>
-                    <span
-                      className={`inline-flex max-w-full items-center truncate rounded-full border px-2 py-0.5 text-[11px] font-bold leading-tight ${statusMeta.pillClass}`}
-                      title={statusMeta.label}
-                    >
-                      <span className="truncate">{statusMeta.label}</span>
-                    </span>
-                    {isTokoReq && !isDirty && (
-                      <span className="max-w-full truncate text-[10px] font-bold leading-tight text-rose-700">
-                        Butuh Bukti / Otorisasi AC
-                      </span>
-                    )}
+                  <span
+                    className={`inline-flex max-w-full items-center gap-1 truncate rounded border px-1.5 py-0.5 text-[10.5px] font-bold leading-none ${statusMeta.pillClass}`}
+                    title={`${statusMeta.label}${isTokoReq ? " • Butuh Bukti/Otorisasi AC" : isWaitingPic ? " • Menunggu proses PIC" : ""}`}
+                  >
+                    <span className="truncate">{statusMeta.label}</span>
                     {isWaitingPic && (
-                      <span className="max-w-full truncate text-[10px] font-semibold leading-tight text-amber-700">
-                        Menunggu proses PIC
+                      <span className="shrink-0 text-[9px] font-black opacity-75">
+                        (HO)
                       </span>
                     )}
-                  </>
+                  </span>
                 ) : (
-                  <span className="truncate text-xs text-slate-400">
+                  <span className="truncate text-[11px] text-slate-400">
                     Pilih status...
                   </span>
                 )}
               </div>
               <ChevronDown
-                className="h-3.5 w-3.5 shrink-0 text-slate-400"
+                className="h-3 w-3 shrink-0 text-slate-400"
                 aria-hidden="true"
               />
             </button>
@@ -1283,7 +1307,7 @@ export function AcAmSpreadsheet({
         tabIndex={0}
         role="region"
         aria-label={caption}
-        className="sheet-grid-container max-h-[68vh] overflow-auto bg-white focus:outline-none"
+        className="sheet-grid-container max-h-[78vh] overflow-auto bg-white focus:outline-none"
       >
         <table
           style={{ width: totalTableWidth, tableLayout: "fixed" }}
@@ -1512,10 +1536,12 @@ export function AcAmSpreadsheet({
                   <th
                     scope="row"
                     style={{ position: "sticky", left: 0, zIndex: 10 }}
-                    className={`border-b border-r border-slate-300 py-1 text-center text-xs font-semibold select-none ${
-                      activeCell?.ticketId === ticket.id
-                        ? "bg-blue-100 text-[#00529B]"
-                        : "bg-[#F8FAFC] text-slate-500"
+                    className={`border-b border-r border-slate-300 py-0.5 text-center font-mono text-[11px] font-semibold select-none ${
+                      isTokoReq
+                        ? "border-l-[4px] border-l-[#E31E24] bg-rose-100/80 text-rose-900"
+                        : activeCell?.ticketId === ticket.id
+                          ? "bg-blue-100 text-[#00529B]"
+                          : "bg-[#F8FAFC] text-slate-500"
                     }`}
                   >
                     {rowNumber}
@@ -1582,6 +1608,109 @@ export function AcAmSpreadsheet({
           </tbody>
         </table>
       </div>
+
+      {/* Popover Detail Laporan Anak Toko (Bisa Dibaca Penuh Tanpa Terpotong!) */}
+      {tokoInfoPopover && (() => {
+        const t = tokoInfoPopover.ticket;
+        const info = extractTokoReqBatalInfo(t);
+        return (
+          <div
+            data-toko-info-popover="panel"
+            style={{
+              position: "fixed",
+              top: tokoInfoPopover.top,
+              left: Math.max(12, tokoInfoPopover.left),
+              width: 330,
+            }}
+            className="z-50 overflow-hidden rounded-xl border border-slate-300 bg-white shadow-xl"
+          >
+            <div
+              className={`flex items-center justify-between px-3 py-2 text-xs font-extrabold ${
+                info.isTokoReqBatal
+                  ? "bg-[#E31E24] text-white"
+                  : "bg-[#00529B] text-white"
+              }`}
+            >
+              <span className="inline-flex items-center gap-1.5">
+                <Tag className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>
+                  {info.isTokoReqBatal
+                    ? "STIKER REQ BATAL ANAK TOKO"
+                    : "LAPORAN ANAK TOKO"}
+                </span>
+              </span>
+              <button
+                type="button"
+                onClick={() => setTokoInfoPopover(null)}
+                aria-label="Tutup info toko"
+                className="rounded p-0.5 hover:bg-white/20"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            <div className="space-y-2 p-3 text-xs">
+              <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-1.5">
+                <span className="font-mono font-extrabold text-slate-900">
+                  {t.kode_toko} • {t.shipment}
+                </span>
+                <span className="text-[11px] font-semibold text-slate-500">
+                  {t.nama_toko}
+                </span>
+              </div>
+              <dl className="space-y-1.5">
+                <div className="flex justify-between gap-2">
+                  <dt className="text-slate-500">Pelapor:</dt>
+                  <dd className="text-right font-bold text-slate-900">
+                    {t.updated_by || t.nama_pejabat || "-"}
+                  </dd>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <dt className="text-slate-500">Alasan / Grouping:</dt>
+                  <dd className="text-right font-extrabold text-rose-700">
+                    {info.alasan || t.grouping || "-"}
+                  </dd>
+                </div>
+                {(t.kondisi_motor || typeof t.jumlah_personil === "number") && (
+                  <div className="flex justify-between gap-2">
+                    <dt className="text-slate-500">Motor / Personil:</dt>
+                    <dd className="text-right font-semibold text-slate-700">
+                      {[
+                        t.kondisi_motor,
+                        typeof t.jumlah_personil === "number"
+                          ? `${t.jumlah_personil} org`
+                          : null,
+                      ]
+                        .filter(Boolean)
+                        .join(" • ")}
+                    </dd>
+                  </div>
+                )}
+              </dl>
+              <div className="rounded-lg border border-slate-200 bg-slate-50 p-2">
+                <p className="text-[10.5px] font-bold uppercase text-slate-500">
+                  Catatan Lengkap Toko:
+                </p>
+                <p className="mt-0.5 text-xs leading-relaxed font-medium text-slate-800">
+                  {info.catatan || t.kendala || "Tidak ada catatan tambahan."}
+                </p>
+              </div>
+              {info.isTokoReqBatal && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTokoInfoPopover(null);
+                    setDrawerTicketId(t.id);
+                  }}
+                  className="flex h-8 w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg bg-[#107C41] text-xs font-extrabold text-white hover:bg-[#0B5A30]"
+                >
+                  <Upload className="h-3.5 w-3.5" />
+                  <span>Validasi &amp; Lampirkan Bukti AC/AM</span>
+                </button>
+              )}
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Popover Dropdown Google Sheets */}
       {popover && activePopoverTicket && activePopoverRow && (
