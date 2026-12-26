@@ -219,24 +219,34 @@ pub async fn health(
     let mut logs_ok = db_ok;
 
     if deep || !db_ok {
-        db_ok = sqlx::query_scalar::<_, i32>("SELECT 1")
-            .fetch_one(&state.pool)
-            .await
-            .is_ok();
+        db_ok = matches!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(4),
+                sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(&state.pool),
+            )
+            .await,
+            Ok(Ok(_))
+        );
         state.tickets.mark_db_healthy(db_ok, None).await;
         if db_ok {
-            logs_ok = sqlx::query_scalar::<_, i64>(
-                "SELECT COUNT(*)::BIGINT FROM public.tempad_submission_logs LIMIT 1",
-            )
-            .fetch_one(&state.pool)
-            .await
-            .is_ok();
+            logs_ok = matches!(
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(4),
+                    sqlx::query_scalar::<_, i64>(
+                        "SELECT COUNT(*)::BIGINT FROM public.tempad_submission_logs LIMIT 1",
+                    )
+                    .fetch_one(&state.pool),
+                )
+                .await,
+                Ok(Ok(_))
+            );
         }
     }
     let cache = state.cache.read().await;
     let (idle_secs, ticket_header_skips, ticket_delta_fetches, ticket_full_fetches) =
         state.tickets.egress_stats();
     let (proof_header_skips, proof_full_fetches) = state.proofs.stats();
+    let (pool_size, pool_idle) = state.pool.pool_metrics();
 
     Json(json!({
         "ok": db_ok,
@@ -246,6 +256,10 @@ pub async fn health(
         "diskCacheActive": state.tickets.has_disk_cache(),
         "logsReady": logs_ok,
         "googleDriveReady": state.gdrive.is_some(),
+        "pool": {
+            "size": pool_size,
+            "idle": pool_idle,
+        },
         "egressSaver": {
             "idleSeconds": idle_secs,
             "storesHeaderSkips": cache.stores_header_skips,

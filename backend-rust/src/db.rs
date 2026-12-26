@@ -1,16 +1,60 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use futures_core::future::BoxFuture;
 use futures_core::stream::BoxStream;
 use futures_core::Stream;
-use tokio_stream::StreamExt;
 use sqlx::{
     error::BoxDynError,
+    pool::PoolConnection,
     postgres::{PgArguments, PgPool, PgQueryResult, PgRow, PgStatement, PgTypeInfo},
-    Arguments, Describe, Either, Error, Execute, Executor, Postgres, Transaction,
+    Arguments, Connection, Describe, Either, Error, Execute, Executor, Postgres, Transaction,
 };
+use tokio_stream::StreamExt;
+
+/// Batas waktu keras per query di dalam DbPool agar socket TCP half-open (NAT/Supavisor)
+/// tidak pernah menahan koneksi pool selamanya meskipun pemanggil lupa memasang timeout.
+const DB_QUERY_TIMEOUT: Duration = Duration::from_secs(25);
+
+/// RAII guard untuk `PoolConnection<Postgres>` yang 100% bebas connection-leak di sqlx 0.8:
+/// - Di `sqlx-core 0.8`, `PoolConnection::drop()` memanggil `return_to_pool()` -> `raw.ping().await`
+///   TANPA timeout! Jika socket TCP sedang half-open saat future dibatalkan (`tokio::time::timeout`
+///   atau client HTTP memutus koneksi), task background `return_to_pool()` menggantung SELAMANYA
+///   dan membocorkan permit pool hingga seluruh pool mati total (`pool timed out`).
+/// - Guard ini memastikan jika query gagal, timeout, atau dibatalkan sebelum `return_clean()`
+///   dipanggil, koneksi langsung di-`detach()` (melepas permit pool dalam 0ms) lalu di-`close_hard()`
+///   dengan batas waktu ketat 2 detik.
+struct CancelSafeConn(Option<PoolConnection<Postgres>>);
+
+impl CancelSafeConn {
+    fn new(conn: PoolConnection<Postgres>) -> Self {
+        Self(Some(conn))
+    }
+
+    fn conn_mut(&mut self) -> &mut PoolConnection<Postgres> {
+        self.0.as_mut().expect("CancelSafeConn already taken")
+    }
+
+    /// Kembalikan koneksi sehat secara normal ke pool (tetap dijaga oleh `after_release` 3s timeout).
+    fn return_clean(mut self) {
+        if let Some(conn) = self.0.take() {
+            drop(conn);
+        }
+    }
+}
+
+impl Drop for CancelSafeConn {
+    fn drop(&mut self) {
+        if let Some(conn) = self.0.take() {
+            let raw = conn.detach();
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(Duration::from_secs(2), raw.close_hard()).await;
+            });
+        }
+    }
+}
 
 struct ExtractedQuery<'q> {
     sql: &'q str,
@@ -71,10 +115,19 @@ impl<'e, T: Unpin> Stream for FutureVecStream<'e, T> {
     }
 }
 
-/// Pool wrapper yang aman 100% di Supabase PgBouncer Transaction Pooler (port 6543):
+fn query_timeout_error() -> Error {
+    Error::Io(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        "Database query timed out (half-open/slow connection reset)",
+    ))
+}
+
+/// Pool wrapper yang aman 100% di Supabase PgBouncer/Supavisor Transaction Pooler (port 6543):
 /// - Query tanpa parameter memakai Simple Query (`args = None`), 1 RTT & tanpa prepared statement.
-/// - Query berparameter dijalankan di dalam 1 transaksi `BEGIN..COMMIT` agar PgBouncer tidak pernah
-///   menukar koneksi server Postgres di antara `Parse(UNNAMED)` dan `Bind(UNNAMED)`.
+/// - Query berparameter dijalankan di dalam 1 transaksi `BEGIN..COMMIT` pada koneksi tunggal
+///   agar Supavisor tidak pernah menukar backend Postgres antara `Parse(UNNAMED)` dan `Bind(UNNAMED)`.
+/// - Seluruh query dilindungi `CancelSafeConn` + batas waktu keras agar koneksi half-open
+///   tidak pernah membocorkan permit pool.
 #[derive(Clone, Debug)]
 pub struct DbPool(pub PgPool);
 
@@ -85,6 +138,11 @@ impl DbPool {
 
     pub async fn begin(&self) -> Result<Transaction<'_, Postgres>, Error> {
         self.0.begin().await
+    }
+
+    /// Statistik live koneksi pool: (total_size, idle_count)
+    pub fn pool_metrics(&self) -> (u32, usize) {
+        (self.0.size(), self.0.num_idle())
     }
 }
 
@@ -106,50 +164,78 @@ impl<'c> Executor<'c> for &'c DbPool {
             Err(e) => Err(Error::Encode(e)),
         };
 
-        match args_res {
-            Ok(None) => (&self.0).fetch_many(ExtractedQuery { sql, args: None }),
-            Ok(Some(args)) => {
-                let pool = self.0.clone();
-                let fut: Pin<Box<dyn Future<Output = Result<Vec<Either<PgQueryResult, PgRow>>, Error>> + Send + 'e>> =
-                    Box::pin(async move {
-                        let mut tx = pool.begin().await?;
-                        // WAJIB pakai `fetch_many` (bukan `fetch_all`) agar `Either::Left(PgQueryResult)`
-                        // termasuk `rows_affected()` dari UPDATE/INSERT/DELETE tidak pernah terbuang!
-                        let mut stream = (&mut *tx).fetch_many(ExtractedQuery {
-                            sql,
-                            args: Some(args),
-                        });
-                        let mut collected = Vec::new();
-                        while let Some(step) = stream.next().await {
-                            match step {
-                                Ok(item) => collected.push(item),
-                                Err(err) => {
-                                    drop(stream);
-                                    let _ = tx.rollback().await;
-                                    return Err(err);
-                                }
+        let pool = self.0.clone();
+        let fut: Pin<
+            Box<dyn Future<Output = Result<Vec<Either<PgQueryResult, PgRow>>, Error>> + Send + 'e>,
+        > = match args_res {
+            Ok(None) => Box::pin(async move {
+                let mut guard = CancelSafeConn::new(pool.acquire().await?);
+                let run = async {
+                    let mut stream = (&mut **guard.conn_mut()).fetch_many(ExtractedQuery {
+                        sql,
+                        args: None,
+                    });
+                    let mut collected = Vec::new();
+                    while let Some(step) = stream.next().await {
+                        collected.push(step?);
+                    }
+                    Ok::<_, Error>(collected)
+                };
+                match tokio::time::timeout(DB_QUERY_TIMEOUT, run).await {
+                    Ok(Ok(collected)) => {
+                        guard.return_clean();
+                        Ok(collected)
+                    }
+                    Ok(Err(err)) => Err(err),
+                    Err(_) => Err(query_timeout_error()),
+                }
+            }),
+            Ok(Some(args)) => Box::pin(async move {
+                let mut guard = CancelSafeConn::new(pool.acquire().await?);
+                let run = async {
+                    (&mut **guard.conn_mut()).execute("BEGIN").await?;
+                    // WAJIB pakai `fetch_many` (bukan `fetch_all`) agar `Either::Left(PgQueryResult)`
+                    // termasuk `rows_affected()` dari UPDATE/INSERT/DELETE tidak pernah terbuang!
+                    let mut stream = (&mut **guard.conn_mut()).fetch_many(ExtractedQuery {
+                        sql,
+                        args: Some(args),
+                    });
+                    let mut collected = Vec::new();
+                    while let Some(step) = stream.next().await {
+                        match step {
+                            Ok(item) => collected.push(item),
+                            Err(err) => {
+                                drop(stream);
+                                let _ = tokio::time::timeout(
+                                    Duration::from_secs(2),
+                                    (&mut **guard.conn_mut()).execute("ROLLBACK"),
+                                )
+                                .await;
+                                return Err(err);
                             }
                         }
-                        drop(stream);
-                        tx.commit().await?;
+                    }
+                    drop(stream);
+                    (&mut **guard.conn_mut()).execute("COMMIT").await?;
+                    Ok::<_, Error>(collected)
+                };
+                match tokio::time::timeout(DB_QUERY_TIMEOUT, run).await {
+                    Ok(Ok(collected)) => {
+                        guard.return_clean();
                         Ok(collected)
-                    });
-                Box::pin(FutureVecStream {
-                    fut: Some(fut),
-                    items: Vec::new().into_iter(),
-                    ready: false,
-                })
-            }
-            Err(err) => {
-                let fut: Pin<Box<dyn Future<Output = Result<Vec<Either<PgQueryResult, PgRow>>, Error>> + Send + 'e>> =
-                    Box::pin(async move { Err(err) });
-                Box::pin(FutureVecStream {
-                    fut: Some(fut),
-                    items: Vec::new().into_iter(),
-                    ready: false,
-                })
-            }
-        }
+                    }
+                    Ok(Err(err)) => Err(err),
+                    Err(_) => Err(query_timeout_error()),
+                }
+            }),
+            Err(err) => Box::pin(async move { Err(err) }),
+        };
+
+        Box::pin(FutureVecStream {
+            fut: Some(fut),
+            items: Vec::new().into_iter(),
+            ready: false,
+        })
     }
 
     fn fetch_optional<'e, 'q: 'e, E>(
@@ -167,25 +253,55 @@ impl<'c> Executor<'c> for &'c DbPool {
             Err(e) => Err(Error::Encode(e)),
         };
 
+        let pool = self.0.clone();
         match args_res {
-            Ok(None) => (&self.0).fetch_optional(ExtractedQuery { sql, args: None }),
-            Ok(Some(args)) => Box::pin(async move {
-                let mut tx = self.0.begin().await?;
-                let res = (&mut *tx)
-                    .fetch_optional(ExtractedQuery {
-                        sql,
-                        args: Some(args),
-                    })
-                    .await;
-                match res {
-                    Ok(opt) => {
-                        tx.commit().await?;
+            Ok(None) => Box::pin(async move {
+                let mut guard = CancelSafeConn::new(pool.acquire().await?);
+                let run = (&mut **guard.conn_mut()).fetch_optional(ExtractedQuery {
+                    sql,
+                    args: None,
+                });
+                match tokio::time::timeout(DB_QUERY_TIMEOUT, run).await {
+                    Ok(Ok(opt)) => {
+                        guard.return_clean();
                         Ok(opt)
                     }
-                    Err(err) => {
-                        let _ = tx.rollback().await;
-                        Err(err)
+                    Ok(Err(err)) => Err(err),
+                    Err(_) => Err(query_timeout_error()),
+                }
+            }),
+            Ok(Some(args)) => Box::pin(async move {
+                let mut guard = CancelSafeConn::new(pool.acquire().await?);
+                let run = async {
+                    (&mut **guard.conn_mut()).execute("BEGIN").await?;
+                    let res = (&mut **guard.conn_mut())
+                        .fetch_optional(ExtractedQuery {
+                            sql,
+                            args: Some(args),
+                        })
+                        .await;
+                    match res {
+                        Ok(opt) => {
+                            (&mut **guard.conn_mut()).execute("COMMIT").await?;
+                            Ok(opt)
+                        }
+                        Err(err) => {
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(2),
+                                (&mut **guard.conn_mut()).execute("ROLLBACK"),
+                            )
+                            .await;
+                            Err(err)
+                        }
                     }
+                };
+                match tokio::time::timeout(DB_QUERY_TIMEOUT, run).await {
+                    Ok(Ok(opt)) => {
+                        guard.return_clean();
+                        Ok(opt)
+                    }
+                    Ok(Err(err)) => Err(err),
+                    Err(_) => Err(query_timeout_error()),
                 }
             }),
             Err(err) => Box::pin(async move { Err(err) }),

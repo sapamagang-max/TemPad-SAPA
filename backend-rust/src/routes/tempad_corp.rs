@@ -115,8 +115,10 @@ pub async fn record_presence(
         Some(cabang.to_string())
     };
 
-    let res = sqlx::query(
-        r#"
+    let res = tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        sqlx::query(
+            r#"
         INSERT INTO public.tempad_ac_sessions (
           session_token, tanggal, actor_role, actor_name, cabang,
           started_at, last_seen_at, active_seconds, page_views, device_type
@@ -129,24 +131,30 @@ pub async fn record_presence(
           cabang = COALESCE(EXCLUDED.cabang, public.tempad_ac_sessions.cabang),
           device_type = COALESCE(EXCLUDED.device_type, public.tempad_ac_sessions.device_type)
         "#,
+        )
+        .bind(token)
+        .bind(tanggal)
+        .bind(actor_role)
+        .bind(actor_name)
+        .bind(cabang_opt)
+        .bind(delta_secs)
+        .bind(page_views_inc.max(0))
+        .bind(device_type)
+        .execute(&state.pool),
     )
-    .bind(token)
-    .bind(tanggal)
-    .bind(actor_role)
-    .bind(actor_name)
-    .bind(cabang_opt)
-    .bind(delta_secs)
-    .bind(page_views_inc.max(0))
-    .bind(device_type)
-    .execute(&state.pool)
     .await;
 
-    if let Err(err) = res {
-        tracing::debug!("Presence ping skipped: {err}");
-        return Ok(Json(json!({ "ok": true, "tracked": false })));
+    match res {
+        Ok(Ok(_)) => Ok(Json(json!({ "ok": true, "tracked": true }))),
+        Ok(Err(err)) => {
+            tracing::debug!("Presence ping skipped: {err}");
+            Ok(Json(json!({ "ok": true, "tracked": false })))
+        }
+        Err(_) => {
+            tracing::debug!("Presence ping timed out after 4s");
+            Ok(Json(json!({ "ok": true, "tracked": false })))
+        }
     }
-
-    Ok(Json(json!({ "ok": true, "tracked": true })))
 }
 
 // ============================================================================

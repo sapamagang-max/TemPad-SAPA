@@ -175,15 +175,15 @@ impl AppConfig {
         let pg_acquire_timeout_seconds = env::var("PG_ACQUIRE_TIMEOUT_SECONDS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(20)
-            .clamp(5, 60);
+            .unwrap_or(10)
+            .clamp(4, 30);
 
-        // Tutup koneksi idle sebelum NAT/Supavisor memutus TCP half-open secara diam-diam (~3-5 mnt)
+        // Tutup koneksi idle sebelum NAT/Supavisor memutus TCP half-open secara diam-diam
         let pg_idle_timeout_seconds = env::var("PG_IDLE_TIMEOUT_SECONDS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(90)
-            .clamp(30, 300);
+            .unwrap_or(45)
+            .clamp(20, 180);
 
         let pg_max_lifetime_seconds = env::var("PG_MAX_LIFETIME_SECONDS")
             .ok()

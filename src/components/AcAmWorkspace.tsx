@@ -289,7 +289,7 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
         const timerId = window.setTimeout(() => {
           timedOut = true;
           ctrl.abort();
-        }, 15_000);
+        }, 10_000);
         const onExternalAbort = () => ctrl.abort();
         externalSignal?.addEventListener("abort", onExternalAbort, { once: true });
 
@@ -308,9 +308,9 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
             (res.status === 503 ||
               res.status === 502 ||
               res.status === 504 ||
-              /pool timed out|padat|sibuk/i.test(String(msg)));
+              /pool timed out|padat|sibuk|timed out/i.test(String(msg)));
           if (retryable) {
-            await new Promise((r) => setTimeout(r, 1200));
+            await new Promise((r) => setTimeout(r, 800));
             continue;
           }
           throw new Error(msg);
@@ -322,7 +322,7 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
             timedOut || (err instanceof DOMException && err.name === "AbortError");
           lastErr = isTimeout
             ? new Error(
-                "Koneksi ke server melebihi batas waktu (15 detik). Klik Refresh untuk mencoba lagi."
+                "Koneksi ke server melebihi batas waktu (10 detik). Klik Muat Ulang untuk mencoba lagi."
               )
             : err instanceof Error
               ? err
@@ -330,9 +330,9 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
           if (
             attempt === 0 &&
             (isTimeout ||
-              /fetch|network|pool timed out|padat/i.test(lastErr.message))
+              /fetch|network|pool timed out|padat|timed out/i.test(lastErr.message))
           ) {
-            await new Promise((r) => setTimeout(r, 1200));
+            await new Promise((r) => setTimeout(r, 800));
             continue;
           }
           throw lastErr;
@@ -1353,18 +1353,32 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
         {errorMsg && (
           <div
             role="alert"
-            className="flex items-center gap-2 border-b border-red-200 bg-red-50 px-4 py-2 text-xs font-bold text-red-700"
+            className="flex flex-wrap items-center justify-between gap-2 border-b border-red-200 bg-red-50 px-4 py-2 text-xs font-bold text-red-700"
           >
-            <AlertCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
-            <span>{errorMsg}</span>
+            <div className="flex items-center gap-2">
+              <AlertCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
+              <span>{errorMsg}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => loadSummary(tanggal, showSampaiTujuan, true)}
+              className="inline-flex h-7 items-center gap-1 rounded-md border border-red-300 bg-white px-2.5 text-[11px] font-extrabold text-red-700 hover:bg-red-100"
+            >
+              <RefreshCw className="h-3 w-3" aria-hidden="true" />
+              <span>Muat Ulang</span>
+            </button>
           </div>
         )}
 
         {/* Area Sheet Utama */}
         <div className="flex-1">
           {loading ? (
-            <div className="p-12 text-center text-sm font-semibold text-slate-500">
-              Memuat spreadsheet pendingan {session.supervisor_name}...
+            <div className="flex flex-col items-center justify-center gap-2.5 p-12 text-center text-sm font-semibold text-slate-600">
+              <RefreshCw
+                className="h-5 w-5 animate-spin text-[#107C41]"
+                aria-hidden="true"
+              />
+              <span>Memuat spreadsheet pendingan {session.supervisor_name}...</span>
             </div>
           ) : tickets.length === 0 ? (
             <div className="p-12 text-center">

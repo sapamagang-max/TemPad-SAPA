@@ -171,8 +171,10 @@ async fn main() {
         "Menghubungkan ke PostgreSQL (Supabase)..."
     );
 
-    // idle_timeout pendek (default 90s) mencegah koneksi zombie half-open di balik Supavisor/NAT
+    // idle_timeout pendek (default 45s) mencegah koneksi zombie half-open di balik Supavisor/NAT
     // sekaligus segera melepaskan slot koneksi Supabase Free Tier saat trafik sepi.
+    // after_release dengan timeout 3 detik mencegah bug sqlx-core 0.8 di mana return_to_pool()
+    // memanggil raw.ping().await tanpa timeout pada socket half-open sehingga membocorkan permit pool.
     let raw_pool = PgPoolOptions::new()
         .max_connections(config.pg_max_connections)
         .min_connections(config.pg_min_connections)
@@ -180,6 +182,19 @@ async fn main() {
         .acquire_timeout(Duration::from_secs(config.pg_acquire_timeout_seconds))
         .idle_timeout(Duration::from_secs(config.pg_idle_timeout_seconds))
         .max_lifetime(Duration::from_secs(config.pg_max_lifetime_seconds))
+        .after_release(|conn, _meta| {
+            Box::pin(async move {
+                use sqlx::Connection as _;
+                match tokio::time::timeout(Duration::from_secs(3), conn.ping()).await {
+                    Ok(Ok(())) => Ok(true),
+                    Ok(Err(err)) => Err(err),
+                    Err(_) => Err(sqlx::Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "after_release ping timeout (closing half-open connection)",
+                    ))),
+                }
+            })
+        })
         .connect_lazy_with(connect_options);
 
     let pool = DbPool::new(raw_pool);
@@ -371,18 +386,37 @@ async fn main() {
                 };
 
                 if last_core.elapsed() >= effective_core {
-                    if let Err(err) = cache_bg
-                        .refresh_core_for_mode(&pool_bg, is_tempad_only)
-                        .await
+                    match tokio::time::timeout(
+                        Duration::from_secs(15),
+                        cache_bg.refresh_core_for_mode(&pool_bg, is_tempad_only),
+                    )
+                    .await
                     {
-                        tracing::warn!("Gagal refresh periodik RAM core cache: {err}");
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => {
+                            tracing::warn!("Gagal refresh periodik RAM core cache: {err}");
+                        }
+                        Err(_) => {
+                            tracing::warn!("Timeout 15s refresh periodik RAM core cache");
+                        }
                     }
                     last_core = Instant::now();
                 }
 
                 if last_store_check.elapsed() >= effective_store {
-                    if let Err(err) = cache_bg.refresh_stores_if_changed(&pool_bg).await {
-                        tracing::warn!("Gagal cek header master_toko: {err}");
+                    match tokio::time::timeout(
+                        Duration::from_secs(30),
+                        cache_bg.refresh_stores_if_changed(&pool_bg),
+                    )
+                    .await
+                    {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(err)) => {
+                            tracing::warn!("Gagal cek header master_toko: {err}");
+                        }
+                        Err(_) => {
+                            tracing::warn!("Timeout 30s cek header master_toko");
+                        }
                     }
                     last_store_check = Instant::now();
                 }

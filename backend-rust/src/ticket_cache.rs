@@ -1604,12 +1604,16 @@ impl TicketDayCache {
             if !force_refresh && day.loaded_at.elapsed() < ttl {
                 return Ok(day);
             }
-            // Sudah ada di RAM -> jalankan Smart Header Check (~40 byte) + Delta Sync.
-            if self
-                .sync_single_day_delta_locked(pool, tanggal, false)
-                .await
-                .is_ok()
-            {
+            // Sudah ada di RAM -> jalankan Smart Header Check (~40 byte) + Delta Sync
+            // dengan batas waktu ketat 6 detik agar tidak pernah menggantung seluruh request.
+            if matches!(
+                tokio::time::timeout(
+                    Duration::from_secs(6),
+                    self.sync_single_day_delta_locked(pool, tanggal, false),
+                )
+                .await,
+                Ok(Ok(()))
+            ) {
                 let g = self.inner.read().await;
                 if let Some(fresh_day) = g.days.get(&tanggal) {
                     return Ok(fresh_day.clone());
