@@ -79,6 +79,7 @@ impl HoError {
         let raw = err.to_string();
         let lower = raw.to_lowercase();
         let is_transient_pool = lower.contains("pool timed out")
+            || lower.contains("masih dimuat")
             || lower.contains("too many clients")
             || lower.contains("remaining connection slots")
             || lower.contains("connection closed")
@@ -182,6 +183,12 @@ impl TempadError {
         let raw = msg.into();
         let lower = raw.to_lowercase();
         tracing::error!(error = %raw, "TemPad API internal error");
+        if lower.contains("masih dimuat") {
+            return Self {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                message: raw,
+            };
+        }
         if lower.contains("pool timed out")
             || lower.contains("too many clients")
             || lower.contains("remaining connection slots")

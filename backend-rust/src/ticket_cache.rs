@@ -1169,6 +1169,15 @@ pub struct TempadActivityInput {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Batas 1 query penuh data harian. Harus longgar: DB yang jauh/sibuk butuh > 12 detik.
+const DAY_LOAD_TIMEOUT: Duration = Duration::from_secs(60);
+/// Pagar terakhir refresh latar belakang agar koneksi macet tidak mengunci tanggal selamanya.
+const DAY_REFRESH_HARD_TIMEOUT: Duration = Duration::from_secs(150);
+/// Lama request HTTP menunggu sebelum menyerah (frontend membatalkan di 15 detik).
+const DAY_WAIT_UNCACHED: Duration = Duration::from_secs(13);
+const DAY_WAIT_CACHED: Duration = Duration::from_secs(8);
+const DAY_STILL_LOADING: &str = "Data masih dimuat karena server sibuk. Coba lagi sebentar.";
+
 fn is_transient_db_error(err: &str) -> bool {
     let lower = err.to_lowercase();
     lower.contains("pool timed out")
@@ -1531,7 +1540,7 @@ impl TicketDayCache {
                         let lock = cache_bg.lock_for_date(tanggal).await;
                         if let Ok(_guard) = lock.try_lock() {
                             let _ = tokio::time::timeout(
-                                Duration::from_secs(10),
+                                DAY_REFRESH_HARD_TIMEOUT,
                                 cache_bg.sync_single_day_delta_locked(&pool_bg, tanggal, false),
                             )
                             .await;
@@ -1542,10 +1551,50 @@ impl TicketDayCache {
             }
         }
 
-        // Singleflight per tanggal: gabungkan semua request paralel pada tanggal yang sama
+        // Singleflight per tanggal: gabungkan semua request paralel pada tanggal yang sama.
+        // Query dijalankan di task terpisah yang memegang lock, sehingga tetap selesai dan mengisi
+        // RAM walaupun request pemanggil sudah menyerah atau ditutup oleh browser.
+        let stale = self.inner.read().await.days.get(&tanggal).cloned();
+        let wait = if stale.is_some() {
+            DAY_WAIT_CACHED
+        } else {
+            DAY_WAIT_UNCACHED
+        };
+        let this = self.clone();
+        let pool = pool.clone();
         let lock = self.lock_for_date(tanggal).await;
-        let _guard = lock.lock().await;
 
+        let pending = async move {
+            let guard = lock.lock_owned().await;
+            let task = tokio::spawn(async move {
+                let _guard = guard;
+                tokio::time::timeout(
+                    DAY_REFRESH_HARD_TIMEOUT,
+                    this.refresh_day_locked(&pool, tanggal, force_refresh, ttl, is_historical),
+                )
+                .await
+                .unwrap_or_else(|_| Err("Timeout memuat data tiket".to_string()))
+            });
+            task.await
+                .unwrap_or_else(|e| Err(format!("Gagal memuat data tiket: {e}")))
+        };
+
+        match tokio::time::timeout(wait, pending).await {
+            Ok(result) => result,
+            Err(_) => stale.ok_or_else(|| DAY_STILL_LOADING.to_string()),
+        }
+    }
+
+    /// HARUS dipanggil saat memegang per-date singleflight lock.
+    async fn refresh_day_locked(
+        &self,
+        pool: &DbPool,
+        tanggal: NaiveDate,
+        force_refresh: bool,
+        ttl: Duration,
+        is_historical: bool,
+    ) -> Result<Arc<CachedDay>, String> {
+        let today = today_date_wib();
         let cached_opt = {
             let g = self.inner.read().await;
             g.days.get(&tanggal).cloned()
@@ -1555,16 +1604,12 @@ impl TicketDayCache {
             if !force_refresh && day.loaded_at.elapsed() < ttl {
                 return Ok(day);
             }
-            // Sudah ada di RAM -> jalankan Smart Header Check (~40 byte) + Delta Sync
-            // dengan batas waktu ketat 8 detik agar tidak pernah menggantung seluruh request.
-            if matches!(
-                tokio::time::timeout(
-                    Duration::from_secs(8),
-                    self.sync_single_day_delta_locked(pool, tanggal, false),
-                )
-                .await,
-                Ok(Ok(()))
-            ) {
+            // Sudah ada di RAM -> jalankan Smart Header Check (~40 byte) + Delta Sync.
+            if self
+                .sync_single_day_delta_locked(pool, tanggal, false)
+                .await
+                .is_ok()
+            {
                 let g = self.inner.read().await;
                 if let Some(fresh_day) = g.days.get(&tanggal) {
                     return Ok(fresh_day.clone());
@@ -1613,14 +1658,17 @@ impl TicketDayCache {
 
         for attempt in 1..=2 {
             let attempt_res = match tokio::time::timeout(
-                Duration::from_secs(12),
+                DAY_LOAD_TIMEOUT,
                 fetch_day_rows(pool, tanggal),
             )
             .await
             {
                 Ok(Ok(rows)) => Ok(rows),
                 Ok(Err(e)) => Err(e),
-                Err(_) => Err("pool timed out while waiting for an open connection".to_string()),
+                Err(_) => Err(format!(
+                    "query data harian timed out setelah {}s",
+                    DAY_LOAD_TIMEOUT.as_secs()
+                )),
             };
 
             match attempt_res {
@@ -1721,21 +1769,16 @@ impl TicketDayCache {
         force_refresh: bool,
     ) -> Result<Vec<Arc<CachedDay>>, String> {
         let mut out = Vec::with_capacity(dates.len());
-        let mut first_err: Option<String> = None;
         for &d in dates {
             match self.get_day(pool, d, force_refresh).await {
                 Ok(day) => out.push(day),
                 Err(err) => {
                     tracing::warn!(tanggal = %d, error = %err, "Gagal memuat 1 tanggal di get_days_resilient");
-                    if first_err.is_none() {
-                        first_err = Some(err);
+                    // Tanggal utama gagal: laporkan error, jangan diam-diam tampilkan data kemarin saja.
+                    if dates.first() == Some(&d) {
+                        return Err(err);
                     }
                 }
-            }
-        }
-        if out.is_empty() {
-            if let Some(err) = first_err {
-                return Err(err);
             }
         }
         Ok(out)
@@ -1858,7 +1901,7 @@ impl TicketDayCache {
         let cached_count = day.tickets.len() as i64;
 
         // 1. Smart Header Check (~40 byte, 1 baris SQL) dengan timeout ketat 6 detik!
-        match tokio::time::timeout(Duration::from_secs(6), fetch_day_header(pool, target_date)).await {
+        match tokio::time::timeout(Duration::from_secs(20), fetch_day_header(pool, target_date)).await {
             Ok(Ok(hdr)) => {
                 let structure_same = hdr.row_count == cached_count
                     && hdr.max_id == day.max_id
@@ -1928,8 +1971,8 @@ impl TicketDayCache {
                 return Ok(());
             }
             Err(_) => {
-                tracing::warn!(tanggal = %target_date, "Timeout 6s pada Smart Header Check; pertahankan data RAM");
-                return Err("Timeout 6s saat memeriksa pembaruan data".to_string());
+                tracing::warn!(tanggal = %target_date, "Timeout 20s pada Smart Header Check; pertahankan data RAM");
+                return Err("Timeout 20s saat memeriksa pembaruan data".to_string());
             }
         }
     }
