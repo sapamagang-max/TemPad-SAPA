@@ -24,6 +24,7 @@ import {
   extractTokoReqBatalInfo,
   filterAcDeliveryGroupingOptions,
   getAcStatusMeta,
+  isTagiOrderType,
   isTokoReqBatalPendingAc,
   parseTicketToAcSpreadsheet,
   REQ_BATAL_INFO_TEXT,
@@ -570,17 +571,27 @@ export function AcAmMobileCards({
                           tanggal={ticket.tanggal}
                           shipment={ticket.shipment}
                           shipDate={ticket.ship_date}
+                          orderType={ticket.order_type}
+                          muted={isCompletedSection}
                         />
                       </span>
                     )}
                   </div>
 
-                  {/* Baris 2: Shipment + Preview Info Toko / Alasan + Status */}
+                  {/* Baris 2: Shipment + Stiker TAG I + Preview Info Toko / Alasan + Status */}
                   <div className="flex items-center justify-between gap-2 text-[11px]">
                     <div className="flex min-w-0 items-center gap-1.5">
                       <span className="shrink-0 font-mono font-bold text-slate-700">
                         {ticket.shipment}
                       </span>
+                      {isTagiOrderType(ticket.order_type) && (
+                        <span
+                          title="Order Type: TAG I"
+                          className="inline-flex shrink-0 -rotate-1 items-center rounded border border-indigo-900 bg-indigo-600 px-1.5 py-0.25 text-[9px] font-black tracking-wide text-white"
+                        >
+                          TAG I
+                        </span>
+                      )}
                       {hasTokoReport && !isTokoReq && (
                         <span className="shrink-0 rounded bg-sky-100 px-1 py-0.25 text-[9.5px] font-extrabold text-[#00529B]">
                           TOKO

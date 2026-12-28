@@ -15,21 +15,43 @@ const EXCLUDED_AC_DELIVERY_GROUPING_KEYWORDS = [
   "cancel",
 ];
 
+export const DC_BELUM_DIKIRIM_GROUPING_LABEL = "Barang Dari DC Belum Dikirim";
+
+export function isTagiOrderType(orderType?: string | null): boolean {
+  return (orderType ?? "")
+    .replace(/[\s_-]+/g, "")
+    .toUpperCase()
+    .includes("TAGI");
+}
+
 /**
  * Menyaring opsi Grouping Kendala untuk status pengiriman AC/AM (AKAN DIKIRIM / SELESAI KIRIM)
- * agar pilihan pembatalan (seperti "Pembatalan Order") tidak muncul ganda, karena AC/AM
- * sudah memiliki status khusus [REQ BATAL] dengan daftar alasan tersendiri.
+ * agar pilihan pembatalan tidak muncul ganda, sekaligus menyertakan opsi
+ * "Barang Dari DC Belum Dikirim" yang dipindahkan dari dropdown Status Pesanan.
  */
 export function filterAcDeliveryGroupingOptions(
   options: DropdownOptionItem[]
 ): DropdownOptionItem[] {
-  return options.filter((opt) => {
+  const filtered = options.filter((opt) => {
     const lower = opt.label.trim().toLowerCase();
     if (!lower) return false;
     return !EXCLUDED_AC_DELIVERY_GROUPING_KEYWORDS.some((kw) =>
       lower.includes(kw)
     );
   });
+  const hasDcBelum = filtered.some(
+    (opt) =>
+      opt.label.trim().toLowerCase() ===
+      DC_BELUM_DIKIRIM_GROUPING_LABEL.toLowerCase()
+  );
+  if (!hasDcBelum) {
+    filtered.push({
+      id: -9001,
+      label: DC_BELUM_DIKIRIM_GROUPING_LABEL,
+      urutan: 999,
+    });
+  }
+  return filtered;
 }
 
 export type AcOrderStatus =
@@ -67,12 +89,6 @@ export const AC_ORDER_STATUS_OPTIONS: AcOrderStatusMeta[] = [
     label: "SELESAI KIRIM",
     pillClass: "bg-[#15803D] text-white border-[#166534]",
     needsCategory: "GROUPING",
-  },
-  {
-    value: "BARANG DARI DC BELUM DIKIRIM",
-    label: "BARANG DARI DC BELUM DIKIRIM",
-    pillClass: "bg-zinc-200 text-zinc-800 border-zinc-400",
-    needsCategory: "NONE",
   },
   {
     value: "BARANG SUDAH DITERIMA TIDAK BISA POD",
@@ -250,8 +266,9 @@ export function parseTicketToAcSpreadsheet(ticket: MonitoringTicket): {
   if (rawKendala.startsWith(TAG_DC_BELUM)) {
     const extracted = extractTagCategoryAndDesc(rawKendala, TAG_DC_BELUM, "");
     return {
-      statusPesanan: "BARANG DARI DC BELUM DIKIRIM",
-      kategoriAlasan: "",
+      statusPesanan: "AKAN DIKIRIM",
+      kategoriAlasan:
+        extracted.kategoriAlasan || DC_BELUM_DIKIRIM_GROUPING_LABEL,
       deskripsi: extracted.deskripsi,
     };
   }

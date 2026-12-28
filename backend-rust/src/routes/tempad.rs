@@ -22,7 +22,8 @@ use crate::{
     error::TempadError,
     models::{
         clean_opt_str, compute_day_sla, current_hour_wib, format_day_sla_label,
-        get_sla_priority_score, is_sampai_tujuan, is_ticket_done, normalize_entity_key,
+        get_sla_priority_score, is_confirmed_by_field, is_sampai_tujuan, is_ticket_done,
+        normalize_entity_key,
         parse_date_or_today, parse_jam_to_minutes, shift_date, today_string_wib, MasterTokoRow,
         SnapshotTicketRow, DEFAULT_PEMBATALAN_CATEGORIES, DEFAULT_REQ_BATAL_CATEGORIES,
     },
@@ -2198,23 +2199,28 @@ pub async fn ac_am_summary(
                 last_updated_by: None,
             });
 
+        let is_confirmed_or_done =
+            is_ticket_done(&t.status) || is_confirmed_by_field(t.updated_by.as_deref());
         entry.total_active += 1;
         if is_unresponded(t) {
             entry.belum_diisi += 1;
-        } else if is_ticket_done(&t.status) {
+        } else if is_confirmed_or_done {
             entry.selesai += 1;
         } else {
             entry.dalam_proses += 1;
         }
 
-        let t_eff_sla = t
-            .day_sla
-            .map(format_day_sla_label)
-            .or_else(|| t.sla.clone());
-        if get_sla_priority_score(t_eff_sla.as_deref())
-            > get_sla_priority_score(entry.max_sla.as_deref())
-        {
-            entry.max_sla = t_eff_sla;
+        // SLA Terberat hanya dihitung dari pesanan yang BELUM dikonfirmasi AC/Toko & belum selesai
+        if !is_confirmed_or_done {
+            let t_eff_sla = t
+                .day_sla
+                .map(format_day_sla_label)
+                .or_else(|| t.sla.clone());
+            if get_sla_priority_score(t_eff_sla.as_deref())
+                > get_sla_priority_score(entry.max_sla.as_deref())
+            {
+                entry.max_sla = t_eff_sla;
+            }
         }
 
         if entry

@@ -159,6 +159,8 @@ pub struct MonitoringQuery {
     pub page_size: Option<i64>,
     #[serde(rename = "hideSampaiTujuan")]
     pub hide_sampai_tujuan: Option<String>,
+    #[serde(rename = "hideConfirmed")]
+    pub hide_confirmed: Option<String>,
     pub fresh: Option<String>,
 }
 
@@ -196,6 +198,7 @@ fn build_ticket_filter_from_query(q: &MonitoringQuery, hide_sampai: bool) -> Tic
             .filter(|s| !s.is_empty())
             .map(str::to_string),
         hide_sampai_tujuan: hide_sampai,
+        hide_confirmed: q.hide_confirmed.as_deref() == Some("1"),
         sort_by: q
             .sort_by
             .as_deref()
@@ -2925,6 +2928,7 @@ pub async fn list_tempad_responses(
         page: None,
         page_size: None,
         hide_sampai_tujuan: None,
+        hide_confirmed: None,
         fresh: q.fresh.clone(),
     };
     let (_primary, dates) = resolve_query_dates(&mq);

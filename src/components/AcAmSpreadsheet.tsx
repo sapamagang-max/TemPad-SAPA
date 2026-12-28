@@ -27,6 +27,7 @@ import {
   extractTokoReqBatalInfo,
   filterAcDeliveryGroupingOptions,
   getAcStatusMeta,
+  isTagiOrderType,
   isTokoReqBatalPendingAc,
   parseTicketToAcSpreadsheet,
   REQ_BATAL_INFO_TEXT,
@@ -108,6 +109,7 @@ interface AcAmSpreadsheetProps {
   showFormulaBar?: boolean;
   referenceDate?: string;
   supervisorName?: string;
+  isCompletedSection?: boolean;
   pendingAutoProofDraft?: ManualTicketDraftForProof | null;
   onConsumedAutoProofDraft?: () => void;
 }
@@ -159,6 +161,7 @@ export function AcAmSpreadsheet({
   showFormulaBar = true,
   referenceDate,
   supervisorName,
+  isCompletedSection = false,
   pendingAutoProofDraft = null,
   onConsumedAutoProofDraft,
 }: AcAmSpreadsheetProps) {
@@ -795,6 +798,7 @@ export function AcAmSpreadsheet({
 
       case "shipment": {
         const tokoReq = extractTokoReqBatalInfo(ticket);
+        const isTagi = isTagiOrderType(ticket.order_type);
         return (
           <div className={`${cellPaddingClass} relative flex items-center justify-between gap-1`}>
             <div className="flex min-w-0 items-center gap-1">
@@ -804,6 +808,14 @@ export function AcAmSpreadsheet({
               >
                 {ticket.shipment}
               </span>
+              {isTagi && (
+                <span
+                  title="Order Type: TAG I (pengurangan masa tenggang 3 hari SLA)"
+                  className="inline-flex shrink-0 -rotate-1 items-center rounded border border-indigo-900 bg-indigo-600 px-1.5 py-0.25 text-[9px] font-black tracking-wide text-white shadow-2xs"
+                >
+                  TAG I
+                </span>
+              )}
               {tokoReq.isTokoReqBatal && (
                 <button
                   type="button"
@@ -873,6 +885,8 @@ export function AcAmSpreadsheet({
                 tanggal={ticket.tanggal}
                 shipment={ticket.shipment}
                 shipDate={ticket.ship_date}
+                orderType={ticket.order_type}
+                muted={isCompletedSection}
               />
             ) : (
               <span className="text-slate-400">—</span>

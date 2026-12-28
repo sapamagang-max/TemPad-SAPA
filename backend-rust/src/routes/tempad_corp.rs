@@ -19,9 +19,9 @@ use crate::{
     cache::normalize_override_cabang_key,
     error::TempadError,
     models::{
-        compute_day_sla, format_day_sla_label, get_sla_priority_score, is_sampai_tujuan,
-        is_ticket_done, normalize_entity_key, parse_date_or_today, today_date_wib,
-        SnapshotTicketRow,
+        compute_day_sla, format_day_sla_label, get_sla_priority_score, is_confirmed_by_field,
+        is_sampai_tujuan, is_ticket_done, normalize_entity_key, parse_date_or_today,
+        today_date_wib, SnapshotTicketRow,
     },
     routes::{
         ho_executive::{fetch_tempad_sessions_for_date, format_duration_id},
@@ -557,7 +557,7 @@ pub async fn corp_hierarchy(
     let mut active_acs_in_scope: HashSet<String> = HashSet::new();
 
     for t in &scoped_tickets {
-        let is_done = is_ticket_done(&t.status);
+        let is_done = is_ticket_done(&t.status) || is_confirmed_by_field(t.updated_by.as_deref());
         let is_ds = t.tipe.trim().eq_ignore_ascii_case("DS");
         let is_day_sla = compute_day_sla(
             t.tanggal,
@@ -630,7 +630,7 @@ pub async fn corp_hierarchy(
                     region: reg,
                     ..Default::default()
                 });
-                let is_done = is_ticket_done(&t.status);
+                let is_done = is_ticket_done(&t.status) || is_confirmed_by_field(t.updated_by.as_deref());
                 let is_ds = t.tipe.trim().eq_ignore_ascii_case("DS");
                 let is_day_sla =
                     compute_day_sla(
@@ -748,7 +748,7 @@ pub async fn corp_hierarchy(
                     koordinator: meta_koor.unwrap_or_else(|| "-".to_string()),
                     ..Default::default()
                 });
-                let is_done = is_ticket_done(&t.status);
+                let is_done = is_ticket_done(&t.status) || is_confirmed_by_field(t.updated_by.as_deref());
                 let is_ds = t.tipe.trim().eq_ignore_ascii_case("DS");
                 let is_day_sla =
                     compute_day_sla(
@@ -873,7 +873,7 @@ pub async fn corp_hierarchy(
                     region: reg,
                     ..Default::default()
                 });
-                let is_done = is_ticket_done(&t.status);
+                let is_done = is_ticket_done(&t.status) || is_confirmed_by_field(t.updated_by.as_deref());
                 let is_ds = t.tipe.trim().eq_ignore_ascii_case("DS");
                 let day_sla = compute_day_sla(
                     t.tanggal,
@@ -986,8 +986,20 @@ pub async fn corp_hierarchy(
                 .collect();
 
             rows.sort_by(|a, b| {
-                let ad = if is_ticket_done(&a.status) { 1 } else { 0 };
-                let bd = if is_ticket_done(&b.status) { 1 } else { 0 };
+                let ad = if is_ticket_done(&a.status)
+                    || is_confirmed_by_field(a.updated_by.as_deref())
+                {
+                    1
+                } else {
+                    0
+                };
+                let bd = if is_ticket_done(&b.status)
+                    || is_confirmed_by_field(b.updated_by.as_deref())
+                {
+                    1
+                } else {
+                    0
+                };
                 let b_day = compute_day_sla(
                     b.tanggal,
                     &b.shipment,
@@ -1014,26 +1026,33 @@ pub async fn corp_hierarchy(
             rows.into_iter()
                 .take(400)
                 .map(|t| {
-                    let day_sla = compute_day_sla(
-                    t.tanggal,
-                    &t.shipment,
-                    t.ship_date.as_deref(),
-                    t.order_type.as_deref(),
-                );
+                    let is_confirmed =
+                        is_ticket_done(&t.status) || is_confirmed_by_field(t.updated_by.as_deref());
+                    let day_sla = if is_confirmed {
+                        None
+                    } else {
+                        compute_day_sla(
+                            t.tanggal,
+                            &t.shipment,
+                            t.ship_date.as_deref(),
+                            t.order_type.as_deref(),
+                        )
+                    };
                     json!({
                         "id": t.id,
                         "shipment": t.shipment,
                         "tipe": t.tipe,
+                        "orderType": t.order_type,
                         "jam": t.last_jam.clone().unwrap_or_else(|| t.jam.clone()),
                         "kodeToko": t.kode_toko,
                         "namaToko": t.nama_toko,
                         "cabang": t.cabang,
                         "namaKonsumen": t.nama_konsumen,
                         "statusOrderPusat": t.status_order_pusat,
-                        "sla": t.sla,
+                        "sla": if is_confirmed { None } else { t.sla.clone() },
                         "daySla": day_sla,
                         "status": t.status,
-                        "isDone": is_ticket_done(&t.status),
+                        "isDone": is_confirmed,
                         "grouping": t.grouping,
                         "kendala": t.kendala,
                         "updatedBy": t.updated_by,

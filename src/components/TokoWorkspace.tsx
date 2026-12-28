@@ -29,6 +29,7 @@ import {
   TAG_REQ_BATAL_TOKO,
   extractTokoReqBatalInfo,
   isGenericPembatalanGrouping,
+  isTagiOrderType,
   isTokoReqBatalPendingAc,
   resolvePicProgressForAc,
 } from "@/lib/ac-am-status";
@@ -1443,7 +1444,8 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
                           : computeTempadDaySla(
                               ticket.tanggal,
                               ticket.shipment,
-                              ticket.ship_date
+                              ticket.ship_date,
+                              ticket.order_type
                             );
                       const compactSla =
                         daySlaVal !== null && daySlaVal >= 1
@@ -1504,6 +1506,14 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
                               <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-bold text-slate-600">
                                 {ticket.tipe}
                               </span>
+                              {isTagiOrderType(ticket.order_type) && (
+                                <span
+                                  title="Order Type: TAG I"
+                                  className="inline-flex shrink-0 -rotate-1 items-center rounded border border-indigo-900 bg-indigo-600 px-1.5 py-0.25 text-[9px] font-black tracking-wide text-white"
+                                >
+                                  TAG I
+                                </span>
+                              )}
                             </div>
                           </td>
 
@@ -1745,7 +1755,8 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
                       : computeTempadDaySla(
                           ticket.tanggal,
                           ticket.shipment,
-                          ticket.ship_date
+                          ticket.ship_date,
+                          ticket.order_type
                         );
                   const compactSla =
                     daySlaVal !== null && daySlaVal >= 1
@@ -1803,6 +1814,14 @@ export function TokoWorkspace({ session, initialDate }: TokoWorkspaceProps) {
                               <span className="shrink-0 rounded bg-slate-100 px-1 py-0.25 text-[9.5px] font-bold text-slate-600">
                                 {ticket.tipe}
                               </span>
+                              {isTagiOrderType(ticket.order_type) && (
+                                <span
+                                  title="Order Type: TAG I"
+                                  className="inline-flex shrink-0 -rotate-1 items-center rounded border border-indigo-900 bg-indigo-600 px-1 py-0.25 text-[9px] font-black tracking-wide text-white"
+                                >
+                                  TAG I
+                                </span>
+                              )}
                             </div>
 
                             <div className="flex shrink-0 items-center gap-1">

@@ -132,12 +132,29 @@ pub fn resolve_order_date(shipment: &str, ship_date: Option<&str>) -> Option<Nai
 /// Menghitung selisih hari (`Day SLA`) antara tanggal tarikan tiket dan tanggal order pada nomor shipment.
 /// - Mengembalikan `Some(days)` jika berbeda tanggal (`days >= 1`), termasuk order kemarin malam yg ditarik pagi ini.
 /// - Mengembalikan `None` jika tanggal sama (`days <= 0`) atau tidak dapat diurai.
-/// Cek apakah `order_type` termasuk kategori TAGI (memiliki masa tenggang 3 hari sebelum masuk Day SLA).
+/// Cek apakah `order_type` termasuk kategori TAG I / TAGI (memiliki masa tenggang 3 hari sebelum masuk Day SLA).
 #[inline]
 pub fn is_tagi_order_type(order_type: Option<&str>) -> bool {
     order_type
-        .map(|s| s.trim().to_ascii_uppercase().contains("TAGI"))
+        .map(|s| {
+            let compact: String = s
+                .chars()
+                .filter(|c| !c.is_whitespace() && *c != '-' && *c != '_')
+                .map(|c| c.to_ascii_uppercase())
+                .collect();
+            compact.contains("TAGI")
+        })
         .unwrap_or(false)
+}
+
+/// Cek apakah pesanan sudah diisi / dikonfirmasi di lapangan oleh Anak Toko, AC, atau AM.
+#[inline]
+pub fn is_confirmed_by_field(updated_by: Option<&str>) -> bool {
+    let Some(u) = updated_by.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let upper = u.to_ascii_uppercase();
+    upper.starts_with("TOKO:") || upper.starts_with("AC:") || upper.starts_with("AM:")
 }
 
 /// Menghitung selisih hari (`Day SLA`) antara tanggal tarikan tiket (`tanggal`) dan tanggal order.
@@ -290,6 +307,19 @@ pub fn is_ticket_done_for_ho(
         last_jam,
         latest_pull_jam,
     ))
+}
+
+/// Pesanan dianggap sudah selesai / terkonfirmasi (tidak lagi memicu alarm SLA lama)
+/// jika sudah berstatus selesai di HO/PIC, hilang di tarikan jam terbaru, ATAU sudah
+/// dikonfirmasi oleh AC/AM/Anak Toko melalui TemPad-SAPA.
+pub fn is_ticket_confirmed_or_done_for_ho(
+    status: &str,
+    updated_by: Option<&str>,
+    last_jam: &str,
+    latest_pull_jam: Option<&str>,
+) -> bool {
+    is_ticket_done_for_ho(status, updated_by, last_jam, latest_pull_jam)
+        || is_confirmed_by_field(updated_by)
 }
 
 pub fn is_sampai_tujuan(status_pusat: Option<&str>) -> bool {

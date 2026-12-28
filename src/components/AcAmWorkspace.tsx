@@ -815,7 +815,19 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
       // tidak boleh disembunyikan di lipatan selesai.
       if (picProgress?.needsAcAction) return false;
       if (picProgress?.state === "DONE") return true;
-      return isTicketDone(t.status);
+      if (isTicketDone(t.status)) return true;
+      // Pesanan yang sudah diisi/dikonfirmasi oleh AC, AM, atau Anak Toko langsung disembunyikan dari daftar pending aktif
+      // agar SLA lamanya tidak tampil lagi (tetap bisa dilihat/diubah lewat tombol Tampilkan di bawah).
+      const upd = (t.updated_by ?? "").trim().toUpperCase();
+      if (
+        upd.startsWith("AC:") ||
+        upd.startsWith("AM:") ||
+        upd.startsWith("TOKO:")
+      ) {
+        return true;
+      }
+      const parsed = parseTicketToAcSpreadsheet(t);
+      return Boolean(parsed.statusPesanan);
     },
     [options.workflowNodes]
   );
@@ -1514,7 +1526,7 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
               )}
 
               {completedFilteredTickets.length > 0 && (
-                <div className="border-t border-slate-200 bg-emerald-50/40">
+                <div className="border-t border-emerald-200 bg-emerald-50/50">
                   <button
                     type="button"
                     onClick={() => setShowCompletedOrders((v) => !v)}
@@ -1526,11 +1538,11 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
                       ) : (
                         <ChevronRight className="h-4 w-4" aria-hidden="true" />
                       )}
-                      Pesanan Sudah Diselesaikan (
-                      {completedFilteredTickets.length} Order)
+                      Sudah Dikonfirmasi AC / Toko (
+                      {completedFilteredTickets.length} Order — SLA dinonaktifkan)
                     </span>
-                    <span className="text-[11px] font-semibold text-emerald-700">
-                      {showCompletedOrders ? "Sembunyikan" : "Lihat"}
+                    <span className="rounded-md border border-emerald-300 bg-white px-2 py-0.5 text-[11px] font-extrabold text-emerald-800">
+                      {showCompletedOrders ? "Sembunyikan" : "Tampilkan"}
                     </span>
                   </button>
                   {showCompletedOrders &&
@@ -1562,10 +1574,11 @@ export function AcAmWorkspace({ session, initialDate }: AcAmWorkspaceProps) {
                         proofsByKey={proofsByKey}
                         googleDriveReady={googleDriveReady}
                         onSaveProof={handleSaveProof}
-                        caption="Pesanan Sudah Diselesaikan"
+                        caption="Pesanan Sudah Dikonfirmasi AC / Toko"
                         showFormulaBar={false}
                         referenceDate={tanggal}
                         supervisorName={session.supervisor_name}
+                        isCompletedSection
                       />
                     ))}
                 </div>

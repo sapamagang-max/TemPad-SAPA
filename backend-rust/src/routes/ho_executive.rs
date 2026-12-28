@@ -19,7 +19,7 @@ use crate::{
     db::DbPool,
     error::HoError,
     models::{
-        clean_opt_str, compute_day_sla, is_sampai_tujuan, is_ticket_done_for_ho,
+        clean_opt_str, compute_day_sla, is_sampai_tujuan, is_ticket_confirmed_or_done_for_ho,
         normalize_entity_key, parse_date_or_today, today_date_wib, SnapshotTicketRow,
     },
     routes::AppState,
@@ -562,7 +562,7 @@ pub async fn get_executive_overview(
         }
 
         let lj = t.last_jam.as_deref().unwrap_or(&t.jam);
-        let done = is_ticket_done_for_ho(
+        let done = is_ticket_confirmed_or_done_for_ho(
             &t.status,
             t.updated_by.as_deref(),
             lj,
@@ -1328,7 +1328,7 @@ pub async fn get_executive_directory(
                 continue;
             }
             let lj = t.last_jam.as_deref().unwrap_or(&t.jam);
-            let done = is_ticket_done_for_ho(
+            let done = is_ticket_confirmed_or_done_for_ho(
                 &t.status,
                 t.updated_by.as_deref(),
                 lj,

@@ -17,10 +17,10 @@ use crate::{
     db::DbPool,
     models::{
         compute_day_sla, effective_ho_status, effective_sla_label, format_day_sla_label,
-        get_sla_priority_score, is_sampai_tujuan, is_ticket_done, is_ticket_done_for_ho,
-        normalize_entity_key, normalize_jam_sort_key, shift_date, today_date_wib,
-        MonitoringTicketDto, PicRecapItem, SnapshotTicketRow, WorkflowNodeRow,
-        DAY_SLA_FILTER_LABEL, SLA_OPTIONS,
+        get_sla_priority_score, is_confirmed_by_field, is_sampai_tujuan, is_ticket_done,
+        is_ticket_confirmed_or_done_for_ho, is_ticket_done_for_ho, normalize_entity_key,
+        normalize_jam_sort_key, shift_date, today_date_wib, MonitoringTicketDto, PicRecapItem,
+        SnapshotTicketRow, WorkflowNodeRow, DAY_SLA_FILTER_LABEL, SLA_OPTIONS,
     },
 };
 
@@ -92,6 +92,7 @@ pub struct TicketFilter {
     pub source: String,
     pub search: Option<String>,
     pub hide_sampai_tujuan: bool,
+    pub hide_confirmed: bool,
     pub sort_by: Option<String>,
     pub sort_dir: Option<String>,
 }
@@ -2552,10 +2553,13 @@ pub fn compute_bento(day: &CachedDay, normalized_pic: &str) -> BentoComputation 
 
         if is_mine {
             my_total += 1;
+            let confirmed_or_done = done || is_confirmed_by_field(t.updated_by.as_deref());
             if done {
                 my_done += 1;
             } else {
                 my_pending += 1;
+            }
+            if !confirmed_or_done {
                 if compute_day_sla(
                     t.tanggal,
                     &t.shipment,
@@ -2693,6 +2697,21 @@ fn filter_ticket_common(
     if f.hide_sampai_tujuan && is_sampai_tujuan(t.status_order_pusat.as_deref()) {
         return false;
     }
+    let lj = t.last_jam.as_deref().unwrap_or(&t.jam);
+    // Jika mode Sembunyikan Terkonfirmasi aktif (dan user tidak sedang memfilter status atau sumber TemPad spesifik),
+    // sembunyikan pesanan yang sudah selesai atau sudah dikonfirmasi AC/AM/Anak Toko.
+    if f.hide_confirmed
+        && f.status.is_none()
+        && (f.source.is_empty() || f.source.eq_ignore_ascii_case("ALL"))
+        && is_ticket_confirmed_or_done_for_ho(
+            &t.status,
+            t.updated_by.as_deref(),
+            lj,
+            latest_pull_jam,
+        )
+    {
+        return false;
+    }
     if !matches_multi_str_ci(&t.tipe, f.tipe.as_deref()) {
         return false;
     }
@@ -2702,7 +2721,6 @@ fn filter_ticket_common(
     if !matches_sla(t, f.sla.as_deref()) {
         return false;
     }
-    let lj = t.last_jam.as_deref().unwrap_or(&t.jam);
     let eff_status = effective_ho_status(&t.status, t.updated_by.as_deref(), lj, latest_pull_jam);
     if !matches_multi_str_ci(eff_status, f.status.as_deref()) {
         return false;
@@ -3139,7 +3157,9 @@ pub fn compute_ac_recap(
         }
         entry.total_shipment += 1;
         let lj_done = t.last_jam.as_deref().unwrap_or(&t.jam);
-        if is_ticket_done_for_ho(&t.status, t.updated_by.as_deref(), lj_done, lp) {
+        let is_done_or_confirmed =
+            is_ticket_confirmed_or_done_for_ho(&t.status, t.updated_by.as_deref(), lj_done, lp);
+        if is_done_or_confirmed {
             entry.selesai_shipment += 1;
         } else {
             entry.pending_shipment += 1;
@@ -3149,19 +3169,20 @@ pub fn compute_ac_recap(
         } else if t.tipe == "REG" {
             entry.reg_shipment += 1;
         }
-        if let Some(eff_sla) =
-            effective_sla_label(
+        // SLA Terberat hanya dihitung dari pesanan yang BELUM selesai/belum dikonfirmasi AC atau Anak Toko
+        if !is_done_or_confirmed {
+            if let Some(eff_sla) = effective_sla_label(
                 t.tanggal,
                 &t.shipment,
                 t.ship_date.as_deref(),
                 t.order_type.as_deref(),
                 t.sla.as_deref(),
-            )
-        {
-            if get_sla_priority_score(Some(&eff_sla))
-                > get_sla_priority_score(entry.max_sla.as_deref())
-            {
-                entry.max_sla = Some(eff_sla);
+            ) {
+                if get_sla_priority_score(Some(&eff_sla))
+                    > get_sla_priority_score(entry.max_sla.as_deref())
+                {
+                    entry.max_sla = Some(eff_sla);
+                }
             }
         }
         let fj = t.first_jam.as_deref().unwrap_or(&t.jam);
@@ -3352,7 +3373,9 @@ pub fn compute_store_recap(
 
         entry.total_shipment += 1;
         let lj_done = t.last_jam.as_deref().unwrap_or(&t.jam);
-        if is_ticket_done_for_ho(&t.status, t.updated_by.as_deref(), lj_done, lp) {
+        let is_done_or_confirmed =
+            is_ticket_confirmed_or_done_for_ho(&t.status, t.updated_by.as_deref(), lj_done, lp);
+        if is_done_or_confirmed {
             entry.selesai_shipment += 1;
         } else {
             entry.pending_shipment += 1;
@@ -3362,19 +3385,20 @@ pub fn compute_store_recap(
         } else if t.tipe == "REG" {
             entry.reg_shipment += 1;
         }
-        if let Some(eff_sla) =
-            effective_sla_label(
+        // SLA Terberat hanya dihitung dari pesanan yang BELUM selesai/belum dikonfirmasi AC atau Anak Toko
+        if !is_done_or_confirmed {
+            if let Some(eff_sla) = effective_sla_label(
                 t.tanggal,
                 &t.shipment,
                 t.ship_date.as_deref(),
                 t.order_type.as_deref(),
                 t.sla.as_deref(),
-            )
-        {
-            if get_sla_priority_score(Some(&eff_sla))
-                > get_sla_priority_score(entry.max_sla.as_deref())
-            {
-                entry.max_sla = Some(eff_sla);
+            ) {
+                if get_sla_priority_score(Some(&eff_sla))
+                    > get_sla_priority_score(entry.max_sla.as_deref())
+                {
+                    entry.max_sla = Some(eff_sla);
+                }
             }
         }
         let fj = t.first_jam.as_deref().unwrap_or(&t.jam);

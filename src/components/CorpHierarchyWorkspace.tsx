@@ -617,12 +617,25 @@ function CorpHierarchyAuthenticatedInner({
                                 </span>
                                 <span>{String(item.namaToko ?? "-")}</span>
                               </div>
-                              <p className="mt-0.5 font-mono text-[11px] font-bold text-[#00529B]">
-                                {String(item.shipment ?? "-")}
-                                {item.namaKonsumen
-                                  ? ` • ${String(item.namaKonsumen)}`
-                                  : ""}
-                              </p>
+                              <div className="mt-0.5 flex flex-wrap items-center gap-1.5 font-mono text-[11px] font-bold text-[#00529B]">
+                                <span>
+                                  {String(item.shipment ?? "-")}
+                                  {item.namaKonsumen
+                                    ? ` • ${String(item.namaKonsumen)}`
+                                    : ""}
+                                </span>
+                                {String(item.orderType ?? "")
+                                  .replace(/[\s_-]+/g, "")
+                                  .toUpperCase()
+                                  .includes("TAGI") && (
+                                  <span
+                                    title="Order Type: TAG I"
+                                    className="inline-flex -rotate-1 items-center rounded border border-indigo-900 bg-indigo-600 px-1.5 py-0.25 text-[9px] font-black tracking-wide text-white"
+                                  >
+                                    TAG I
+                                  </span>
+                                )}
+                              </div>
                             </td>
                             <td className="px-3 py-3">
                               <div className="flex flex-wrap items-center gap-1.5">
@@ -1160,9 +1173,20 @@ function CorpHierarchyAuthenticatedInner({
                           </span>{" "}
                           {String(item.namaToko ?? "-")}
                         </p>
-                        <p className="mt-0.5 font-mono text-[11px] font-bold text-slate-600">
-                          {String(item.shipment ?? "-")}
-                        </p>
+                        <div className="mt-0.5 flex flex-wrap items-center gap-1.5 font-mono text-[11px] font-bold text-slate-600">
+                          <span>{String(item.shipment ?? "-")}</span>
+                          {String(item.orderType ?? "")
+                            .replace(/[\s_-]+/g, "")
+                            .toUpperCase()
+                            .includes("TAGI") && (
+                            <span
+                              title="Order Type: TAG I"
+                              className="inline-flex -rotate-1 items-center rounded border border-indigo-900 bg-indigo-600 px-1.5 py-0.25 text-[9px] font-black tracking-wide text-white"
+                            >
+                              TAG I
+                            </span>
+                          )}
+                        </div>
                       </div>
                       {daySla !== null && daySla >= 1 ? (
                         <span className="shrink-0 rounded-md bg-rose-100 px-2 py-0.5 font-mono text-[11px] font-extrabold text-rose-800">

@@ -13,7 +13,8 @@ use crate::{
     gdrive::{GoogleDriveClient, ProofAuthRow},
     models::{
         effective_sla_label, format_day_sla_label, get_sla_priority_score, is_sampai_tujuan,
-        is_ticket_done, normalize_entity_key, normalize_phone, shift_date, today_date_wib, wib_now,
+        is_confirmed_by_field, is_ticket_done, normalize_entity_key, normalize_phone, shift_date,
+        today_date_wib, wib_now,
         SnapshotTicketRow, SubmissionLogRow, WorkflowNodeRow,
     },
     routes::AppState,
@@ -594,13 +595,17 @@ pub fn build_rolling_2day_workbook(
             if !done {
                 b_acc.pending += 1;
             }
-            let eff_sla = effective_sla_label(
-                t.tanggal,
-                &t.shipment,
-                t.ship_date.as_deref(),
-                t.order_type.as_deref(),
-                t.sla.as_deref(),
-            );
+            let eff_sla = if !done && !is_confirmed_by_field(t.updated_by.as_deref()) {
+                effective_sla_label(
+                    t.tanggal,
+                    &t.shipment,
+                    t.ship_date.as_deref(),
+                    t.order_type.as_deref(),
+                    t.sla.as_deref(),
+                )
+            } else {
+                None
+            };
             if get_sla_priority_score(eff_sla.as_deref())
                 > get_sla_priority_score(b_acc.max_sla.as_deref())
             {

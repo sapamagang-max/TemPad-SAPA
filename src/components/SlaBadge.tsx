@@ -37,7 +37,10 @@ export function computeTempadDaySla(
   const refMs = Date.UTC(Number(tMatch[1]), Number(tMatch[2]) - 1, Number(tMatch[3]));
   const ordMs = Date.UTC(Number(oMatch[1]), Number(oMatch[2]) - 1, Number(oMatch[3]));
   const rawDiff = Math.round((refMs - ordMs) / 86_400_000);
-  const isTagi = (orderType ?? "").trim().toUpperCase().includes("TAGI");
+  const isTagi = (orderType ?? "")
+    .replace(/[\s_-]+/g, "")
+    .toUpperCase()
+    .includes("TAGI");
   const adjusted = isTagi ? rawDiff - 3 : rawDiff;
   return adjusted >= 1 ? adjusted : null;
 }
@@ -49,6 +52,7 @@ interface SlaBadgeProps {
   shipment?: string | null;
   shipDate?: string | null;
   orderType?: string | null;
+  muted?: boolean;
 }
 
 export function SlaBadge({
@@ -58,6 +62,7 @@ export function SlaBadge({
   shipment,
   shipDate,
   orderType,
+  muted = false,
 }: SlaBadgeProps) {
   const resolvedDays =
     typeof daySla === "number" && daySla >= 1
@@ -65,6 +70,23 @@ export function SlaBadge({
       : computeTempadDaySla(tanggal, shipment, shipDate, orderType);
 
   const rawLabel = sla?.trim() || "";
+  if (muted) {
+    const orderDate = parseShipmentOrderDate(shipment);
+    const origInfo =
+      resolvedDays !== null && resolvedDays >= 1
+        ? `SLA awal ${resolvedDays} Hari${orderDate ? ` (Order ${orderDate})` : ""}`
+        : rawLabel
+          ? `SLA awal: ${rawLabel}`
+          : "Sudah dikonfirmasi";
+    return (
+      <span
+        title={`Sudah dikonfirmasi — ${origInfo}`}
+        className="inline-flex items-center rounded-full border border-emerald-300 bg-emerald-50 px-2 py-0.5 text-[10.5px] font-bold text-emerald-800 whitespace-nowrap"
+      >
+        ✓ Terkonfirmasi
+      </span>
+    );
+  }
   const isDaySla =
     (resolvedDays !== null && resolvedDays >= 1) ||
     rawLabel.startsWith("⚠️") ||
