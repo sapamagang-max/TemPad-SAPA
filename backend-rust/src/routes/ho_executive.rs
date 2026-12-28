@@ -180,7 +180,7 @@ pub async fn ensure_executive_and_audit_tables(
     .execute(pool)
     .await;
 
-    // 4. Auto-seed akun Petinggi pertama: MANAGEMENT (PIN sementara: 123456)
+    // 4. Auto-seed akun Petinggi pertama: MANAGEMENT (PIN: 241116)
     let exec_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*)::BIGINT FROM public.users_pic WHERE role = 'executive'",
     )
@@ -189,7 +189,7 @@ pub async fn ensure_executive_and_audit_tables(
     .map_err(|e| format!("cek akun executive: {e}"))?;
 
     if exec_count == 0 {
-        let pin_hash = tokio::task::spawn_blocking(|| hash_pin("123456"))
+        let pin_hash = tokio::task::spawn_blocking(|| hash_pin("241116"))
             .await
             .map_err(|e| format!("join hash_pin: {e}"))?
             .map_err(|e| format!("hash_pin MANAGEMENT: {e}"))?;
@@ -208,7 +208,7 @@ pub async fn ensure_executive_and_audit_tables(
 
         if inserted.rows_affected() > 0 {
             tracing::info!(
-                "Akun Petinggi (Executive) awal 'MANAGEMENT' berhasil dibuat (PIN default sementara: 123456)."
+                "Akun Petinggi (Executive) awal 'MANAGEMENT' berhasil dibuat."
             );
             let _ = cache.refresh_users(pool).await;
         }
@@ -341,6 +341,9 @@ pub struct ExecutiveOverviewQuery {
     pub region: Option<String>,
     pub cabang: Option<String>,
     pub tipe: Option<String>,
+    pub am: Option<String>,
+    pub ac: Option<String>,
+    pub pic: Option<String>,
 }
 
 pub async fn get_executive_overview(
@@ -399,6 +402,21 @@ pub async fn get_executive_overview(
         .as_deref()
         .map(|s| s.trim().to_uppercase())
         .filter(|s| s == "DS" || s == "REG");
+    let filter_am = q
+        .am
+        .as_deref()
+        .map(normalize_entity_key)
+        .filter(|s| !s.is_empty() && s != "ALL");
+    let filter_ac = q
+        .ac
+        .as_deref()
+        .map(normalize_entity_key)
+        .filter(|s| !s.is_empty() && s != "ALL");
+    let filter_pic = q
+        .pic
+        .as_deref()
+        .map(|s| s.trim().to_uppercase())
+        .filter(|s| !s.is_empty() && s != "ALL");
 
     let (sessions_rows, wa_logs) = tokio::join!(
         fetch_tempad_sessions_for_date(&state.pool, active_date),
@@ -485,7 +503,25 @@ pub async fn get_executive_overview(
         ds_pending: i64,
         reg_pending: i64,
         day_sla_pending: i64,
+        over12h_pending: i64,
         max_day_sla: i64,
+        stores: HashSet<String>,
+    }
+
+    #[derive(Default)]
+    struct AmTicketAgg {
+        nama_am: String,
+        cabang: String,
+        region: String,
+        phone_am: Option<String>,
+        total: i64,
+        pending: i64,
+        done: i64,
+        ds_pending: i64,
+        reg_pending: i64,
+        day_sla_pending: i64,
+        over12h_pending: i64,
+        acs: HashSet<String>,
         stores: HashSet<String>,
     }
 
@@ -506,6 +542,7 @@ pub async fn get_executive_overview(
     let mut branch_map: BTreeMap<String, BucketAgg> = BTreeMap::new();
     let mut pic_map: BTreeMap<String, PicAgg> = BTreeMap::new();
     let mut ac_map: HashMap<String, AcTicketAgg> = HashMap::new();
+    let mut am_map: HashMap<String, AmTicketAgg> = HashMap::new();
 
     // Dataset grafik lanjutan untuk MANAGEMENT: SLA Risk, Grouping Pareto, Tren per Jam
     let mut sla_bucket_counts: HashMap<&'static str, (i64, i64)> = HashMap::new(); // (total, pending)
@@ -557,6 +594,29 @@ pub async fn get_executive_overview(
         let tipe_upper = t.tipe.trim().to_uppercase();
         if let Some(ref ft) = filter_tipe {
             if &tipe_upper != ft {
+                continue;
+            }
+        }
+        if let Some(ref fam) = filter_am {
+            let row_am = t.nama_am.as_deref().map(normalize_entity_key).unwrap_or_default();
+            if &row_am != fam {
+                continue;
+            }
+        }
+        if let Some(ref fac) = filter_ac {
+            let row_ac = t.nama_ac.as_deref().map(normalize_entity_key).unwrap_or_default();
+            if &row_ac != fac {
+                continue;
+            }
+        }
+        if let Some(ref fpic) = filter_pic {
+            let row_pic = t
+                .pic
+                .as_deref()
+                .map(|s| s.trim().to_uppercase())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "BELUM DIPETAKAN".to_string());
+            if &row_pic != fpic {
                 continue;
             }
         }
@@ -809,6 +869,55 @@ pub async fn get_executive_overview(
                         entry.max_day_sla = ds_val;
                     }
                 }
+                if is_over12 {
+                    entry.over12h_pending += 1;
+                }
+            }
+            if let Some(kt) = t.kode_toko.as_deref().filter(|s| !s.trim().is_empty()) {
+                entry.stores.insert(kt.trim().to_uppercase());
+            }
+        }
+
+        // AM bucket
+        let am_raw = t
+            .nama_am
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(am_name) = am_raw {
+            let am_key = normalize_entity_key(am_name);
+            let entry = am_map.entry(am_key).or_insert_with(|| AmTicketAgg {
+                nama_am: am_name.to_string(),
+                cabang: cab_raw.clone(),
+                region: reg.clone(),
+                phone_am: resolve_phone(
+                    &am_by_cab,
+                    &am_by_unique,
+                    Some(&cab_raw),
+                    Some(am_name),
+                    t.no_am.as_deref(),
+                ),
+                ..Default::default()
+            });
+            entry.total += 1;
+            if done {
+                entry.done += 1;
+            } else {
+                entry.pending += 1;
+                if is_ds {
+                    entry.ds_pending += 1;
+                } else {
+                    entry.reg_pending += 1;
+                }
+                if is_day_sla {
+                    entry.day_sla_pending += 1;
+                }
+                if is_over12 {
+                    entry.over12h_pending += 1;
+                }
+            }
+            if let Some(ac_name) = ac_raw {
+                entry.acs.insert(normalize_entity_key(ac_name));
             }
             if let Some(kt) = t.kode_toko.as_deref().filter(|s| !s.trim().is_empty()) {
                 entry.stores.insert(kt.trim().to_uppercase());
@@ -1224,6 +1333,76 @@ pub async fn get_executive_overview(
         })
         .collect();
 
+    let mut ac_breakdown_vec: Vec<Value> = ac_map
+        .values()
+        .map(|a| {
+            let pct = if a.total > 0 {
+                ((a.done as f64 / a.total as f64) * 1000.0).round() / 10.0
+            } else {
+                0.0
+            };
+            json!({
+                "namaAc": a.nama_ac,
+                "namaAm": a.nama_am,
+                "cabang": a.cabang,
+                "region": a.region,
+                "phone": a.phone_ac,
+                "total": a.total,
+                "pending": a.pending,
+                "done": a.done,
+                "completionPct": pct,
+                "dsPending": a.ds_pending,
+                "regPending": a.reg_pending,
+                "daySlaPending": a.day_sla_pending,
+                "over12hPending": a.over12h_pending,
+                "storeCount": a.stores.len(),
+            })
+        })
+        .collect();
+    ac_breakdown_vec.sort_by(|a, b| {
+        let ta = a.get("total").and_then(|v| v.as_i64()).unwrap_or(0);
+        let tb = b.get("total").and_then(|v| v.as_i64()).unwrap_or(0);
+        let pa = a.get("pending").and_then(|v| v.as_i64()).unwrap_or(0);
+        let pb = b.get("pending").and_then(|v| v.as_i64()).unwrap_or(0);
+        tb.cmp(&ta).then_with(|| pb.cmp(&pa))
+    });
+    ac_breakdown_vec.truncate(120);
+
+    let mut am_breakdown_vec: Vec<Value> = am_map
+        .values()
+        .map(|m| {
+            let pct = if m.total > 0 {
+                ((m.done as f64 / m.total as f64) * 1000.0).round() / 10.0
+            } else {
+                0.0
+            };
+            json!({
+                "namaAm": m.nama_am,
+                "cabang": m.cabang,
+                "region": m.region,
+                "phone": m.phone_am,
+                "total": m.total,
+                "pending": m.pending,
+                "done": m.done,
+                "completionPct": pct,
+                "dsPending": m.ds_pending,
+                "regPending": m.reg_pending,
+                "daySlaPending": m.day_sla_pending,
+                "over12hPending": m.over12h_pending,
+                "acCount": m.acs.len(),
+                "storeCount": m.stores.len(),
+            })
+        })
+        .collect();
+    am_breakdown_vec.sort_by(|a, b| {
+        let ta = a.get("total").and_then(|v| v.as_i64()).unwrap_or(0);
+        let tb = b.get("total").and_then(|v| v.as_i64()).unwrap_or(0);
+        let pa = a.get("pending").and_then(|v| v.as_i64()).unwrap_or(0);
+        let pb = b.get("pending").and_then(|v| v.as_i64()).unwrap_or(0);
+        tb.cmp(&ta).then_with(|| pb.cmp(&pa))
+    });
+    am_breakdown_vec.truncate(120);
+
     Ok(Json(json!({
         "ok": true,
         "tanggal": active_date.format("%Y-%m-%d").to_string(),
@@ -1253,6 +1432,8 @@ pub async fn get_executive_overview(
         },
         "regions": regions_vec,
         "branches": branches_vec,
+        "acBreakdown": ac_breakdown_vec,
+        "amBreakdown": am_breakdown_vec,
         "picPerformance": pic_vec,
         "slaBreakdown": sla_breakdown,
         "groupingPareto": grouping_pareto,
