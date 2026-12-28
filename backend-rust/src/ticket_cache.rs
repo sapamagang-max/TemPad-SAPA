@@ -16,10 +16,11 @@ use crate::{
     cache::{normalize_override_cabang_key, MasterCacheData},
     db::DbPool,
     models::{
-        compute_day_sla, effective_sla_label, format_day_sla_label, get_sla_priority_score,
-        is_sampai_tujuan, is_ticket_done, normalize_entity_key, normalize_jam_sort_key,
-        shift_date, today_date_wib, MonitoringTicketDto, PicRecapItem, SnapshotTicketRow,
-        WorkflowNodeRow, DAY_SLA_FILTER_LABEL, SLA_OPTIONS,
+        compute_day_sla, effective_ho_status, effective_sla_label, format_day_sla_label,
+        get_sla_priority_score, is_sampai_tujuan, is_ticket_done, is_ticket_done_for_ho,
+        normalize_entity_key, normalize_jam_sort_key, shift_date, today_date_wib,
+        MonitoringTicketDto, PicRecapItem, SnapshotTicketRow, WorkflowNodeRow,
+        DAY_SLA_FILTER_LABEL, SLA_OPTIONS,
     },
 };
 
@@ -585,6 +586,46 @@ pub fn classify_special_request(
 /// Mengumpulkan baris tiket dari multi-hari (`days`) tanpa duplikat lintas tanggal.
 /// Jika nomor shipment muncul di beberapa hari (mis. Kemarin dan Hari Ini), HANYA baris dari
 /// tanggal terbaru (`tanggal` paling besar) yang dipertahankan agar tidak pernah double-count.
+/// Hitung jam tarikan terbaru per tipe (DS vs REG) dalam 1 pass O(N).
+/// Memastikan saat PIC baru upload DS jam 15:00 (REG belum diupload), tiket REG jam 13:00
+/// tidak langsung dianggap hilang/selesai sebelum REG 15:00 ikut ditarik.
+pub fn resolve_latest_pull_jams(day: &CachedDay) -> (Option<&str>, Option<&str>, Option<&str>) {
+    let mut best_ds: Option<(String, &str)> = None;
+    let mut best_reg: Option<(String, &str)> = None;
+    for t in &day.tickets {
+        let lj = t.last_jam.as_deref().unwrap_or(&t.jam);
+        let key = normalize_jam_sort_key(lj);
+        if t.tipe.eq_ignore_ascii_case("DS") {
+            if best_ds.as_ref().map(|(bk, _)| key > *bk).unwrap_or(true) {
+                best_ds = Some((key, lj));
+            }
+        } else if t.tipe.eq_ignore_ascii_case("REG") {
+            if best_reg.as_ref().map(|(bk, _)| key > *bk).unwrap_or(true) {
+                best_reg = Some((key, lj));
+            }
+        }
+    }
+    (
+        best_ds.map(|(_, v)| v),
+        best_reg.map(|(_, v)| v),
+        day.latest_pull_jam.as_deref(),
+    )
+}
+
+#[inline]
+pub fn pick_lp_for_tipe<'a>(
+    tipe: &str,
+    lps: (Option<&'a str>, Option<&'a str>, Option<&'a str>),
+) -> Option<&'a str> {
+    if tipe.eq_ignore_ascii_case("DS") {
+        lps.0.or(lps.2)
+    } else if tipe.eq_ignore_ascii_case("REG") {
+        lps.1.or(lps.2)
+    } else {
+        lps.2
+    }
+}
+
 pub fn collect_dedup_multi_day_tickets<'a>(
     days: &'a [Arc<CachedDay>],
 ) -> Vec<(&'a SnapshotTicketRow, Option<&'a str>)> {
@@ -592,8 +633,12 @@ pub fn collect_dedup_multi_day_tickets<'a>(
         return Vec::new();
     }
     if days.len() == 1 {
-        let lp = days[0].latest_pull_jam.as_deref();
-        return days[0].tickets.iter().map(|t| (t, lp)).collect();
+        let lps = resolve_latest_pull_jams(&days[0]);
+        return days[0]
+            .tickets
+            .iter()
+            .map(|t| (t, pick_lp_for_tipe(&t.tipe, lps)))
+            .collect();
     }
 
     let mut sorted_days: Vec<&'a Arc<CachedDay>> = days.iter().collect();
@@ -604,13 +649,13 @@ pub fn collect_dedup_multi_day_tickets<'a>(
     let mut out: Vec<(&'a SnapshotTicketRow, Option<&'a str>)> = Vec::with_capacity(total_est);
 
     for day in sorted_days {
-        let lp = day.latest_pull_jam.as_deref();
+        let lps = resolve_latest_pull_jams(day);
         for t in &day.tickets {
             let key = t.shipment.trim().to_uppercase();
             if !key.is_empty() && !seen.insert(key) {
                 continue;
             }
-            out.push((t, lp));
+            out.push((t, pick_lp_for_tipe(&t.tipe, lps)));
         }
     }
     out
@@ -711,7 +756,12 @@ pub fn compute_special_requests(
                     cabang: t.cabang.clone(),
                     nama_konsumen: t.nama_konsumen.clone(),
                     sla: t.sla.clone(),
-                    day_sla: compute_day_sla(t.tanggal, &t.shipment, t.ship_date.as_deref()),
+                    day_sla: compute_day_sla(
+                        t.tanggal,
+                        &t.shipment,
+                        t.ship_date.as_deref(),
+                        t.order_type.as_deref(),
+                    ),
                     nama_ac: t.nama_ac.clone(),
                     no_ac: t.no_ac.clone(),
                     nama_am: t.nama_am.clone(),
@@ -908,7 +958,12 @@ pub fn compute_toko_pending_reports(
                     nama_konsumen: t.nama_konsumen.clone(),
                     status_order_pusat: t.status_order_pusat.clone(),
                     sla: t.sla.clone(),
-                    day_sla: compute_day_sla(t.tanggal, &t.shipment, t.ship_date.as_deref()),
+                    day_sla: compute_day_sla(
+                        t.tanggal,
+                        &t.shipment,
+                        t.ship_date.as_deref(),
+                        t.order_type.as_deref(),
+                    ),
                     nama_ac: t.nama_ac.clone(),
                     no_ac: t.no_ac.clone(),
                     nama_am: t.nama_am.clone(),
@@ -1026,8 +1081,19 @@ fn matches_sla(t: &SnapshotTicketRow, sla_filter: Option<&str>) -> bool {
     let Some(parts) = split_multi_values(sla_filter) else {
         return true;
     };
-    let day_sla = compute_day_sla(t.tanggal, &t.shipment, t.ship_date.as_deref());
-    let eff_sla = effective_sla_label(t.tanggal, &t.shipment, t.ship_date.as_deref(), t.sla.as_deref());
+    let day_sla = compute_day_sla(
+        t.tanggal,
+        &t.shipment,
+        t.ship_date.as_deref(),
+        t.order_type.as_deref(),
+    );
+    let eff_sla = effective_sla_label(
+        t.tanggal,
+        &t.shipment,
+        t.ship_date.as_deref(),
+        t.order_type.as_deref(),
+        t.sla.as_deref(),
+    );
     parts.iter().any(|pf| {
         let p = pf.trim();
         let p_low = p.to_lowercase();
@@ -1168,15 +1234,6 @@ pub struct TempadActivityInput {
     pub updated_by: Option<String>,
     pub updated_at: DateTime<Utc>,
 }
-
-/// Batas 1 query penuh data harian. Harus longgar: DB yang jauh/sibuk butuh > 12 detik.
-const DAY_LOAD_TIMEOUT: Duration = Duration::from_secs(60);
-/// Pagar terakhir refresh latar belakang agar koneksi macet tidak mengunci tanggal selamanya.
-const DAY_REFRESH_HARD_TIMEOUT: Duration = Duration::from_secs(150);
-/// Lama request HTTP menunggu sebelum menyerah (frontend membatalkan di 15 detik).
-const DAY_WAIT_UNCACHED: Duration = Duration::from_secs(13);
-const DAY_WAIT_CACHED: Duration = Duration::from_secs(8);
-const DAY_STILL_LOADING: &str = "Data masih dimuat karena server sibuk. Coba lagi sebentar.";
 
 fn is_transient_db_error(err: &str) -> bool {
     let lower = err.to_lowercase();
@@ -1540,7 +1597,7 @@ impl TicketDayCache {
                         let lock = cache_bg.lock_for_date(tanggal).await;
                         if let Ok(_guard) = lock.try_lock() {
                             let _ = tokio::time::timeout(
-                                DAY_REFRESH_HARD_TIMEOUT,
+                                Duration::from_secs(10),
                                 cache_bg.sync_single_day_delta_locked(&pool_bg, tanggal, false),
                             )
                             .await;
@@ -1551,50 +1608,10 @@ impl TicketDayCache {
             }
         }
 
-        // Singleflight per tanggal: gabungkan semua request paralel pada tanggal yang sama.
-        // Query dijalankan di task terpisah yang memegang lock, sehingga tetap selesai dan mengisi
-        // RAM walaupun request pemanggil sudah menyerah atau ditutup oleh browser.
-        let stale = self.inner.read().await.days.get(&tanggal).cloned();
-        let wait = if stale.is_some() {
-            DAY_WAIT_CACHED
-        } else {
-            DAY_WAIT_UNCACHED
-        };
-        let this = self.clone();
-        let pool = pool.clone();
+        // Singleflight per tanggal: gabungkan semua request paralel pada tanggal yang sama
         let lock = self.lock_for_date(tanggal).await;
+        let _guard = lock.lock().await;
 
-        let pending = async move {
-            let guard = lock.lock_owned().await;
-            let task = tokio::spawn(async move {
-                let _guard = guard;
-                tokio::time::timeout(
-                    DAY_REFRESH_HARD_TIMEOUT,
-                    this.refresh_day_locked(&pool, tanggal, force_refresh, ttl, is_historical),
-                )
-                .await
-                .unwrap_or_else(|_| Err("Timeout memuat data tiket".to_string()))
-            });
-            task.await
-                .unwrap_or_else(|e| Err(format!("Gagal memuat data tiket: {e}")))
-        };
-
-        match tokio::time::timeout(wait, pending).await {
-            Ok(result) => result,
-            Err(_) => stale.ok_or_else(|| DAY_STILL_LOADING.to_string()),
-        }
-    }
-
-    /// HARUS dipanggil saat memegang per-date singleflight lock.
-    async fn refresh_day_locked(
-        &self,
-        pool: &DbPool,
-        tanggal: NaiveDate,
-        force_refresh: bool,
-        ttl: Duration,
-        is_historical: bool,
-    ) -> Result<Arc<CachedDay>, String> {
-        let today = today_date_wib();
         let cached_opt = {
             let g = self.inner.read().await;
             g.days.get(&tanggal).cloned()
@@ -1662,17 +1679,14 @@ impl TicketDayCache {
 
         for attempt in 1..=2 {
             let attempt_res = match tokio::time::timeout(
-                DAY_LOAD_TIMEOUT,
+                Duration::from_secs(8),
                 fetch_day_rows(pool, tanggal),
             )
             .await
             {
                 Ok(Ok(rows)) => Ok(rows),
                 Ok(Err(e)) => Err(e),
-                Err(_) => Err(format!(
-                    "query data harian timed out setelah {}s",
-                    DAY_LOAD_TIMEOUT.as_secs()
-                )),
+                Err(_) => Err("pool timed out while waiting for an open connection".to_string()),
             };
 
             match attempt_res {
@@ -1773,16 +1787,21 @@ impl TicketDayCache {
         force_refresh: bool,
     ) -> Result<Vec<Arc<CachedDay>>, String> {
         let mut out = Vec::with_capacity(dates.len());
+        let mut first_err: Option<String> = None;
         for &d in dates {
             match self.get_day(pool, d, force_refresh).await {
                 Ok(day) => out.push(day),
                 Err(err) => {
                     tracing::warn!(tanggal = %d, error = %err, "Gagal memuat 1 tanggal di get_days_resilient");
-                    // Tanggal utama gagal: laporkan error, jangan diam-diam tampilkan data kemarin saja.
-                    if dates.first() == Some(&d) {
-                        return Err(err);
+                    if first_err.is_none() {
+                        first_err = Some(err);
                     }
                 }
+            }
+        }
+        if out.is_empty() {
+            if let Some(err) = first_err {
+                return Err(err);
             }
         }
         Ok(out)
@@ -1905,7 +1924,7 @@ impl TicketDayCache {
         let cached_count = day.tickets.len() as i64;
 
         // 1. Smart Header Check (~40 byte, 1 baris SQL) dengan timeout ketat 6 detik!
-        match tokio::time::timeout(Duration::from_secs(20), fetch_day_header(pool, target_date)).await {
+        match tokio::time::timeout(Duration::from_secs(6), fetch_day_header(pool, target_date)).await {
             Ok(Ok(hdr)) => {
                 let structure_same = hdr.row_count == cached_count
                     && hdr.max_id == day.max_id
@@ -1975,8 +1994,8 @@ impl TicketDayCache {
                 return Ok(());
             }
             Err(_) => {
-                tracing::warn!(tanggal = %target_date, "Timeout 20s pada Smart Header Check; pertahankan data RAM");
-                return Err("Timeout 20s saat memeriksa pembaruan data".to_string());
+                tracing::warn!(tanggal = %target_date, "Timeout 6s pada Smart Header Check; pertahankan data RAM");
+                return Err("Timeout 6s saat memeriksa pembaruan data".to_string());
             }
         }
     }
@@ -2496,8 +2515,15 @@ pub fn compute_bento(day: &CachedDay, normalized_pic: &str) -> BentoComputation 
     let mut branch_stores: HashMap<String, (HashSet<String>, HashSet<String>, HashSet<String>)> =
         HashMap::new();
 
+    let lps = resolve_latest_pull_jams(day);
     for t in &day.tickets {
-        let done = is_ticket_done(&t.status);
+        let lj = t.last_jam.as_deref().unwrap_or(&t.jam);
+        let done = is_ticket_done_for_ho(
+            &t.status,
+            t.updated_by.as_deref(),
+            lj,
+            pick_lp_for_tipe(&t.tipe, lps),
+        );
         nat_total += 1;
         if !done {
             nat_pending += 1;
@@ -2530,7 +2556,14 @@ pub fn compute_bento(day: &CachedDay, normalized_pic: &str) -> BentoComputation 
                 my_done += 1;
             } else {
                 my_pending += 1;
-                if compute_day_sla(t.tanggal, &t.shipment, t.ship_date.as_deref()).is_some() {
+                if compute_day_sla(
+                    t.tanggal,
+                    &t.shipment,
+                    t.ship_date.as_deref(),
+                    t.order_type.as_deref(),
+                )
+                .is_some()
+                {
                     day_sla_pending += 1;
                 } else if let Some(ref s) = t.sla {
                     let s_trim = s.trim();
@@ -2588,6 +2621,7 @@ pub fn compute_branch_store_stats(day: &CachedDay) -> Vec<BranchStoreStat> {
         pending_tiket: i64,
     }
 
+    let lps = resolve_latest_pull_jams(day);
     let mut map: BTreeMap<String, Acc> = BTreeMap::new();
     for t in &day.tickets {
         let Some(cab) = t.cabang.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
@@ -2601,7 +2635,13 @@ pub fn compute_branch_store_stats(day: &CachedDay) -> Vec<BranchStoreStat> {
             pending_tiket: 0,
         });
         entry.total_tiket += 1;
-        if !is_ticket_done(&t.status) {
+        let lj = t.last_jam.as_deref().unwrap_or(&t.jam);
+        if !is_ticket_done_for_ho(
+            &t.status,
+            t.updated_by.as_deref(),
+            lj,
+            pick_lp_for_tipe(&t.tipe, lps),
+        ) {
             entry.pending_tiket += 1;
         }
         if let Some(kt) = t.kode_toko.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -2645,7 +2685,11 @@ fn matches_multi_str_ci(val: &str, filter_raw: Option<&str>) -> bool {
     parts.iter().any(|p| v.eq_ignore_ascii_case(p))
 }
 
-fn filter_ticket_common(t: &SnapshotTicketRow, f: &TicketFilter) -> bool {
+fn filter_ticket_common(
+    t: &SnapshotTicketRow,
+    latest_pull_jam: Option<&str>,
+    f: &TicketFilter,
+) -> bool {
     if f.hide_sampai_tujuan && is_sampai_tujuan(t.status_order_pusat.as_deref()) {
         return false;
     }
@@ -2658,7 +2702,9 @@ fn filter_ticket_common(t: &SnapshotTicketRow, f: &TicketFilter) -> bool {
     if !matches_sla(t, f.sla.as_deref()) {
         return false;
     }
-    if !matches_multi_str_ci(&t.status, f.status.as_deref()) {
+    let lj = t.last_jam.as_deref().unwrap_or(&t.jam);
+    let eff_status = effective_ho_status(&t.status, t.updated_by.as_deref(), lj, latest_pull_jam);
+    if !matches_multi_str_ci(eff_status, f.status.as_deref()) {
         return false;
     }
     if !matches_pic(t, f.pic.as_deref()) {
@@ -2751,11 +2797,14 @@ pub fn compute_monitoring_facets(days: &[Arc<CachedDay>], f: &TicketFilter) -> M
     let mut total_unfiltered_rows: i64 = 0;
     let mut total_filtered_rows: i64 = 0;
 
-    for (t, _) in collect_dedup_multi_day_tickets(days) {
+    for (t, lp) in collect_dedup_multi_day_tickets(days) {
         if f.hide_sampai_tujuan && is_sampai_tujuan(t.status_order_pusat.as_deref()) {
             continue;
         }
         total_unfiltered_rows += 1;
+
+            let lj = t.last_jam.as_deref().unwrap_or(&t.jam);
+            let eff_status = effective_ho_status(&t.status, t.updated_by.as_deref(), lj, lp);
 
             let mut failed: u16 = 0;
             if !matches_multi_str_ci(&t.tipe, f.tipe.as_deref()) {
@@ -2767,7 +2816,7 @@ pub fn compute_monitoring_facets(days: &[Arc<CachedDay>], f: &TicketFilter) -> M
             if !matches_sla(t, f.sla.as_deref()) {
                 failed |= BIT_SLA;
             }
-            if !matches_multi_str_ci(&t.status, f.status.as_deref()) {
+            if !matches_multi_str_ci(eff_status, f.status.as_deref()) {
                 failed |= BIT_STATUS;
             }
             if !matches_pic(t, f.pic.as_deref()) {
@@ -2845,11 +2894,18 @@ pub fn compute_monitoring_facets(days: &[Arc<CachedDay>], f: &TicketFilter) -> M
                     *sp_map.entry(sp.to_string()).or_insert(0) += 1;
                 }
             }
-            if (failed & !BIT_STATUS) == 0 && !t.status.trim().is_empty() {
-                *status_map.entry(t.status.trim().to_string()).or_insert(0) += 1;
+            if (failed & !BIT_STATUS) == 0 && !eff_status.trim().is_empty() {
+                *status_map.entry(eff_status.trim().to_string()).or_insert(0) += 1;
             }
             if (failed & !BIT_SLA) == 0 {
-                if compute_day_sla(t.tanggal, &t.shipment, t.ship_date.as_deref()).is_some() {
+                if compute_day_sla(
+                    t.tanggal,
+                    &t.shipment,
+                    t.ship_date.as_deref(),
+                    t.order_type.as_deref(),
+                )
+                .is_some()
+                {
                     *sla_map.entry(DAY_SLA_FILTER_LABEL.to_string()).or_insert(0) += 1;
                 } else if let Some(sl) = t.sla.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     *sla_map.entry(sl.to_string()).or_insert(0) += 1;
@@ -2951,7 +3007,7 @@ pub fn compute_multi_day_pic_recap(
     hide_sampai: bool,
 ) -> Vec<PicRecapItem> {
     let mut map: HashMap<String, (i64, i64, i64)> = HashMap::new();
-    for (t, _) in collect_dedup_multi_day_tickets(days) {
+    for (t, lp) in collect_dedup_multi_day_tickets(days) {
         if hide_sampai && is_sampai_tujuan(t.status_order_pusat.as_deref()) {
             continue;
         }
@@ -2970,7 +3026,8 @@ pub fn compute_multi_day_pic_recap(
             .to_string();
         let entry = map.entry(pic_key).or_insert((0, 0, 0));
         entry.0 += 1;
-        if is_ticket_done(&t.status) {
+        let lj = t.last_jam.as_deref().unwrap_or(&t.jam);
+        if is_ticket_done_for_ho(&t.status, t.updated_by.as_deref(), lj, lp) {
             entry.2 += 1;
         } else {
             entry.1 += 1;
@@ -3018,11 +3075,13 @@ pub fn compute_ac_recap(
         last_jam: Option<String>,
     }
 
+    let lps = resolve_latest_pull_jams(day);
     let needle = f.search.as_deref().map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
     let mut map: HashMap<(String, String), Acc> = HashMap::new();
 
     for t in &day.tickets {
-        if !filter_ticket_common(t, f) {
+        let lp = pick_lp_for_tipe(&t.tipe, lps);
+        if !filter_ticket_common(t, lp, f) {
             continue;
         }
         if let Some(ref q) = needle {
@@ -3079,7 +3138,8 @@ pub fn compute_ac_recap(
             entry.stores.insert(kt.to_string());
         }
         entry.total_shipment += 1;
-        if is_ticket_done(&t.status) {
+        let lj_done = t.last_jam.as_deref().unwrap_or(&t.jam);
+        if is_ticket_done_for_ho(&t.status, t.updated_by.as_deref(), lj_done, lp) {
             entry.selesai_shipment += 1;
         } else {
             entry.pending_shipment += 1;
@@ -3090,7 +3150,13 @@ pub fn compute_ac_recap(
             entry.reg_shipment += 1;
         }
         if let Some(eff_sla) =
-            effective_sla_label(t.tanggal, &t.shipment, t.ship_date.as_deref(), t.sla.as_deref())
+            effective_sla_label(
+                t.tanggal,
+                &t.shipment,
+                t.ship_date.as_deref(),
+                t.order_type.as_deref(),
+                t.sla.as_deref(),
+            )
         {
             if get_sla_priority_score(Some(&eff_sla))
                 > get_sla_priority_score(entry.max_sla.as_deref())
@@ -3137,12 +3203,46 @@ pub fn compute_ac_recap(
         })
         .collect();
 
-    rows.sort_by(|a, b| {
-        b.pending_shipment
-            .cmp(&a.pending_shipment)
-            .then_with(|| b.total_shipment.cmp(&a.total_shipment))
-            .then_with(|| a.nama_ac.cmp(&b.nama_ac))
-    });
+    let sort_by = f.sort_by.as_deref().map(str::trim).unwrap_or("");
+    let desc = f
+        .sort_dir
+        .as_deref()
+        .map(|s| s.trim().eq_ignore_ascii_case("desc"))
+        .unwrap_or(true);
+
+    if sort_by.is_empty() {
+        rows.sort_by(|a, b| {
+            b.pending_shipment
+                .cmp(&a.pending_shipment)
+                .then_with(|| {
+                    get_sla_priority_score(b.max_sla.as_deref())
+                        .cmp(&get_sla_priority_score(a.max_sla.as_deref()))
+                })
+                .then_with(|| b.total_shipment.cmp(&a.total_shipment))
+                .then_with(|| a.nama_ac.cmp(&b.nama_ac))
+        });
+    } else {
+        rows.sort_by(|a, b| {
+            let ord = match sort_by {
+                "max_sla" | "sla" | "day_sla" => get_sla_priority_score(a.max_sla.as_deref())
+                    .cmp(&get_sla_priority_score(b.max_sla.as_deref())),
+                "pending_shipment" | "pending" => a.pending_shipment.cmp(&b.pending_shipment),
+                "selesai_shipment" | "selesai" => a.selesai_shipment.cmp(&b.selesai_shipment),
+                "total_shipment" | "total" => a.total_shipment.cmp(&b.total_shipment),
+                "total_toko" | "toko" => a.total_toko.cmp(&b.total_toko),
+                "ds_shipment" => a.ds_shipment.cmp(&b.ds_shipment),
+                "reg_shipment" => a.reg_shipment.cmp(&b.reg_shipment),
+                "cabang" => a.cabang.to_lowercase().cmp(&b.cabang.to_lowercase()),
+                "pic" => a.pic.to_lowercase().cmp(&b.pic.to_lowercase()),
+                "nama_ac" => a.nama_ac.to_lowercase().cmp(&b.nama_ac.to_lowercase()),
+                _ => a.pending_shipment.cmp(&b.pending_shipment),
+            };
+            let directed = if desc { ord.reverse() } else { ord };
+            directed
+                .then_with(|| b.pending_shipment.cmp(&a.pending_shipment))
+                .then_with(|| a.nama_ac.cmp(&b.nama_ac))
+        });
+    }
 
     let total = rows.len() as i64;
     let start = ((page - 1).max(0) * page_size) as usize;
@@ -3175,11 +3275,13 @@ pub fn compute_store_recap(
         last_jam: Option<String>,
     }
 
+    let lps = resolve_latest_pull_jams(day);
     let needle = f.search.as_deref().map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
     let mut map: HashMap<(String, String), Acc> = HashMap::new();
 
     for t in &day.tickets {
-        if !filter_ticket_common(t, f) {
+        let lp = pick_lp_for_tipe(&t.tipe, lps);
+        if !filter_ticket_common(t, lp, f) {
             continue;
         }
         if let Some(ref q) = needle {
@@ -3249,7 +3351,8 @@ pub fn compute_store_recap(
         }
 
         entry.total_shipment += 1;
-        if is_ticket_done(&t.status) {
+        let lj_done = t.last_jam.as_deref().unwrap_or(&t.jam);
+        if is_ticket_done_for_ho(&t.status, t.updated_by.as_deref(), lj_done, lp) {
             entry.selesai_shipment += 1;
         } else {
             entry.pending_shipment += 1;
@@ -3260,7 +3363,13 @@ pub fn compute_store_recap(
             entry.reg_shipment += 1;
         }
         if let Some(eff_sla) =
-            effective_sla_label(t.tanggal, &t.shipment, t.ship_date.as_deref(), t.sla.as_deref())
+            effective_sla_label(
+                t.tanggal,
+                &t.shipment,
+                t.ship_date.as_deref(),
+                t.order_type.as_deref(),
+                t.sla.as_deref(),
+            )
         {
             if get_sla_priority_score(Some(&eff_sla))
                 > get_sla_priority_score(entry.max_sla.as_deref())
@@ -3348,7 +3457,7 @@ pub fn compute_multi_day_tickets_page(
 
     let mut matched: Vec<(&SnapshotTicketRow, Option<&str>)> = Vec::new();
     for (t, lp) in collect_dedup_multi_day_tickets(days) {
-        if !filter_ticket_common(t, f) {
+        if !filter_ticket_common(t, lp, f) {
             continue;
         }
         if !matches_source(t, &f.source) {
@@ -3378,7 +3487,7 @@ pub fn compute_multi_day_tickets_page(
                 .then_with(|| a.id.cmp(&b.id))
         });
     } else {
-        matched.sort_by(|(a, _), (b, _)| {
+        matched.sort_by(|(a, a_lp), (b, b_lp)| {
             let ord = match sort_by {
                 "tanggal" => a.tanggal.cmp(&b.tanggal),
                 "kode_toko" => cmp_opt_str_ci(a.kode_toko.as_deref(), b.kode_toko.as_deref()),
@@ -3399,12 +3508,14 @@ pub fn compute_multi_day_tickets_page(
                         a.tanggal,
                         &a.shipment,
                         a.ship_date.as_deref(),
+                        a.order_type.as_deref(),
                         a.sla.as_deref(),
                     );
                     let b_eff = effective_sla_label(
                         b.tanggal,
                         &b.shipment,
                         b.ship_date.as_deref(),
+                        b.order_type.as_deref(),
                         b.sla.as_deref(),
                     );
                     get_sla_priority_score(a_eff.as_deref())
@@ -3413,7 +3524,21 @@ pub fn compute_multi_day_tickets_page(
                 "nama_ac" => cmp_opt_str_ci(a.nama_ac.as_deref(), b.nama_ac.as_deref()),
                 "nama_am" => cmp_opt_str_ci(a.nama_am.as_deref(), b.nama_am.as_deref()),
                 "pic" => cmp_opt_str_ci(a.pic.as_deref(), b.pic.as_deref()),
-                "status" => a.status.to_lowercase().cmp(&b.status.to_lowercase()),
+                "status" => {
+                    let a_st = effective_ho_status(
+                        &a.status,
+                        a.updated_by.as_deref(),
+                        a.last_jam.as_deref().unwrap_or(&a.jam),
+                        *a_lp,
+                    );
+                    let b_st = effective_ho_status(
+                        &b.status,
+                        b.updated_by.as_deref(),
+                        b.last_jam.as_deref().unwrap_or(&b.jam),
+                        *b_lp,
+                    );
+                    a_st.to_lowercase().cmp(&b_st.to_lowercase())
+                }
                 "grouping" => cmp_opt_str_ci(a.grouping.as_deref(), b.grouping.as_deref()),
                 "kendala" => cmp_opt_str_ci(a.kendala.as_deref(), b.kendala.as_deref()),
                 "status_order_pusat" => cmp_opt_str_ci(
@@ -3498,11 +3623,13 @@ pub fn compute_group_detail(
     nama_ac: &str,
     kode_toko: &str,
 ) -> (Vec<StoreGroupDetail>, usize, bool) {
+    let lps = resolve_latest_pull_jams(day);
     let mut matched: Vec<&SnapshotTicketRow> = day
         .tickets
         .iter()
         .filter(|t| {
-            if !filter_ticket_common(t, f) {
+            let lp = pick_lp_for_tipe(&t.tipe, lps);
+            if !filter_ticket_common(t, lp, f) {
                 return false;
             }
             if !cabang.is_empty() {
@@ -3553,11 +3680,11 @@ pub fn compute_group_detail(
         matched.truncate(400);
     }
 
-    let lp = day.latest_pull_jam.as_deref();
     let total_tickets = matched.len();
     let mut grouped_stores: HashMap<String, StoreGroupDetail> = HashMap::new();
 
     for r in matched {
+        let lp = pick_lp_for_tipe(&r.tipe, lps);
         let t = MonitoringTicketDto::from_snapshot(r.clone(), lp);
         let code = t
             .kode_toko

@@ -132,15 +132,33 @@ pub fn resolve_order_date(shipment: &str, ship_date: Option<&str>) -> Option<Nai
 /// Menghitung selisih hari (`Day SLA`) antara tanggal tarikan tiket dan tanggal order pada nomor shipment.
 /// - Mengembalikan `Some(days)` jika berbeda tanggal (`days >= 1`), termasuk order kemarin malam yg ditarik pagi ini.
 /// - Mengembalikan `None` jika tanggal sama (`days <= 0`) atau tidak dapat diurai.
+/// Cek apakah `order_type` termasuk kategori TAGI (memiliki masa tenggang 3 hari sebelum masuk Day SLA).
+#[inline]
+pub fn is_tagi_order_type(order_type: Option<&str>) -> bool {
+    order_type
+        .map(|s| s.trim().to_ascii_uppercase().contains("TAGI"))
+        .unwrap_or(false)
+}
+
+/// Menghitung selisih hari (`Day SLA`) antara tanggal tarikan tiket (`tanggal`) dan tanggal order.
+/// - Order reguler: berbeda tanggal (walau kemarin malam & ditarik pagi ini) -> `>= 1` Hari.
+/// - Order `order_type` TAGI: dikurangi 3 hari (masa tenggang 3 hari). Misal 10 hari -> `7 Hari`,
+///   dan jika <= 3 hari -> `None` (belum masuk Day SLA).
 pub fn compute_day_sla(
     tanggal: NaiveDate,
     shipment: &str,
     ship_date: Option<&str>,
+    order_type: Option<&str>,
 ) -> Option<i64> {
     let order_date = resolve_order_date(shipment, ship_date)?;
-    let diff = (tanggal - order_date).num_days();
-    if diff >= 1 {
-        Some(diff)
+    let raw_diff = (tanggal - order_date).num_days();
+    let adjusted = if is_tagi_order_type(order_type) {
+        raw_diff - 3
+    } else {
+        raw_diff
+    };
+    if adjusted >= 1 {
+        Some(adjusted)
     } else {
         None
     }
@@ -150,14 +168,15 @@ pub fn format_day_sla_label(days: i64) -> String {
     format!("⚠️ {days} Hari")
 }
 
-/// Menghasilkan label SLA efektif: jika `day_sla >= 1`, tampilkan `⚠️ X Hari`; jika hari sama, tampilkan SLA jam asli.
+/// Menghasilkan label SLA efektif: jika `day_sla >= 1`, tampilkan `⚠️ X Hari`; jika hari sama (atau TAGI <= 3 hari), tampilkan SLA jam asli.
 pub fn effective_sla_label(
     tanggal: NaiveDate,
     shipment: &str,
     ship_date: Option<&str>,
+    order_type: Option<&str>,
     sla: Option<&str>,
 ) -> Option<String> {
-    if let Some(days) = compute_day_sla(tanggal, shipment, ship_date) {
+    if let Some(days) = compute_day_sla(tanggal, shipment, ship_date, order_type) {
         return Some(format_day_sla_label(days));
     }
     sla.map(str::trim)
@@ -221,6 +240,56 @@ pub fn is_ticket_done(status: &str) -> bool {
             | "pod ditolak"
             | "status pesanan sudah selesai"
     )
+}
+
+/// Cek apakah tiket yang belum pernah dikonfirmasi manual (`status` masih "Belum"/kosong
+/// DAN `updated_by` masih kosong) sudah hilang di tarikan jam terbaru untuk tipenya.
+/// Di sisi HO/PIC, pesanan seperti ini otomatis dianggap "Sudah Dikirim" agar status selesai lebih fleksibel.
+/// Begitu AC/Toko atau PIC/Anak Magang mengubah statusnya (`updated_by` terisi atau status != "Belum"),
+/// status manual tersebut selalu menang.
+pub fn is_auto_resolved_missing_in_latest_pull(
+    status: &str,
+    updated_by: Option<&str>,
+    last_jam: &str,
+    latest_pull_jam: Option<&str>,
+) -> bool {
+    let Some(lp) = latest_pull_jam.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let st = status.trim().to_lowercase();
+    let is_untouched = st.is_empty() || st == "belum";
+    let has_manual_update = updated_by.map(|u| !u.trim().is_empty()).unwrap_or(false);
+    if !is_untouched || has_manual_update {
+        return false;
+    }
+    normalize_jam_sort_key(last_jam) < normalize_jam_sort_key(lp)
+}
+
+pub fn effective_ho_status<'a>(
+    status: &'a str,
+    updated_by: Option<&str>,
+    last_jam: &str,
+    latest_pull_jam: Option<&str>,
+) -> &'a str {
+    if is_auto_resolved_missing_in_latest_pull(status, updated_by, last_jam, latest_pull_jam) {
+        "Sudah Dikirim"
+    } else {
+        status
+    }
+}
+
+pub fn is_ticket_done_for_ho(
+    status: &str,
+    updated_by: Option<&str>,
+    last_jam: &str,
+    latest_pull_jam: Option<&str>,
+) -> bool {
+    is_ticket_done(effective_ho_status(
+        status,
+        updated_by,
+        last_jam,
+        latest_pull_jam,
+    ))
 }
 
 pub fn is_sampai_tujuan(status_pusat: Option<&str>) -> bool {
@@ -505,6 +574,8 @@ pub struct MonitoringTicketDto {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub is_in_latest_pull: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_resolved_missing_pull: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub no_toko: Option<String>,
 }
 
@@ -527,12 +598,25 @@ impl MonitoringTicketDto {
         let is_in_latest = latest_pull_jam
             .map(|lp| normalize_jam_sort_key(&last_jam) == normalize_jam_sort_key(lp))
             .unwrap_or(true);
+        let auto_resolved = is_auto_resolved_missing_in_latest_pull(
+            &row.status,
+            row.updated_by.as_deref(),
+            &last_jam,
+            latest_pull_jam,
+        );
+        let effective_status = if auto_resolved {
+            "Sudah Dikirim".to_string()
+        } else {
+            row.status
+        };
 
         let order_date_val = resolve_order_date(&row.shipment, row.ship_date.as_deref());
-        let day_sla_val = order_date_val.and_then(|od| {
-            let diff = (row.tanggal - od).num_days();
-            if diff >= 1 { Some(diff) } else { None }
-        });
+        let day_sla_val = compute_day_sla(
+            row.tanggal,
+            &row.shipment,
+            row.ship_date.as_deref(),
+            row.order_type.as_deref(),
+        );
 
         Self {
             id: row.id,
@@ -560,7 +644,7 @@ impl MonitoringTicketDto {
             pod_ac: row.pod_ac,
             apv_am: row.apv_am,
             pic: row.pic,
-            status: row.status,
+            status: effective_status,
             kondisi_motor: row.kondisi_motor,
             jumlah_personil: row.jumlah_personil,
             nama_pejabat: row.nama_pejabat,
@@ -579,6 +663,7 @@ impl MonitoringTicketDto {
             jam_history: Some(history),
             latest_pull_jam: latest_pull_jam.map(|s| s.to_string()),
             is_in_latest_pull: Some(is_in_latest),
+            auto_resolved_missing_pull: if auto_resolved { Some(true) } else { None },
             no_toko: None,
         }
     }
@@ -649,16 +734,20 @@ mod tests {
             parse_order_date_from_shipment("S-261215-AGGTSXF"),
             NaiveDate::from_ymd_opt(2026, 12, 15)
         );
-        assert_eq!(compute_day_sla(today, "S-261215-AGGTSXF", None), Some(6));
-        assert_eq!(compute_day_sla(today, "S-261220-XYZ1234", None), Some(1));
-        assert_eq!(compute_day_sla(today, "S-261221-TODAY01", None), None);
-        assert_eq!(compute_day_sla(today, "S-261117-OLD34DY", None), Some(34));
+        assert_eq!(compute_day_sla(today, "S-261215-AGGTSXF", None, None), Some(6));
+        assert_eq!(compute_day_sla(today, "S-261220-XYZ1234", None, None), Some(1));
+        assert_eq!(compute_day_sla(today, "S-261221-TODAY01", None, None), None);
+        assert_eq!(compute_day_sla(today, "S-261117-OLD34DY", None, None), Some(34));
+        // TAGI: pengurangan 3 hari SLA (10 hari -> 7 hari, <= 3 hari -> None)
+        let dec28 = NaiveDate::from_ymd_opt(2026, 12, 28).unwrap();
+        assert_eq!(compute_day_sla(dec28, "S-261218-AGYTPFR", None, Some("TAGI")), Some(7));
+        assert_eq!(compute_day_sla(dec28, "S-261225-TAGI003", None, Some("TAGI")), None);
         assert_eq!(
-            effective_sla_label(today, "S-261215-AGGTSXF", None, Some("7. > 12 Jam")).as_deref(),
+            effective_sla_label(today, "S-261215-AGGTSXF", None, None, Some("7. > 12 Jam")).as_deref(),
             Some("⚠️ 6 Hari")
         );
         assert_eq!(
-            effective_sla_label(today, "S-261221-TODAY01", None, Some("7. > 12 Jam")).as_deref(),
+            effective_sla_label(today, "S-261221-TODAY01", None, None, Some("7. > 12 Jam")).as_deref(),
             Some("7. > 12 Jam")
         );
         assert!(get_sla_priority_score(Some("⚠️ 34 Hari")) > get_sla_priority_score(Some("⚠️ 24 Hari")));

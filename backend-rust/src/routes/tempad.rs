@@ -103,7 +103,12 @@ impl TempadTicketDto {
             ship_date: r.ship_date.clone(),
             ship_hour: r.ship_hour.clone(),
             sla: r.sla.clone(),
-            day_sla: compute_day_sla(r.tanggal, &r.shipment, r.ship_date.as_deref()),
+            day_sla: compute_day_sla(
+                r.tanggal,
+                &r.shipment,
+                r.ship_date.as_deref(),
+                r.order_type.as_deref(),
+            ),
             nama_ac: r.nama_ac.clone(),
             nama_am: r.nama_am.clone(),
             pic: r.pic.clone(),

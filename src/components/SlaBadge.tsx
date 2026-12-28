@@ -24,7 +24,8 @@ export function parseShipmentOrderDate(
 export function computeTempadDaySla(
   tanggal: string | null | undefined,
   shipment: string | null | undefined,
-  shipDate?: string | null
+  shipDate?: string | null,
+  orderType?: string | null
 ): number | null {
   const tMatch = (tanggal ?? "").trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
   if (!tMatch) return null;
@@ -35,8 +36,10 @@ export function computeTempadDaySla(
   if (!oMatch) return null;
   const refMs = Date.UTC(Number(tMatch[1]), Number(tMatch[2]) - 1, Number(tMatch[3]));
   const ordMs = Date.UTC(Number(oMatch[1]), Number(oMatch[2]) - 1, Number(oMatch[3]));
-  const diff = Math.round((refMs - ordMs) / 86_400_000);
-  return diff >= 1 ? diff : null;
+  const rawDiff = Math.round((refMs - ordMs) / 86_400_000);
+  const isTagi = (orderType ?? "").trim().toUpperCase().includes("TAGI");
+  const adjusted = isTagi ? rawDiff - 3 : rawDiff;
+  return adjusted >= 1 ? adjusted : null;
 }
 
 interface SlaBadgeProps {
@@ -45,6 +48,7 @@ interface SlaBadgeProps {
   tanggal?: string | null;
   shipment?: string | null;
   shipDate?: string | null;
+  orderType?: string | null;
 }
 
 export function SlaBadge({
@@ -53,11 +57,12 @@ export function SlaBadge({
   tanggal,
   shipment,
   shipDate,
+  orderType,
 }: SlaBadgeProps) {
   const resolvedDays =
     typeof daySla === "number" && daySla >= 1
       ? daySla
-      : computeTempadDaySla(tanggal, shipment, shipDate);
+      : computeTempadDaySla(tanggal, shipment, shipDate, orderType);
 
   const rawLabel = sla?.trim() || "";
   const isDaySla =

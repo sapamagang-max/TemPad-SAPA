@@ -559,7 +559,13 @@ pub async fn corp_hierarchy(
     for t in &scoped_tickets {
         let is_done = is_ticket_done(&t.status);
         let is_ds = t.tipe.trim().eq_ignore_ascii_case("DS");
-        let is_day_sla = compute_day_sla(t.tanggal, &t.shipment, t.ship_date.as_deref()).is_some();
+        let is_day_sla = compute_day_sla(
+            t.tanggal,
+            &t.shipment,
+            t.ship_date.as_deref(),
+            t.order_type.as_deref(),
+        )
+        .is_some();
         let is_12h = !is_day_sla && is_over_12h(t.sla.as_deref());
 
         total += 1;
@@ -627,7 +633,13 @@ pub async fn corp_hierarchy(
                 let is_done = is_ticket_done(&t.status);
                 let is_ds = t.tipe.trim().eq_ignore_ascii_case("DS");
                 let is_day_sla =
-                    compute_day_sla(t.tanggal, &t.shipment, t.ship_date.as_deref()).is_some();
+                    compute_day_sla(
+                        t.tanggal,
+                        &t.shipment,
+                        t.ship_date.as_deref(),
+                        t.order_type.as_deref(),
+                    )
+                    .is_some();
                 e.total += 1;
                 if is_done {
                     e.done += 1;
@@ -739,7 +751,13 @@ pub async fn corp_hierarchy(
                 let is_done = is_ticket_done(&t.status);
                 let is_ds = t.tipe.trim().eq_ignore_ascii_case("DS");
                 let is_day_sla =
-                    compute_day_sla(t.tanggal, &t.shipment, t.ship_date.as_deref()).is_some();
+                    compute_day_sla(
+                        t.tanggal,
+                        &t.shipment,
+                        t.ship_date.as_deref(),
+                        t.order_type.as_deref(),
+                    )
+                    .is_some();
                 e.total += 1;
                 if is_done {
                     e.done += 1;
@@ -857,7 +875,12 @@ pub async fn corp_hierarchy(
                 });
                 let is_done = is_ticket_done(&t.status);
                 let is_ds = t.tipe.trim().eq_ignore_ascii_case("DS");
-                let day_sla = compute_day_sla(t.tanggal, &t.shipment, t.ship_date.as_deref());
+                let day_sla = compute_day_sla(
+                    t.tanggal,
+                    &t.shipment,
+                    t.ship_date.as_deref(),
+                    t.order_type.as_deref(),
+                );
                 e.total += 1;
                 if is_done {
                     e.done += 1;
@@ -965,8 +988,18 @@ pub async fn corp_hierarchy(
             rows.sort_by(|a, b| {
                 let ad = if is_ticket_done(&a.status) { 1 } else { 0 };
                 let bd = if is_ticket_done(&b.status) { 1 } else { 0 };
-                let b_day = compute_day_sla(b.tanggal, &b.shipment, b.ship_date.as_deref());
-                let a_day = compute_day_sla(a.tanggal, &a.shipment, a.ship_date.as_deref());
+                let b_day = compute_day_sla(
+                    b.tanggal,
+                    &b.shipment,
+                    b.ship_date.as_deref(),
+                    b.order_type.as_deref(),
+                );
+                let a_day = compute_day_sla(
+                    a.tanggal,
+                    &a.shipment,
+                    a.ship_date.as_deref(),
+                    a.order_type.as_deref(),
+                );
                 let b_eff = b_day.map(format_day_sla_label).or_else(|| b.sla.clone());
                 let a_eff = a_day.map(format_day_sla_label).or_else(|| a.sla.clone());
                 ad.cmp(&bd)
@@ -981,7 +1014,12 @@ pub async fn corp_hierarchy(
             rows.into_iter()
                 .take(400)
                 .map(|t| {
-                    let day_sla = compute_day_sla(t.tanggal, &t.shipment, t.ship_date.as_deref());
+                    let day_sla = compute_day_sla(
+                    t.tanggal,
+                    &t.shipment,
+                    t.ship_date.as_deref(),
+                    t.order_type.as_deref(),
+                );
                     json!({
                         "id": t.id,
                         "shipment": t.shipment,

@@ -598,6 +598,7 @@ pub fn build_rolling_2day_workbook(
                 t.tanggal,
                 &t.shipment,
                 t.ship_date.as_deref(),
+                t.order_type.as_deref(),
                 t.sla.as_deref(),
             );
             if get_sla_priority_score(eff_sla.as_deref())
@@ -814,6 +815,7 @@ pub fn build_rolling_2day_workbook(
                     t.tanggal,
                     &t.shipment,
                     t.ship_date.as_deref(),
+                    t.order_type.as_deref(),
                     t.sla.as_deref(),
                 )
                 .as_deref()
@@ -903,6 +905,7 @@ pub fn build_rolling_2day_workbook(
                     t.tanggal,
                     &t.shipment,
                     t.ship_date.as_deref(),
+                    t.order_type.as_deref(),
                     t.sla.as_deref(),
                 )
                 .as_deref()

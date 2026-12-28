@@ -2191,8 +2191,20 @@ pub async fn post_analytics_drilldown(
         b.tanggal
             .cmp(&a.tanggal)
             .then_with(|| {
-                let b_eff = effective_sla_label(b.tanggal, &b.shipment, None, b.sla.as_deref());
-                let a_eff = effective_sla_label(a.tanggal, &a.shipment, None, a.sla.as_deref());
+                let b_eff = effective_sla_label(
+                    b.tanggal,
+                    &b.shipment,
+                    None,
+                    b.order_type.as_deref(),
+                    b.sla.as_deref(),
+                );
+                let a_eff = effective_sla_label(
+                    a.tanggal,
+                    &a.shipment,
+                    None,
+                    a.order_type.as_deref(),
+                    a.sla.as_deref(),
+                );
                 get_sla_priority_score(b_eff.as_deref())
                     .cmp(&get_sla_priority_score(a_eff.as_deref()))
             })
@@ -2239,7 +2251,7 @@ pub async fn post_analytics_drilldown(
                 "statusOrderPusat": r.status_order_pusat,
                 "orderType": r.order_type,
                 "sla": r.sla,
-                "daySla": compute_day_sla(r.tanggal, &r.shipment, None),
+                "daySla": compute_day_sla(r.tanggal, &r.shipment, None, r.order_type.as_deref()),
                 "namaAc": r.nama_ac,
                 "namaAm": r.nama_am,
                 "pic": r.pic,

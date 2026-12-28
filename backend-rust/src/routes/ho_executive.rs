@@ -19,10 +19,11 @@ use crate::{
     db::DbPool,
     error::HoError,
     models::{
-        clean_opt_str, compute_day_sla, is_sampai_tujuan, is_ticket_done, normalize_entity_key,
-        parse_date_or_today, today_date_wib, SnapshotTicketRow,
+        clean_opt_str, compute_day_sla, is_sampai_tujuan, is_ticket_done_for_ho,
+        normalize_entity_key, parse_date_or_today, today_date_wib, SnapshotTicketRow,
     },
     routes::AppState,
+    ticket_cache::{pick_lp_for_tipe, resolve_latest_pull_jams},
 };
 
 #[derive(Clone, Debug, FromRow)]
@@ -523,6 +524,7 @@ pub async fn get_executive_overview(
         }
     }
 
+    let lps = resolve_latest_pull_jams(&day);
     for t in &day.tickets {
         if is_sampai_tujuan(t.status_order_pusat.as_deref()) {
             continue;
@@ -559,8 +561,19 @@ pub async fn get_executive_overview(
             }
         }
 
-        let done = is_ticket_done(&t.status);
-        let day_sla = compute_day_sla(t.tanggal, &t.shipment, t.ship_date.as_deref());
+        let lj = t.last_jam.as_deref().unwrap_or(&t.jam);
+        let done = is_ticket_done_for_ho(
+            &t.status,
+            t.updated_by.as_deref(),
+            lj,
+            pick_lp_for_tipe(&t.tipe, lps),
+        );
+        let day_sla = compute_day_sla(
+            t.tanggal,
+            &t.shipment,
+            t.ship_date.as_deref(),
+            t.order_type.as_deref(),
+        );
         let is_day_sla = day_sla.is_some();
         let is_over12 = !is_day_sla && is_over_12h_sla(t.sla.as_deref());
         let is_ds = tipe_upper == "DS";
@@ -1309,13 +1322,26 @@ pub async fn get_executive_directory(
     // Hitung pending per AC/AM hari ini
     let mut pending_by_actor: HashMap<(String, String), (i64, i64, i64)> = HashMap::new();
     if let Some(ref d) = day {
+        let lps = resolve_latest_pull_jams(d);
         for t in &d.tickets {
             if is_sampai_tujuan(t.status_order_pusat.as_deref()) {
                 continue;
             }
-            let done = is_ticket_done(&t.status);
+            let lj = t.last_jam.as_deref().unwrap_or(&t.jam);
+            let done = is_ticket_done_for_ho(
+                &t.status,
+                t.updated_by.as_deref(),
+                lj,
+                pick_lp_for_tipe(&t.tipe, lps),
+            );
             let is_day_sla =
-                compute_day_sla(t.tanggal, &t.shipment, t.ship_date.as_deref()).is_some();
+                compute_day_sla(
+                    t.tanggal,
+                    &t.shipment,
+                    t.ship_date.as_deref(),
+                    t.order_type.as_deref(),
+                )
+                .is_some();
             if let Some(ac) = t.nama_ac.as_deref().map(normalize_entity_key).filter(|s| !s.is_empty()) {
                 let entry = pending_by_actor
                     .entry(("AC".to_string(), ac))
