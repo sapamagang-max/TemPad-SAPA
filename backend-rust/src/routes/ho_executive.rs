@@ -772,7 +772,7 @@ pub async fn get_executive_overview(
             .entry(cab_key.clone())
             .or_insert_with(|| BucketAgg {
                 region: reg.clone(),
-                cabang: canonical_cab,
+                cabang: canonical_cab.clone(),
                 pic: meta_pic.unwrap_or_else(|| "-".to_string()),
                 koordinator: meta_koor.unwrap_or_else(|| "-".to_string()),
                 ..Default::default()
@@ -835,7 +835,7 @@ pub async fn get_executive_overview(
             let entry = ac_map.entry(ac_key).or_insert_with(|| AcTicketAgg {
                 nama_ac: ac_name.to_string(),
                 nama_am: t.nama_am.clone().unwrap_or_default(),
-                cabang: cab_raw.clone(),
+                cabang: canonical_cab.clone(),
                 region: reg.clone(),
                 phone_ac: resolve_phone(
                     &ac_by_cab,
@@ -888,7 +888,7 @@ pub async fn get_executive_overview(
             let am_key = normalize_entity_key(am_name);
             let entry = am_map.entry(am_key).or_insert_with(|| AmTicketAgg {
                 nama_am: am_name.to_string(),
-                cabang: cab_raw.clone(),
+                cabang: canonical_cab.clone(),
                 region: reg.clone(),
                 phone_am: resolve_phone(
                     &am_by_cab,
@@ -1366,7 +1366,7 @@ pub async fn get_executive_overview(
         let pb = b.get("pending").and_then(|v| v.as_i64()).unwrap_or(0);
         tb.cmp(&ta).then_with(|| pb.cmp(&pa))
     });
-    ac_breakdown_vec.truncate(120);
+    ac_breakdown_vec.truncate(1200);
 
     let mut am_breakdown_vec: Vec<Value> = am_map
         .values()
@@ -1401,7 +1401,7 @@ pub async fn get_executive_overview(
         let pb = b.get("pending").and_then(|v| v.as_i64()).unwrap_or(0);
         tb.cmp(&ta).then_with(|| pb.cmp(&pa))
     });
-    am_breakdown_vec.truncate(120);
+    am_breakdown_vec.truncate(600);
 
     Ok(Json(json!({
         "ok": true,
